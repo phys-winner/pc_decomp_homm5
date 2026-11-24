@@ -105,7 +105,7 @@ class InverseFPUCacheTest(unittest.TestCase):
         for mode in ("precise", "strict"):
             with self.subTest(fp=mode):
                 compile_probe("fpu_cache_inverse_" + mode, fixture, {},
-                              extra_flags=("/O2", "/fp:" + mode, "/clang:-ffp-contract=off", "/clang:-fno-strict-aliasing",
+                              extra_flags=("/O2", "/fp:" + mode, "-Wno-overriding-option", "/clang:-ffp-contract=off", "/clang:-fno-strict-aliasing",
                                            "/clang:-fwrapv"), compiler_override=compiler)
 
 

@@ -33,6 +33,7 @@ static int publish_point(float x,float y) {(void)x;(void)y;assert(0);return 0;}
 static unsigned army_batch,touch_frame;
 static struct {int pending;} pointer_text;
 static struct {int valid;} combat_home;
+static struct {uint32_t helper;} troop_preview;
 static uint32_t selected=0x1000,expected_controller;
 static int selected_kind,claims,action_clears;
 static void army_actions_clear(void) {++action_clears;}

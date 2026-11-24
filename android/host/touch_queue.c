@@ -9,6 +9,7 @@ static void_touch_event touch_queue[TOUCH_QUEUE_CAPACITY];
 static uint64_t touch_sequence[TOUCH_QUEUE_CAPACITY], touch_next;
 static unsigned touch_head, touch_count;
 static int touch_dropping, touch_pumping;
+static _Thread_local unsigned loading_present_depth;
 static int pointer_mode_requested;
 
 /* These are explicit commands, not a continuation of a cancelled contact. In particular a
@@ -25,7 +26,9 @@ static void touch_abort_locked(int preserve_commands)
     unsigned commands = 0;
     if (preserve_commands) for (unsigned i = 0; i < touch_count; ++i) {
         unsigned at = (touch_head + i) % TOUCH_QUEUE_CAPACITY;
-        if (touch_focus_command(touch_queue[at].kind)) pending[commands++] = touch_queue[at];
+        if (touch_focus_command(touch_queue[at].kind) ||
+            (touch_queue[at].kind == TOUCH_MOUSE_BUTTON && !touch_queue[at].dy))
+            pending[commands++] = touch_queue[at];
     }
     if (commands == TOUCH_QUEUE_CAPACITY) commands = 0;
     pointer_mode_requested = 0;
@@ -58,8 +61,21 @@ void void_touch_enqueue(const void_touch_event *event)
         if (event->kind == TOUCH_BEGIN) { touch_dropping = 0; pointer_mode_requested = 0; }
         if (!touch_dropping || event->kind == TOUCH_PAD_CAMERA || event->kind == TOUCH_POINTER_CLICK
             || touch_focus_command(event->kind) || event->kind == TOUCH_COMBAT_CONFIRM
+            || event->kind == TOUCH_MOUSE_MOVE || event->kind == TOUCH_MOUSE_BUTTON || event->kind == TOUCH_MOUSE_WHEEL
         ) {
-            if (touch_count == TOUCH_QUEUE_CAPACITY) touch_abort_locked(0);
+            unsigned last = (touch_head + touch_count - 1) % TOUCH_QUEUE_CAPACITY;
+            if (touch_count && event->kind == TOUCH_MOUSE_MOVE && touch_queue[last].kind == TOUCH_MOUSE_MOVE &&
+                event->dx == touch_queue[last].dx) {
+                if (event->dx) { touch_queue[last].x += event->x; touch_queue[last].y += event->y; }
+                else touch_queue[last] = *event;
+                touch_sequence[last] = ++touch_next;
+            } else if (touch_count == TOUCH_QUEUE_CAPACITY) {
+                touch_abort_locked(0);
+                if (event->kind == TOUCH_MOUSE_BUTTON && !event->dy) {
+                    touch_queue[touch_count] = *event;
+                    touch_sequence[touch_count++] = ++touch_next;
+                }
+            }
             else {
                 unsigned index = (touch_head + touch_count++) % TOUCH_QUEUE_CAPACITY;
                 touch_queue[index] = *event;
@@ -115,6 +131,15 @@ void void_touch_pump(void)
     touch_pumping = 0;
 }
 
+/* The direct loading draw enters the ordinary Present/BeginScene path.
+   Keep its native canvas while the screen manager can still report another
+   screen. The generated present call brackets this even if it skips drawing. */
+void void_touch_loading_present(int entering)
+{
+    if (entering) ++loading_present_depth;
+    else --loading_present_depth;
+}
+
 void void_touch_render_frame_pump(void)
 {
     uint32_t hwnd = void_window_main();
@@ -129,7 +154,7 @@ void void_touch_render_frame_pump(void)
     void_touch_render_pump();
     void_regs_load(&saved);
     g_fp_top = 0;
-    void_touch_scale_pump();
+    if (!loading_present_depth) void_touch_scale_pump();
     void_regs_load(&saved);
     touch_pumping = 0;
 }

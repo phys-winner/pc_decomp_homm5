@@ -20,11 +20,13 @@ class ScaledModalsTest(unittest.TestCase):
                 types = re.search(r"typedef struct \{\n    float view_w, view_h;.*?\} scale_pass;", text, re.S)[0]
                 signatures = ("static uint32_t scale_read32(", "static uint32_t scale_placement(",
                     "static float scale_native_position(", "static int scale_near(", "static float scale_clamp(",
-                    "static float scale_anchor_shift(", "static int scale_rect(", "static int scale_is_root(",
+                    "static int scale_centred_on_full(", "static float scale_anchor_shift(", "static int scale_rect(", "static int scale_is_root(",
                     "static float scale_size(", "static int scale_covers(", "static int scale_named(",
-                    "static int scale_element(", "static void scale_place(", "static int scale_safe_owner(",
-                    "static void scale_place_safe(", "static void scale_anchor(", "static int scale_fits(")
-                code = "static uint32_t safe_root; static float safe_active[4];\n" + types + "\n" + "\n".join(function(text, s) for s in signatures)
+                    "static int scale_element(", "static void scale_place(", "static int scale_safe_screen(",
+                    "static int scale_safe_owner(", "static void scale_place_safe(", "static void scale_anchor(",
+                    "static int scale_fits(")
+                code = ("static uint32_t safe_root; static float safe_active[4]; static int safe_mode = 1;\n" + types +
+                        "\n" + "\n".join(function(text, s) for s in signatures))
                 addresses = {} if edition == "toe" else port_patches.load_contract(edition)["addresses"]
                 layout = addresses.get("00487990", "00487990")
                 flags = ["/DROOT_LAYOUT=0x" + layout,

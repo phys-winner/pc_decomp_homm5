@@ -121,11 +121,13 @@ class NativeCatalogTest(unittest.TestCase):
         self.assertEqual(set(routes.ROUTE_GROUPS), set(EXPECTED))
         self.assertEqual(routes.NATIVE_SOURCES, {"scene_native.c", "grid_native.c", "observer_native.c",
             "vector_native.c", "skin_native.c", "leaves_native.c", "curves_native.c", "skin_math_native.c", "object_refs_native.c",
-            "vertex_native.c", "dilate_native.c", "ai_turn_native.c", "ai_names_native.c", "ai_undo_native.c"})
+            "vertex_native.c", "dilate_native.c", "ai_turn_native.c", "ai_names_native.c", "ai_undo_native.c",
+            "radix_native.c"})
         for edition in ("toe", "vanilla", "hof"):
             records = routes.algorithm_entries(edition)
-            self.assertEqual(len(records), {"toe": 288, "vanilla": 32, "hof": 33}[edition])
-            self.assertEqual(sum(r["global_route"] for r in records), 282 if edition == "toe" else 26)
+            # 2026-11-22: the radix pass in every edition (TECHDEBT-LEGACY T22).
+            self.assertEqual(len(records), {"toe": 289, "vanilla": 33, "hof": 34}[edition])
+            self.assertEqual(sum(r["global_route"] for r in records), 283 if edition == "toe" else 27)
             contextual = {"grid_field", "vector_field", "reference_tile_cast", "reference_tile_assign", "reference_release", "reference_virtual_base"}
             if edition == "hof":
                 contextual.add("reference_hof_base")
@@ -153,8 +155,12 @@ class NativeCatalogTest(unittest.TestCase):
                 expected = self.expected(edition)
                 if edition == "toe":
                     expected += [(va, "void_leaf_dispatch_" + va, "void_leaf_native_" + va) for va in routes.LEAF_ENTRIES]
+                expected.append(({"toe": "0047BC70", "vanilla": "004CE330", "hof": "00C01B30"}[edition],
+                                 "void_open_mod_texture", "void_open_mod_texture"))
+                expected += [({"toe": "008800B0", "vanilla": "008C7930", "hof": "008613A0"}[edition],
+                              "void_radix_pass_dispatch", "void_radix_pass")]
                 count = len(expected)
-                self.assertEqual(count, 282 if edition == "toe" else 26)
+                self.assertEqual(count, 284 if edition == "toe" else 28)
                 prefix = """
 #include <assert.h>
 #include <stdint.h>

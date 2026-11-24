@@ -117,7 +117,7 @@ class ThinLTOBuilderTest(unittest.TestCase):
         with self.fixture() as (root, records, invoke):
             out = invoke(["--shared", "--thinlto", "--no-pgo"])
             self.assertEqual(out, root / "build/arm64-thinlto")
-            self.assertEqual(len(records["compiles"]), 4)
+            self.assertEqual(len(records["compiles"]), 3)   # generated, host, runtime: no MojoShader in an APK engine
             for command in records["compiles"]:
                 for flag in ("-flto=thin", "-O2", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off",
                              "-fno-math-errno", "-fvisibility=hidden", "-fPIC", "--target=aarch64-linux-android26"):
@@ -142,7 +142,8 @@ class ThinLTOBuilderTest(unittest.TestCase):
                     self.assertNotIn("-basic-aa-separate-storage", command)
             link = records["links"][0]
             for flag in ("-flto=thin", "-Wl,--lto-O2", "-Wl,-mllvm,-basic-aa-separate-storage", "-Wl,--thinlto-jobs=4", "-Wl,--no-undefined",
-                         "-Wl,--gc-sections", "-Wl,-z,nostart-stop-gc", "-Wl,-z,max-page-size=16384", "-Wl,--build-id=sha1"):
+                         "-Wl,--gc-sections", "-Wl,--pack-dyn-relocs=android", "-Wl,--icf=safe",
+                         "-Wl,-z,nostart-stop-gc", "-Wl,-z,max-page-size=16384", "-Wl,--build-id=sha1"):
                 self.assertIn(flag, link)
             self.assertIn("-Wl,--thinlto-cache-dir=" + (out / "thin-cache").as_posix(), link)
             self.assertIn("-Wl,--thinlto-cache-policy=cache_size=0%:cache_size_bytes=4g:prune_interval=0s", link)
@@ -178,7 +179,7 @@ class ThinLTOBuilderTest(unittest.TestCase):
             profile.write_bytes(b"training-v1")
             options = ["--shared", "--thinlto", "--pgo-use", str(profile)]
             out = invoke(options)
-            self.assertEqual(len(records["compiles"]), 4)
+            self.assertEqual(len(records["compiles"]), 3)
             digest1 = hashlib.sha256(profile.read_bytes()).hexdigest()[:16]
             generated = [c for c in records["compiles"] if "generated" in c[c.index("-c") + 1]]
             for command in generated:
@@ -191,11 +192,11 @@ class ThinLTOBuilderTest(unittest.TestCase):
                 if command not in generated:
                     self.assertFalse(any(flag.startswith("-Werror=profile-instr-") for flag in command))
             invoke([*options, "--thinlto-jobs", "1"])
-            self.assertEqual(len(records["compiles"]), 4, "changing only linker concurrency must reuse bitcode objects")
+            self.assertEqual(len(records["compiles"]), 3, "changing only linker concurrency must reuse bitcode objects")
             self.assertIn("-Wl,--thinlto-jobs=1", records["links"][-1])
             profile.write_bytes(b"training-v2")
             invoke(options)
-            self.assertEqual(len(records["compiles"]), 6, "profile digest invalidates generated objects, retaining host/Mojo policy")
+            self.assertEqual(len(records["compiles"]), 5, "profile digest invalidates generated objects, retaining host/Mojo policy")
             self.assertEqual(len(records["links"]), 3)
             self.assertEqual(out, root / "build/arm64-thinlto")
 
@@ -207,12 +208,12 @@ class ThinLTOBuilderTest(unittest.TestCase):
             for command in records["compiles"]:
                 self.assertNotIn("-flto=thin", command)
             thin = invoke(["--shared", "--thinlto", "--no-pgo"])
-            self.assertEqual(len(records["compiles"]), 8)
+            self.assertEqual(len(records["compiles"]), 6)
             self.assertEqual({p.relative_to(native): p.read_bytes() for p in native.rglob("*.o")}, original)
             object_path = thin / "obj/fmod-x86/fmod_0000.o"
             object_path.write_bytes(b"wrong-native-or-corrupt-object")
             invoke(["--shared", "--thinlto", "--no-pgo"])
-            self.assertEqual(len(records["compiles"]), 9)
+            self.assertEqual(len(records["compiles"]), 7)
             self.assertTrue(records["compiles"][-1][records["compiles"][-1].index("-c") + 1].endswith("fmod_0000.c"))
 
     def test_host_only_preserves_same_modes_generated_bitcode_objects(self):
@@ -221,7 +222,7 @@ class ThinLTOBuilderTest(unittest.TestCase):
             out = invoke(options)
             before = (out / "obj/fmod-x86/fmod_0000.o").read_bytes()
             invoke([*options, "--host-only"])
-            self.assertEqual(len(records["compiles"]), 4)
+            self.assertEqual(len(records["compiles"]), 3)
             self.assertEqual((out / "obj/fmod-x86/fmod_0000.o").read_bytes(), before)
             response = (out / "link.rsp").read_text()
             self.assertIn("obj/fmod-x86/fmod_0000.o", response)
@@ -253,7 +254,7 @@ class ThinLTOBuilderTest(unittest.TestCase):
                     (out / "obj/fmod-x86/recomp_dispatch.o").unlink()
                 with self.assertRaisesRegex(SystemExit, "run a full build without --host-only"):
                     invoke([*options, "--host-only"])
-                self.assertEqual(len(records["compiles"]), 4)
+                self.assertEqual(len(records["compiles"]), 3)
                 self.assertEqual(len(records["links"]), 1)
                 self.assertEqual(library.read_bytes(), previous)
 
@@ -265,11 +266,11 @@ class ThinLTOBuilderTest(unittest.TestCase):
             orphan.write_bytes(b"old generated unit")
             invoke([*options, "--host-only"], generated_patch=b"\n/* native patch v1 */\n")
             self.assertNotIn(str(orphan).replace("\\", "/"), (out / "link.rsp").read_text())
-            self.assertEqual(len(records["compiles"]), 4)
+            self.assertEqual(len(records["compiles"]), 3)
             self.assertEqual(len(records["links"]), 2)
             with self.assertRaisesRegex(SystemExit, "run a full build without --host-only"):
                 invoke([*options, "--host-only"], generated_patch=b"\n/* native patch v2 */\n")
-            self.assertEqual(len(records["compiles"]), 4)
+            self.assertEqual(len(records["compiles"]), 3)
             self.assertEqual(len(records["links"]), 2)
 
     def test_invalid_or_unenabled_backend_limits_fail_before_outputs(self):
@@ -298,7 +299,7 @@ class ThinLTOBuilderTest(unittest.TestCase):
                     # Source-size ordering can put host anywhere in the batch.
                     host = next(c for c in records["compiles"] if str(out / "obj/host-app/host.o") in c)
                     self.assertEqual(host[host.index("-include") + 1], str(out / "edition.h"))
-            self.assertEqual(len(records["compiles"]), 12, "identical VAs must not reuse another engine's objects")
+            self.assertEqual(len(records["compiles"]), 9, "identical VAs must not reuse another engine's objects")
             self.assertFalse((root / "android/host/modules.inc").exists())
 
     def test_new_engine_rejects_toe_pgo_before_compiling(self):

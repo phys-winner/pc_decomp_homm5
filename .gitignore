@@ -13,6 +13,7 @@
 !/licenses/bzip2.txt
 !/licenses/liblzma.txt
 !/dependencies.json
+!/dependencies-panvk.json
 !/requirements.txt
 !/port.example.json
 
@@ -27,6 +28,10 @@
 !/android/host/d3d9_combat_route.inc
 !/android/host/touch_combat_path.inc
 !/android/host/touch_combat_query.inc
+!/android/host/granny_samplers.inc
+!/android/host/particle_leaves.inc
+!/android/render/shaders/*.vert
+!/android/render/shaders/*.frag
 !/android/**/*.java
 !/android/**/*.xml
 !/android/gog/CMakeLists.txt
@@ -57,6 +62,9 @@
 !/tools/*.py
 !/tools/function_coverage_runtime.c
 !/tools/function_coverage_runtime.h
+!/tools/shaderlib/
+/tools/shaderlib/*
+!/tools/shaderlib/*.c
 
 !/tests/
 /tests/**
@@ -135,4 +143,5 @@ port.json
 # The launcher spec (public), unlike the machine's port.json above.
 !/android/port.json
 STATE.md
+HANDOFF.md
 AGENTS.md

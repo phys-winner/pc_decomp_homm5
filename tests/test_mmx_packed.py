@@ -10,7 +10,7 @@ import unittest
 import pefile
 
 ROOT = Path(__file__).resolve().parents[1]
-CLANG = Path(os.environ["LOCALAPPDATA"]) / "Android/Sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/bin/clang-cl.exe"
+CLANG = Path(os.environ["LOCALAPPDATA"]) / "Android/Sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/windows-x86_64/bin/clang-cl.exe"
 
 
 def pc_header(source):

@@ -1,0 +1,20 @@
+{
+  "schema": 2,
+  "kind": "pinned-panvk-driver",
+  "source": "../launcher/drivers/panvk",
+  "note": "The shared PanVK reference of all ports (owner's decision of 24 November 2026, evening): Mesa PanVK mali-panvk 27.0.0-devel, JimVulkan r10 with panvk-r10.patch, a superset of the 6e85bc6f... build pinned here before. The library imports the C11 threads of API 30 (thrd_*, mtx_*, cnd_*, call_once), so the vulkan-panvk mode needs Android 11 (minSdk 30 in android/port.json). Before 24 November 2026 (evening) this port copied the 6e85bc6f... build from ../bioshock/build/panvk-runtime.",
+  "min_android_api": 30,
+  "files": {
+    "../launcher/drivers/panvk/libvulkan_panfrost.so": {
+      "target": "libvulkan_panfrost.so",
+      "sha256": "04bde80d79916b6934fda15cc2aeb0a59e2a395a4eb564f3a7dece35d5e54492"
+    },
+    "../launcher/drivers/panvk/NOTICE.txt": {
+      "target": "PanVK-NOTICE.txt",
+      "sha256": "a0dda6f48f48df50c29d07e1f4721b42a6ed861010efe51296c488465179d6ac"
+    },
+    "../launcher/drivers/panvk/MANIFEST.json": {
+      "sha256": "e860bc8ba0792b238b2b4069b5a890d613b8b02ba646b7375bbdb51495c35605"
+    }
+  }
+}

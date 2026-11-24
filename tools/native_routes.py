@@ -125,8 +125,18 @@ LEAF_ENTRIES = (
     '00C97C10', '00C97C20', '00C99920', '00C99950', '00C999B0', '00C99E70', '00C99E80', '00CA6560',
     '00CAB580', '00CB7F20', '00CB7F30', '00CB94C0', '00CBE380', '00CE6750', '00CE6790', '00CF2A90',
 )
-NATIVE_GROUPS = (*ROUTE_GROUPS, "leaves")
-NATIVE_SOURCES = frozenset([row["source"] for row in ROUTE_GROUPS.values()] + ["leaves_native.c"])
+# Routes after the leaves (their records come last): group -> ({edition: entry VA}, router, algorithm, source).
+# The radix sort's bucket pass (radix_native.c): its seven direct calls (0x008805C0, 0x00C6A8B0); the legacy
+# entries are the same machine code (tests/test_legacy_native_render.py, 2026-11-22).
+LATE_ROUTES = {
+    "radix_pass": ({"toe": "008800B0", "vanilla": "008C7930", "hof": "008613A0"},
+                   "void_radix_pass_dispatch", "void_radix_pass", "radix_native.c"),
+    "mod_texture": ({"toe": "0047BC70", "vanilla": "004CE330", "hof": "00C01B30"},
+                    "void_open_mod_texture", None, "texture_native.c"),
+}
+NATIVE_GROUPS = (*ROUTE_GROUPS, "leaves", *LATE_ROUTES)
+NATIVE_SOURCES = frozenset([row["source"] for row in ROUTE_GROUPS.values()] + ["leaves_native.c"] +
+                           [row[3] for row in LATE_ROUTES.values() if row[2]])
 DIAGNOSTIC_MODES = frozenset(("RECOMP_TRACE","RECOMP_CALL_DIAG","RECOMP_PROTOCOL_CHECK"))
 CALL_TARGET = re.compile(rb"\bRECOMP_(?:CALL_P|TAIL_P|CALL)\(\s*(sub_[0-9A-F]{8})(?=\s*[,\)])")
 DISPATCH_ENTRY = re.compile(rb"\{\s*0x([0-9A-Fa-f]{8})[uU]?\s*,\s*([A-Za-z_][A-Za-z_0-9]*)\s*\}")
@@ -147,6 +157,9 @@ def algorithm_entries(edition):
         records.extend(dict(module="game",address=address,symbol="void_leaf_native_"+address,
                             source="leaves_native.c",manual_algorithmic_port=True,global_route=True)
                        for address in LEAF_ENTRIES)
+    records.extend(dict(module="game",address=entries[edition],symbol=algorithm,source=source,
+                        manual_algorithmic_port=True,global_route=True)
+                   for entries, _, algorithm, source in LATE_ROUTES.values() if algorithm and edition in entries)
     return records
 
 
@@ -170,9 +183,13 @@ def apply_native_routes(text, edition, *, module, dispatch=False, groups=("scene
         raise ValueError("Unknown native-route edition: " + str(edition))
     if not isinstance(text, bytes):
         raise TypeError("Native routes require generated source bytes")
-    if len(set(groups)) != len(groups) or any(name not in ROUTE_GROUPS and name != "leaves" for name in groups):
+    if len(set(groups)) != len(groups) or any(name not in ROUTE_GROUPS and name != "leaves" and name not in LATE_ROUTES
+                                              for name in groups):
         raise ValueError("Invalid native route group selection")
-    targets={ROUTE_GROUPS[name]["entries"][edition].encode():ROUTE_GROUPS[name]["router"].encode() for name in groups if name != "leaves"}
+    targets={ROUTE_GROUPS[name]["entries"][edition].encode():ROUTE_GROUPS[name]["router"].encode() for name in groups
+             if name in ROUTE_GROUPS}
+    targets.update({("sub_"+LATE_ROUTES[name][0][edition]).encode():LATE_ROUTES[name][1].encode() for name in groups
+                    if name in LATE_ROUTES and edition in LATE_ROUTES[name][0]})
     if not dispatch:
         targets[COMBAT_DIRECT_ENTRIES[edition].encode()] = COMBAT_DIRECT_ROUTER.encode()
     if "leaves" in groups and edition == "toe":

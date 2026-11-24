@@ -303,7 +303,7 @@ class C2FPUCacheTest(unittest.TestCase):
             for mode in ("precise", "strict"):
                 with self.subTest(scope=key, fp=mode):
                     compile_probe("fpu_cache_c2_" + key + "_" + mode, fixture, {},
-                                  extra_flags=("/O2", "/fp:" + mode, "/clang:-ffp-contract=off", "/clang:-fno-strict-aliasing", "/clang:-fwrapv"),
+                                  extra_flags=("/O2", "/fp:" + mode, "-Wno-overriding-option", "/clang:-ffp-contract=off", "/clang:-fno-strict-aliasing", "/clang:-fwrapv"),
                                   compiler_override=COMPILER)
 
     def test_whole_pose_cfg_pins_and_dispatch(self):
@@ -337,7 +337,7 @@ class C2FPUCacheTest(unittest.TestCase):
         for mode in ("precise", "strict"):
             with self.subTest(fp=mode):
                 compile_probe("fpu_cache_c2_pose_" + mode, fixture, {},
-                              extra_flags=("/O2", "/fp:" + mode, "/clang:-ffp-contract=off", "/clang:-fno-strict-aliasing", "/clang:-fwrapv"),
+                              extra_flags=("/O2", "/fp:" + mode, "-Wno-overriding-option", "/clang:-ffp-contract=off", "/clang:-fno-strict-aliasing", "/clang:-fwrapv"),
                               compiler_override=COMPILER)
 
     def test_guarded_vector_pin_fallback_and_dispatch(self):
@@ -362,7 +362,7 @@ class C2FPUCacheTest(unittest.TestCase):
         for mode in ("precise", "strict"):
             with self.subTest(fp=mode):
                 compile_probe("fpu_cache_c2_guard_" + mode, fixture, {},
-                              extra_flags=("/O2", "/fp:" + mode, "/clang:-ffp-contract=off", "/clang:-fno-strict-aliasing", "/clang:-fwrapv"),
+                              extra_flags=("/O2", "/fp:" + mode, "-Wno-overriding-option", "/clang:-ffp-contract=off", "/clang:-fno-strict-aliasing", "/clang:-fwrapv"),
                               compiler_override=COMPILER)
 
 

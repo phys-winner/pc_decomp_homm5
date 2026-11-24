@@ -147,6 +147,13 @@ static const float path[36]={1,2,2,0,0,-1,0,-2,0,1,0,0,1,0,0,0,0,1,
 static void d3d_gl_combat_route(const float *points,unsigned count) {
  ++route_calls;route_event=++events;last_points=points;last_count=count;
 }
+/* android/render/h5r_route.c: the native renderers get the same packet (a weak no-op without them). */
+static unsigned native_route_calls;
+static const float *native_points;
+static unsigned native_count;
+static void h5r_combat_route(const float *points,unsigned count) {
+ ++native_route_calls;native_points=points;native_count=count;
+}
 static int get_env(JavaVM *vm,void **out,int version) {
  assert(vm==jvm&&version==JNI_VERSION_1_6&&route_event==events);
  ++getenv_calls;++events;*out=env_result==JNI_OK?&environment:NULL;return env_result;
@@ -174,6 +181,7 @@ static JavaVM machine=&invokes;
 static void send(uint32_t generation,uint32_t epoch,int hint,const float *points,unsigned count) {
  unsigned before=route_calls;void_android_combat_overlay(generation,epoch,hint,points,count);
  assert(route_calls==before+1&&last_points==points&&last_count==count);
+ assert(native_route_calls==route_calls&&native_points==points&&native_count==count);
 }
 int main(void) {
  environment=&natives;

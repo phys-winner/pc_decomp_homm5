@@ -57,7 +57,7 @@ public class GameActivity extends Context {
  private final List<Runnable> ui=new ArrayList<>();private final List<String> dimEnds=new ArrayList<>();
  private final Launch launch=new Launch();private android.app.AlertDialog startupDialog;
  private boolean destroyed,finishing,nativeReady;private int started,openedLauncher;private String edition="toe";
- private File folder,executable;private static File root;
+ private File folder,executable,vulkanDrivers;private static File root;
  // Synthetic bitmap/widgets: this probe exercises worker/consent/lifecycle, not Android decoding.
  static class Bitmap {}
  static class View {static final int GONE=8,VISIBLE=0;int visibility;Bitmap image;
@@ -68,7 +68,8 @@ public class GameActivity extends Context {
  private GameActivity(File assets,File own){super(assets,own);}
  private String gameEdition(){return edition;}private File gameFolder(){return folder;}
  private boolean isFinishing(){return finishing;}private boolean isDestroyed(){return destroyed;}
- private void runOnUiThread(Runnable body){ui.add(body);}private File dxvkRuntime(){return null;}private void chooseRenderer(File runtime){}
+ private void runOnUiThread(Runnable body){ui.add(body);}private File dxvkRuntime(){return null;}private File nativeShaders(){return null;}private void chooseRenderer(File runtime,File shaders){}
+ private File vulkanDriverSet(){return null;}
  private void launchTiming(String event){}
  private void startGame(){started++;}private void finishLaunchDimming(String reason){dimEnds.add(reason);}
  private void toLauncher(){openedLauncher++;finishing=true;}
@@ -142,7 +143,8 @@ class StartupOriginalWarningTest(unittest.TestCase):
     def test_actual_worker_and_consent_callbacks(self):
         source = ACTIVITY.read_text(encoding="utf-8")
         constants = re.search(r"    private static final int T_LOADING =.*?;", source, re.S).group()
-        actual = constants + "\n" + function(source, "    private static String text(int id)")
+        actual = constants + "\n" + function(source, "    static boolean russianWords()")
+        actual += "\n" + function(source, "    private static String text(int id)")
         actual += "\n" + function(source, "    private void startLibrary(boolean allowUnsupported)")
         with tempfile.TemporaryDirectory(prefix="homm5-start-warning-") as folder:
             out = Path(folder)

@@ -50,6 +50,20 @@ static int sched_setaffinity(int pid,size_t bytes,const cpu_set_t *mask) {
     applied_mask=*mask;return 0;
 }
 static void pin_guest_thread(void);
+/* the lazy renewal's inputs: a coarse clock and the activity's lifecycle epoch (bit 0: paused) */
+#include <time.h>
+#define __thread
+#define atomic_store(p,v) (*(p)=(v))
+#define atomic_load_explicit(p,o) (*(p))
+#define memory_order_relaxed 0
+#define CLOCK_MONOTONIC_COARSE 6
+static volatile int pin_renewal_lazy;
+static uint64_t coarse_ns, lifecycle;
+static int clock_gettime(int clock,struct timespec *ts) {
+    assert(clock==CLOCK_MONOTONIC_COARSE);
+    ts->tv_sec=(time_t)(coarse_ns/1000000000u);ts->tv_nsec=(long)(coarse_ns%1000000000u);return 0;
+}
+static uint64_t void_audio_pause_state(void) {return lifecycle;}
 /* Tribes of the East: per-thread slots, holder bookkeeping and the checked pin (C1). */
 static int t_slot=-1,registered,checked_calls,checked_rc=99,wait_dones,owner_begins,owner_ends;
 static const char *big_cores_policy="big";
@@ -96,6 +110,14 @@ int main(void) {
     reset();capacities[0]=1024;pair();assert(!set_calls); /* One known CPU. */
     reset();long freq[]={1000,1000,1000,1000,3200000,3200000,3200000,3350000};
     memcpy(frequencies,freq,sizeof freq);pair();assert(set_calls==1 && applied_mask==0x80);
+    /* lazy renewal (Tribes of the East): within a second and one lifecycle epoch, acquisitions keep the pin */
+    reset();memcpy(capacities,tablet,sizeof tablet);void_pin_renewal_lazy(1);coarse_ns=5000000000ull;lifecycle=0;
+    pair();assert(set_calls==1);pair();pair();assert(set_calls==1);
+    coarse_ns+=999000000ull;pair();assert(set_calls==1);
+    coarse_ns+=2000000ull;pair();assert(set_calls==2);           /* a second after the last pin */
+    lifecycle=2;pair();assert(set_calls==3);                     /* Home and back: a new epoch */
+    pair();assert(set_calls==3);
+    void_pin_renewal_lazy(0);pair();pair();assert(set_calls==5);  /* off: every acquisition, as before */
     reset();long tied[]={221,221,1024,1024,0,0,0,0};
     memcpy(capacities,tied,sizeof tied);pair();assert(set_calls==1 && applied_mask==0x0C);
     puts("PASS real guest acquire/reacquire pins only current thread after unlocking; exact-best capacity/frequency; nested/host/disabled/homogeneous/unknown paths; nonfatal failure checked and retried; near/none/big core policies");
@@ -107,7 +129,8 @@ int main(void) {
 class ThreadRepinTest(unittest.TestCase):
     def test_acquisition_reasserts_existing_guest_affinity(self):
         source=(ROOT/"android/host/threads.c").read_text(encoding="utf8")
-        signatures=["static void big_cores_init(","static void pin_guest_thread(void)\n{",
+        signatures=["long void_cpu_max_freq(","static void big_cores_init(","void void_pin_renewal_lazy(","static int pin_still_fresh(",
+                    "static void pin_guest_thread(void)\n{",
                     "static void machine_acquire(","static void machine_release(",
                     "void void_machine_enter(","void void_machine_leave(",
                     "void void_blocking_begin(","void void_blocking_end(","int void_machine_is_owned("]

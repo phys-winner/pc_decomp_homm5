@@ -106,6 +106,7 @@ class CommonLibraryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for relative, data in {"tools/build_android.py": b"builder", "tools/common_lib.py": b"selector",
+                                   "tools/dedup_transform.py": b"dedup",
                                    "android/runtime/recomp_types.h": b"runtime", "clang.exe": b"compiler",
                                    "generated/fmod-x86/fmod_funcs.h": b"#pragma once\nvoid sub_11001000(void);\nvoid sub_00401000(void);\n",
                                    "generated/fmod-x86/fmod_0000.c": b"original",
@@ -126,6 +127,19 @@ class CommonLibraryTest(unittest.TestCase):
             (root / "build/arm64-common-thinlto" / cl.RECEIPT).write_text(json.dumps(receipt))
             plan = cl.engine_plan(ba, args, ["thinlto"], prepared, rebuild=False)
             self.assertEqual(plan.shared, {original})
+            # A relaxed common build must not silently satisfy a strict engine request.
+            relaxed = cl.config(ba.CLANG, ["thinlto"], False, root, pgo_allow_mismatch=True)
+            self.assertNotEqual(receipt["config"], relaxed)
+            receipt["config"] = relaxed
+            receipt_path = root / "build/arm64-common-thinlto" / cl.RECEIPT
+            receipt_path.write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(SystemExit, "another compiler, builder"):
+                cl.engine_plan(ba, args, ["thinlto"], prepared, rebuild=False)
+            args.pgo_allow_mismatch = True
+            cl.engine_plan(ba, args, ["thinlto"], prepared, rebuild=False)
+            args.pgo_allow_mismatch = False
+            receipt["config"] = cl.config(ba.CLANG, ["thinlto"], False, root)
+            receipt_path.write_text(json.dumps(receipt))
             # Another engine's header may declare other functions; only the ones the sources name count.
             (root / "generated/fmod-x86/fmod_funcs.h").write_bytes(b"#pragma once\nvoid sub_11001000(void);\nvoid sub_00402000(void);\n")
             cl.engine_plan(ba, args, ["thinlto"], prepared, rebuild=False)

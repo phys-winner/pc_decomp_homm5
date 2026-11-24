@@ -44,7 +44,7 @@ def compiler_environment():
     env['PATH'] = str(msvc / 'bin/Hostx64/x86') + os.pathsep + env['PATH']
     env['INCLUDE'] = ';'.join(map(str, [msvc / 'include', sdk / f'Include/{version}/ucrt', sdk / f'Include/{version}/shared', sdk / f'Include/{version}/um']))
     env['LIB'] = ';'.join(map(str, [msvc / 'lib/x86', sdk / f'Lib/{version}/ucrt/x86', sdk / f'Lib/{version}/um/x86']))
-    clang = Path(os.environ.get('LOCALAPPDATA', '')) / 'Android/Sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/bin/clang-cl.exe'
+    clang = Path(os.environ.get('LOCALAPPDATA', '')) / 'Android/Sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/windows-x86_64/bin/clang-cl.exe'
     return clang, msvc / 'bin/Hostx64/x86/link.exe', env
 
 

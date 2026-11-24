@@ -18,6 +18,7 @@ import java.util.regex.Pattern;
 /** Edition identities and installation checks shared by import and launch. */
 final class Games {
     static final String[] IDS = {"vanilla", "hof", "toe"};
+    static final String[] HOF_USER_MODS = {"zzzz_h5_static_main_menu", "zzzz_h5_static_hero_markers"};
 
     private Games() { }
 

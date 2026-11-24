@@ -13,6 +13,7 @@ HARNESS = r'''
 #include <io.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 #include <sys/stat.h>
 typedef SSIZE_T ssize_t;
@@ -48,13 +49,25 @@ static int perf_kind=-1;
 static uint64_t perf_ns,perf_bytes;
 static uint64_t void_perf_now_ns(void) { return perf_clock; }
 static void void_perf_add(int kind,uint64_t ns,uint64_t bytes) { ++perf_calls;perf_kind=kind;perf_ns=ns;perf_bytes=bytes; }
-/* The guest machine lock: released only around the host's file reads. */
+/* The guest machine lock: released around host reads and diagnostic writes. */
 static int blocking;
 static unsigned blocking_sections;
 static int replace_mapping;
-static void void_blocking_begin(void) { assert(!blocking);blocking=1;++blocking_sections; }
+static int void_verbose, clobber_log_arg;
+static unsigned log_calls;
+static void void_log(const char *format, ...) {
+    assert(blocking);  /* Shared-storage logging must not keep the guest machine. */
+    va_list ap;va_start(ap,format);
+    assert(va_arg(ap,uint32_t)==0x6000);  /* Saved before another guest ran. */
+    va_end(ap);++log_calls;
+}
+static void void_blocking_begin(void) {
+    assert(!blocking);blocking=1;++blocking_sections;
+    if(clobber_log_arg)args[0]=0xDEAD;
+}
 static void void_blocking_end(void) {
     assert(blocking);blocking=0;
+    if(clobber_log_arg)args[0]=0x6000;
     if(replace_mapping) { ++mapping.identity;mapping.fd=-1;free(mapping.cached);mapping.cached=NULL;replace_mapping=0; }
 }
 /* Guest window for VirtualAlloc'ed read views. */
@@ -170,6 +183,15 @@ int main(void) {
         assert(_lseek(fd,317,SEEK_SET)==317&&_read(fd,observed,sizeof observed)==sizeof observed);
         assert(!memcmp(observed,i<3?pattern:zero,sizeof observed));
     }
+    /* The diagnostic can wait on FUSE or another log writer. It releases the
+       machine and uses a captured handle, then returns with the machine held. */
+    void_verbose=clobber_log_arg=1;
+    unsigned log_sections=blocking_sections;
+    args[0]=0x6000;args[1]=FILE_MAP_READ;args[2]=args[3]=args[4]=0;
+    assert(MapViewOfFile_impl()==0x10000&&!blocking&&log_calls==1);
+    assert(blocking_sections==log_sections+1&&args[0]==0x6000);
+    void_verbose=clobber_log_arg=0;
+    args[0]=0x10000;assert(UnmapViewOfFile_impl()==1);
     /* A read view of a writable mapping stays a shared file mapping. */
     args[0]=0x6000;args[1]=FILE_MAP_READ;args[2]=0;args[3]=0;args[4]=0;
     assert(MapViewOfFile_impl()==0x10000&&!seen_writable&&seen_shared&&!alloc_calls);
@@ -178,7 +200,7 @@ int main(void) {
     args[0]=0;assert(MapViewOfFile_impl()==0&&last_error==6&&backend_calls==before);
     args[0]=0x6000;args[3]=65537;assert(MapViewOfFile_impl()==0&&last_error==87&&backend_calls==before);
     args[3]=0;mapping.size=0;assert(MapViewOfFile_impl()==0&&last_error==87&&backend_calls==before);
-    assert(perf_calls==perfs&&!alloc_calls&&!blocking_sections);
+    assert(perf_calls==perfs&&!alloc_calls&&blocking_sections==log_sections+1);
     /* Read-only (archive) mappings: read windows are copied, not mapped. */
     for(unsigned i=0;i<sizeof file_bytes;++i)file_bytes[i]=(uint8_t)(i*131u+i/65536u+7u);
     assert(_lseek(fd,0,SEEK_SET)==0&&_write(fd,file_bytes,sizeof file_bytes)==sizeof file_bytes);

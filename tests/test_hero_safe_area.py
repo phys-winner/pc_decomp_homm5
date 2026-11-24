@@ -5,7 +5,7 @@ import unittest
 
 from test_d3d_lifecycle import function
 from test_static_tls import ROOT, compile_probe
-from test_touch_scale import HARNESS
+from test_touch_scale import HARNESS, LEGACY_CINEMATIC_HARNESS
 
 sys.path.insert(0, str(ROOT / "tools"))
 import port_patches
@@ -29,6 +29,7 @@ static void pthread_mutex_unlock(int *p){(void)p;assert(!--locked);}
 static struct {int width,height,edge[4];} safe_pending,safe_current;
 static float safe_active[4];
 static uint32_t safe_root;
+static int safe_mode=1;
 static struct {uint32_t screen;} viewport;
 static int buffer_w=2400,buffer_h=1080;
 static void void_input_screen_size(int *w,int *h){*w=buffer_w;*h=buffer_h;}
@@ -95,6 +96,38 @@ int main(void){
  MEM32(viewport.screen)=0;scale_cutout_insets(viewport.screen,1707,768,safe_active);
  for(int i=0;i<4;++i)near(safe_active[i],0);
  assert(!scale_safe_owner(safe_root));
+ {
+  /* Every edition (1.6/2.1 through their contracts' vtable map): every description page (the
+     hero screen's layout: a page at x60, tabs at x2) keeps clear of the cutout; None (0) removes
+     the margin, Always (2) gives it to every screen but the self-laid-out loading screen and the
+     town build tree. The constants are ToE's; the legacy probes get them mapped. */
+  static const uint32_t pages[]={0xE3584C,0xE2BF74,0xE3673C,0xE403BC,0xE2B4F4,0xE2C59C,0xE4094C,0xE2B814,0xE2E24C};
+  static const uint32_t others[]={0xE230E4,0xE1DA84,0xE2A64C,0xE31994,0xE3DA1C,0xE3261C,0xE3D5A4,0xE29F04};
+  /* Never: the loading screen (its own root layout) and the town build tree (root-owned arrows
+     follow its holder only on a zero-origin root). */
+  static const uint32_t never[]={0xE34674,0xE2D9D4};
+  buffer_w=2400;buffer_h=1080;void_touch_safe_area(2400,1080,96,0,0,0);safe_current=safe_pending;
+  const float left=ceilf(1707*.04f);
+  assert(pages[0]==HERO);
+  for(int mode=0;mode<3;++mode){
+   safe_mode=mode;
+   for(unsigned i=0;i<sizeof pages/sizeof *pages;++i){
+    MEM32(viewport.screen)=pages[i];scale_cutout_insets(viewport.screen,1707,768,safe_active);
+    near(safe_active[0],mode?left:0);
+    assert(scale_safe_owner(safe_root)==(safe_active[0]>0));
+   }
+   for(unsigned i=0;i<sizeof others/sizeof *others;++i){
+    MEM32(viewport.screen)=others[i];scale_cutout_insets(viewport.screen,1707,768,safe_active);
+    near(safe_active[0],mode==2?left:0);
+   }
+   for(unsigned i=0;i<sizeof never/sizeof *never;++i){
+    MEM32(viewport.screen)=never[i];scale_cutout_insets(viewport.screen,1707,768,safe_active);near(safe_active[0],0);
+   }
+  }
+  safe_mode=1;MEM32(viewport.screen)=0;
+  void_touch_safe_area(2400,1080,96,16,48,20);safe_current=safe_pending;
+  puts("PASS actual edition cutout screens: description pages in modes 1/2, ordinary screens only in mode 2, none in mode 0, loading and town build never");
+ }
  /* Invalid JNI bounds leave the last good publication intact. */
  for(unsigned bad=0;bad<7;++bad){
   if(bad==0)void_touch_safe_area(0,1080,0,0,0,0);
@@ -177,6 +210,52 @@ ROOT_PROBE = r'''
      near(MEMF(header+0x64),r[0]+60);near(MEMF(elements[0]+0x64),r[0]);}
     void_touch_set_scale(1);pump();
     puts("PASS actual hero cutout at requested UI150 shown at 100%: inset root and uniform shift");
+    {
+    /* ToE: the other description pages take the same inset root at UI100 (the tavern's
+       rumours tab sat under the Pixel's hole) and at a requested UI150 shown at 100%;
+       None removes every margin through the original relayout, once; Always insets an
+       ordinary screen too, and returning to description screens restores its parent. */
+    void_touch_safe_area(2400,1080,96,16,48,20);
+    const uint32_t pages[]={0xE2BF74,0xE3673C,0xE403BC,0xE2B4F4,0xE2C59C,0xE4094C,0xE2B814,0xE2E24C};
+    for(unsigned i=0;i<sizeof pages/sizeof *pages;++i){
+        MEM32(0x22000)=pages[i];void_touch_set_scale(i%2?1.5f:1);pump();pump();
+        near(MEMF(0xF74BE0),1707);near(viewport.rect[0],69);near(viewport.rect[2],1707-35);
+        assert(safe_root==0x24000-0xF8);
+        float r[4];assert(scale_rect(0x24000-0xF8,r));near(r[0],69+7);near(MEMF(elements[0]+0x64),r[0]);
+    }
+    void_touch_set_scale(1);pump();
+    int before=relayouts,abort_count=aborts;gesture_active=1;
+    void_touch_set_cutout_margin(0);pump();
+    assert(relayouts==before+1&&aborts>abort_count&&!gesture_active&&!safe_root);
+    near(MEMF(0x24000-0xF8+0x64),0);
+    for(int i=0;i<4;++i)pump();
+    assert(relayouts==before+1&&!safe_root);
+    MEM32(0x22000)=0xE3584C;pump();assert(!safe_root&&relayouts==before+1);near(MEMF(0x24000-0xF8+0x64),0);
+    /* Always: the adventure map's root is inset too, without a relayout (nothing held an inset). */
+    MEM32(0x22000)=0xE230E4;void_touch_set_cutout_margin(2);pump();
+    assert(relayouts==before+1&&safe_root==0x24000-0xF8);near(viewport.rect[0],69);near(viewport.rect[2],1707-35);
+    {float r[4];assert(scale_rect(0x24000-0xF8,r));near(r[0],69+7);near(MEMF(elements[1]+0x64)+80,r[2]);}
+    /* A root keeping the 1024 frame (resource HorAlign) moves beside the cutout whole:
+       centred it already is there, low/far ends shift by the cutout's side only. */
+    const float frames[4][2]={{69,1093},{341.5f,1365.5f},{648,1672},{69,1672}};
+    for(uint32_t align=0;align<4;++align){
+        MEM32(0xD0FC)=align;viewport.root=0;pump();
+        near(viewport.rect[0],frames[align][0]);near(viewport.rect[2],frames[align][1]);
+        near(viewport.rect[1],12);near(viewport.rect[3],768-15);
+    }
+    /* The loading screen lays out its own root; the town build tree keeps its native root. */
+    MEM32(0x22000)=0xE34674;pump();assert(!safe_root);
+    MEM32(0x22000)=0xE2D9D4;pump();assert(!safe_root);
+    MEM32(0x22000)=0xE230E4;pump();assert(safe_root==0x24000-0xF8);
+    /* Out-of-range values are ignored. */
+    void_touch_set_cutout_margin(3);void_touch_set_cutout_margin(-1);pump();assert(safe_root&&relayouts==before+1);
+    /* Description screens again: the map returns to its native parent, through one relayout. */
+    void_touch_set_cutout_margin(1);pump();
+    assert(relayouts==before+2&&!safe_root);near(MEMF(0x24000-0xF8+0x64),0);
+    for(int i=0;i<4;++i)pump();
+    assert(relayouts==before+2);
+    puts("PASS actual ToE description pages, UI100/150, cutout modes none/description/always, one relayout per change, loading excluded");
+    }
     puts("PASS actual root cutout integration at UI100: full canvas, native parent/children and full-height hero offset, pump/dispatch paths, four sides, idempotence and removal");
     }
 '''
@@ -185,9 +264,10 @@ ROOT_PROBE = r'''
 class HeroSafeAreaTest(unittest.TestCase):
     def test_cutout_and_anchors_all_edition_schemas(self):
         signatures = ("static uint32_t scale_read32(", "static float scale_native_position(",
-                      "static float scale_clamp(", "static float scale_anchor_shift(", "static int scale_named(",
-                      "static float scale_size(", "static void scale_cutout_insets(", "static int scale_safe_owner(",
-                      "void void_touch_safe_area(", "static void scale_place(", "static void scale_place_safe(")
+                      "static float scale_clamp(", "static int scale_centred_on_full(", "static float scale_anchor_shift(", "static int scale_named(",
+                      "static float scale_size(", "static int scale_safe_screen(", "static void scale_cutout_insets(",
+                      "static int scale_safe_owner(", "void void_touch_safe_area(", "static void scale_place(",
+                      "static void scale_place_safe(")
         for edition, hero in {"toe": "00E3584C", "vanilla": "00E13F0C", "hof": "00DE93D4"}.items():
             with self.subTest(edition=edition):
                 path = ROOT / "android/host/touch_scale.c"
@@ -196,18 +276,27 @@ class HeroSafeAreaTest(unittest.TestCase):
                     path, _ = port_patches.adapt_host_source(path, ROOT / "build/tests" / ("hero-safe-" + edition), edition)
                 source = path.read_text(encoding="utf8")
                 actual = "\n".join(function(source, name) for name in signatures)
-                compile_probe("hero-safe-" + edition, PROBE.replace("/* ACTUAL */", actual), {},
-                              ["/DHERO=0x" + hero])
+                probe = PROBE
+                if edition != "toe":
+                    # The probe's screen types are ToE's: this edition's contract maps each to its own class.
+                    addresses = port_patches.load_contract(edition)["addresses"]
+                    probe = re.sub(r"0x([0-9A-Fa-f]{6,8})(?![0-9A-Fa-f])",
+                                   lambda m: "0x" + addresses.get(m[1].upper().zfill(8), m[1]), probe)
+                compile_probe("hero-safe-" + edition, probe.replace("/* ACTUAL */", actual), {}, ["/DHERO=0x" + hero])
 
     def root_fixture(self):
         source = (ROOT / "android/host/touch_scale.c").read_text(encoding="utf8")
-        for name in ("host.h", "input.h", "touch.h"):
+        for name in ("host.h", "audio_native.h", "input.h", "touch.h"):
             source = source.replace('#include "' + name + '"\n', "")
         source = "\n".join(line for line in source.splitlines() if not line.startswith("extern int void_android_"))
         # This derived fixture admits the deliberately inset parent; the original
         # no-cutout suite still enforces its old >=1024x768 parent invariant.
         harness = HARNESS.replace('assert(rect[2]-rect[0]>=1024&&rect[3]-rect[1]>=768);',
                                   'assert(rect[2]-rect[0]>=400&&rect[3]-rect[1]>=300);')
+        # ... and every resource alignment of the root (Always also reaches 1024-frame roots).
+        mock = 'assert(MEM32(0xD0FC)==3&&MEM32(0xD100)==3);\n        float *rect'
+        self.assertEqual(harness.count(mock), 1)
+        harness = harness.replace(mock, mock.replace('MEM32(0xD0FC)==3', 'MEM32(0xD0FC)<=3'))
         marker = '    puts("PASS native UI scale:'
         self.assertEqual(harness.count(marker), 1)
         harness = harness.replace(marker, ROOT_PROBE + marker)
@@ -234,6 +323,14 @@ class HeroSafeAreaTest(unittest.TestCase):
             "fit_after_inset_removal": (
                 "if (root && safe_root) (void)scale_fits(root - 0xF8, 1, wanted_w, wanted_h, base_w, base_h, requested);",
                 "if (root) (void)scale_fits(root - 0xF8, 1, wanted_w, wanted_h, base_w, base_h, requested);"),
+            "hero_only": ("        0x00E2BF74u, /* CTavernScreen", "        0x00E0BAD0u, /* CTavernScreen"),
+            "shrink_low_end_frame": ("        if (hi - lo <= inner[axis + 2] - inner[axis]) {", "        if (lo > hi) {"),
+            "stale_inset_after_mode": ("            const uint32_t unused = 0;\n"
+                                       "            void_call_guest(0x0066A4D0u, 1, &unused, 1);\n#endif\n"
+                                       "            safe_applied = 0;\n",
+                                       "#endif\n            safe_applied = 0;\n"),
+            "always_ignored": ("    if (safe_mode >= 2) return type != 0x00E34674u && type != 0x00E2D9D4u;", "    (void)0;"),
+            "town_build_inset": ("type != 0x00E34674u && type != 0x00E2D9D4u;", "type != 0x00E34674u;"),
         }
         for label, (old, new) in mutants.items():
             with self.subTest(mutation=label):
@@ -242,6 +339,83 @@ class HeroSafeAreaTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "Assertion failed"):
                     compile_probe("hero-safe-root-" + label, harness,
                                   {"touch_scale_impl.h": source.replace(old, new)})
+
+    def legacy_mode_fixture(self, edition, mutate=None):
+        """The edition-adapted scale_pump with its legacy relayout, against the legacy pump stubs."""
+        path, _ = port_patches.adapt_host_source(ROOT / "android/host/touch_scale.c",
+                                                 ROOT / "build/tests" / ("cutout-modes-" + edition), edition)
+        adapted = path.read_text(encoding="utf-8")
+        if mutate:
+            self.assertEqual(adapted.count(mutate[0]), 1)
+            adapted = adapted.replace(*mutate)
+        actual = "".join(function(adapted, name) for name in (
+            "static int scale_safe_screen(", "void void_touch_set_scale(", "void void_touch_set_cutout_margin(",
+            "void void_touch_safe_area(", "static int scale_pump(", "void void_touch_scale_pump("))
+        harness = LEGACY_CINEMATIC_HARNESS[:LEGACY_CINEMATIC_HARNESS.index("int main(void){")]
+        for stub, replacement in (
+                ("static int scale_safe_screen(uint32_t s){return scale_read32(s)==0x00E3584Cu;}\n",
+                 "static int scale_safe_screen(uint32_t screen);\n"),
+                ("static int scale_viewport_ready(float w,float h){(void)w;(void)h;viewport.root=0x24000;return 1;}\n",
+                 "static int ready_calls;\n"
+                 "static int scale_viewport_ready(float w,float h){(void)w;(void)h;viewport.root=0x24000;++ready_calls;\n"
+                 " int edges=safe_current.edge[0]||safe_current.edge[1]||safe_current.edge[2]||safe_current.edge[3];\n"
+                 " safe_root=scale_safe_screen(0x22000)&&edges?0x24000-0xF8:0;if(safe_root)safe_applied=1;return 1;}\n")):
+            self.assertEqual(harness.count(stub), 1)
+            harness = harness.replace(stub, replacement)
+        harness += LEGACY_MODES
+        harness = harness.replace("/* ACTUAL */", actual)
+        addresses = port_patches.load_contract(edition)["addresses"]
+        return re.sub(r"(0x|sub_)([0-9A-Fa-f]{6,8})(?![0-9A-Fa-f])",
+                      lambda m: m[1] + addresses.get(m[2].upper().zfill(8), m[2]), harness)
+
+    def test_legacy_cutout_modes_use_the_legacy_relayout(self):
+        for edition in ("vanilla", "hof"):
+            with self.subTest(edition=edition):
+                compile_probe("cutout-modes-" + edition, self.legacy_mode_fixture(edition), {})
+
+    def test_legacy_cutout_mode_regressions_fail_at_runtime(self):
+        mutants = {
+            "no_relayout": ("            void_touch_legacy_relayout();\n            safe_applied = 0;\n        }",
+                            "            safe_applied = 0;\n        }"),
+            "hero_only": ("        0x00E0A09Cu, /* CTavernScreen", "        0x00E0BAD0u, /* CTavernScreen"),
+        }
+        for label, mutate in mutants.items():
+            with self.subTest(mutation=label):
+                with self.assertRaisesRegex(AssertionError, "Assertion failed"):
+                    compile_probe("cutout-modes-vanilla-" + label, self.legacy_mode_fixture("vanilla", mutate), {})
+
+
+# The pump with each margin mode in 1.6/2.1 (screen types are ToE's, mapped per edition).
+LEGACY_MODES = r'''
+int main(void){
+ MEMF(0xF74BE8)=1024;MEMF(0xF74BEC)=768;MEM32(0xFE719C)=0x10000;
+ backbuffer_w=2400;backbuffer_h=1080;dimensions(2400,1080,1707,768);
+ /* The tavern: a description page, inset in the default mode. */
+ MEM32(0x22000)=0xE2BF74;void_touch_safe_area(2400,1080,96,0,0,0);pump();
+ assert(safe_root==0x24000-0xF8&&safe_applied&&ready_calls>0);
+ /* None: the gesture is aborted and the legacy relayout restores every root, once. */
+ int before=relayouts,abort_count=aborts;gesture_active=1;
+ void_touch_set_cutout_margin(0);pump();
+ assert(relayouts==before+1&&aborts==abort_count+1&&!gesture_active&&!safe_root&&!safe_applied);
+ for(int i=0;i<4;++i)pump();
+ assert(relayouts==before+1&&!safe_root);
+ MEM32(0x22000)=0xE3584C;pump();assert(!safe_root);
+ /* Always: the adventure map too (nothing held an inset: no relayout); never the loading screen
+    or the town build tree. */
+ MEM32(0x22000)=0xE230E4;void_touch_set_cutout_margin(2);pump();
+ assert(relayouts==before+1&&safe_root==0x24000-0xF8);
+ MEM32(0x22000)=0xE34674;pump();assert(!safe_root);
+ MEM32(0x22000)=0xE2D9D4;pump();assert(!safe_root);
+ MEM32(0x22000)=0xE230E4;pump();assert(safe_root);
+ /* Description screens again: one relayout, the map native; out-of-range values are ignored. */
+ void_touch_set_cutout_margin(1);pump();
+ assert(relayouts==before+2&&!safe_root&&!safe_applied);
+ void_touch_set_cutout_margin(3);void_touch_set_cutout_margin(-1);pump();assert(relayouts==before+2);
+ MEM32(0x22000)=0xE403BC;pump();assert(safe_root==0x24000-0xF8);
+ puts("PASS actual legacy cutout modes: description pages inset, None/Always switches through one legacy relayout, loading and town build never");
+ return 0;
+}
+'''
 
 
 if __name__ == "__main__":

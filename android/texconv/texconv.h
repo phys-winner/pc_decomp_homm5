@@ -95,6 +95,23 @@ int texconv_remove_converted_bank(const char *game_dir, const char *bank);
 void texconv_cancel(void);
 void texconv_get_progress(texconv_progress *out);
 
+/* A separate, read-only texture cache for each version of a mounted mod. */
+#define TEXCONV_MOD_KEY_SIZE 144
+int texconv_mod_key(const char *source, int extra_data_pak, char key[TEXCONV_MOD_KEY_SIZE]);
+void texconv_mod_begin(void);
+int texconv_convert_mod(const char *source, const char *cache_dir, const char *key);
+void *texconv_mod_open(const char *path);
+#if defined(__ANDROID__)
+__attribute__((visibility("default"))) int texconv_mod_snapshot(const char *cache_dir, int64_t cutoff_ms);
+__attribute__((visibility("default"))) void *texconv_mod_attach(int source_fd);
+__attribute__((visibility("default")))
+#endif
+void texconv_mod_close(void *cache);
+#if defined(__ANDROID__)
+__attribute__((visibility("default")))
+#endif
+uint8_t *texconv_mod_read(void *cache, uint32_t local_offset, uint32_t original_crc, uint32_t original_size);
+
 /* Building blocks, exported for tests. texconv_convert_dds: 0 converted (free
  * *out with texconv_free), 1 kept as it is (a transparent DXT1), -1 error. */
 int texconv_convert_dds(const uint8_t *dds, uint64_t size, int format, uint8_t **out, uint64_t *out_size);

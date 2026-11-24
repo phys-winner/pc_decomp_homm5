@@ -55,6 +55,7 @@ class android {
  void select(int i){item.run(this,i);dismiss();}void launcher(){neutral.run(this,0);dismiss();}
 }}}
 public class GameActivity {
+ private static String language;
  private static volatile WeakReference<GameActivity> currentActivity=new WeakReference<>(null);
  private android.app.AlertDialog gameSwitchDialog;
  private volatile boolean switchRequested;private volatile String pendingSwitch;
@@ -99,7 +100,10 @@ public class GameActivity {
   a.nativeReady=false;a.back();assert a.finished&&Launch.opened.equals(Arrays.asList("open toe")) : "before the engine runs back leads to the launcher";
   Launch.opened.clear();a=fresh("vanilla");a.refuse("files missing");
   assert a.launch.calls.equals(Arrays.asList("failed files missing"))&&a.finished&&Launch.opened.equals(Arrays.asList("open vanilla"));
-  System.out.println("PASS game flow: switch list from the launcher's ready editions and this build, cancel/current/no-runtime, deferred switch through Launch.exiting, launcher item, back, refusal");
+  language=null;assert russianWords()&&cheatText("English","Russian").equals("Russian");
+  language="en";assert !russianWords()&&cheatText("English","Russian").equals("English");
+  language="ru";assert russianWords();
+  System.out.println("PASS game flow: switch list from the launcher's ready editions and this build, cancel/current/no-runtime, deferred switch through Launch.exiting, launcher item, back, refusal, hint language");
  }
 }
 '''
@@ -115,7 +119,7 @@ class LauncherGameFlowTest(unittest.TestCase):
             "    private static void onGameExit()", "    private static void onSwitchGame()",
             "    private java.util.List<String> readyGames()", "    private void showGameSwitch()",
             "    private void switchToGame(String edition)", "    private void back()", "    private void toLauncher()",
-            "    private void refuse(String reason)"))
+            "    private void refuse(String reason)", "    static boolean russianWords()", "    private static String cheatText("))
         out = ROOT / "build/tests/launcher-game-flow"
         (out / "src/org/homm5/port/launcher").mkdir(parents=True, exist_ok=True)
         (out / "src/org/homm5/port/launcher/Launch.java").write_text(LAUNCH, encoding="utf-8")
@@ -172,17 +176,50 @@ class LauncherGameFlowTest(unittest.TestCase):
         # bridge, and anything else (or a DXVK start that fails in d3d9_dxvk.c) renders with OpenGL ES.
         # 2026-11-15: the runtime travels packed; the library thread installs it for a DXVK start
         # (DxvkRuntime) and a start without it renders with OpenGL ES.
-        choose = function(self.activity, "    private void chooseRenderer(File runtime)")
+        choose = function(self.activity, "    private void chooseRenderer(File runtime, File shaders)")
         self.assertIn('launch.renderer()', choose)
-        self.assertIn('"turnip".equals(chosen)', choose)
-        self.assertIn('Build.VERSION.SDK_INT >= 30 && runtime != null ? chosen : GLES;', choose)
         self.assertNotIn('edition', choose.lower())                     # the same rule for all three editions
+        # 2026-11-24: the APK packs no DXVK (a Direct3D shader bytecode compiler): its runtime is never installed.
         install = function(self.activity, "    private File dxvkRuntime()")
-        self.assertIn('DxvkRuntime.available(this)', install)
-        self.assertIn('return DxvkRuntime.install(this);', install)
-        self.assertIn('return null;', install)                        # a runtime that cannot be installed: OpenGL ES
-        self.assertNotIn('edition', install.lower())
-        self.assertIn('nativeRenderer(nativeMode(renderer), dxvkRuntime.getAbsolutePath()', self.activity)
+        self.assertNotIn('install(', install)
+        self.assertIn('return null;', install)
+        self.assertFalse((ROOT / "android/app/src/org/homm5/port/DxvkRuntime.java").exists())
+        # The Mesa drivers of the native Vulkan renderer: the chosen set, or only the loader with the player's own
+        # driver; a set that cannot be installed leaves the mode's error to the renderer (no system driver instead).
+        drivers = function(self.activity, "    private File vulkanDriverSet()")
+        self.assertIn('VulkanDrivers.kind(chosen)', drivers)
+        self.assertIn('"PORT_TURNIP_DRIVER" : "PORT_PANVK_DRIVER"', drivers)
+        self.assertIn('return VulkanDrivers.install(this, chosen, own != null && !own.isEmpty());', drivers)
+        self.assertNotIn('edition', drivers.lower())
+        self.assertIn('nativeVulkanDriver(VulkanDrivers.kind(launch != null ? launch.renderer() : null),', self.activity)
+        # 2026-11-24 (owner's renderer failure policy): no OpenGL ES with a toast after a failed Vulkan start; the
+        # native renderer records the failure and ends the start (h5r_journal.c), the launcher offers the next row.
+        self.assertNotIn('rendererFallbackNotice', self.activity)
+        device = (ROOT / "android/render/h5r_device.c").read_text(encoding="utf-8").replace("\r\n", "\n")
+        start = device[device.index("static int backend_start(void)"):device.index("void h5r_finish(void)")]
+        self.assertNotIn("selected = H5R_BACKEND_GLES;\n            continue;", start)
+        self.assertIn("h5r_renderer_failed(0, h5r_start_error_text());", start)
+        journal = (ROOT / "android/render/h5r_journal.c").read_text(encoding="utf-8")
+        self.assertIn('#include "replacements/renderer_failure.h"', journal)
+        self.assertIn("port_renderer_failure_init();", journal)
+        self.assertIn("port_renderer_failed(reason, device_lost)", journal)
+        self.assertIn("void_android_return_to_launcher();", journal)
+        vulkan = (ROOT / "android/render/h5r_vulkan.c").read_text(encoding="utf-8")
+        self.assertIn("if (r == VK_ERROR_DEVICE_LOST) device_lost(what);", vulkan)
+        self.assertIn('if (r == VK_ERROR_DEVICE_LOST) device_lost("vkAcquireNextImageKHR");', vulkan)
+        self.assertIn("if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) h5r_renderer_presented();", vulkan)
+        gles = (ROOT / "android/render/h5r_gles.c").read_text(encoding="utf-8")
+        self.assertIn('h5r_renderer_failed(1, "eglSwapBuffers: EGL_CONTEXT_LOST")', gles)
+        # 2026-11-21: Tribes of the East renders only with its native renderers (android/render): the launcher's
+        # "vulkan" mode, else OpenGL ES (a DXVK mode an older launcher saved too). 2026-11-22: Heroes V 1.6 and
+        # Hammers of Fate 2.1 as well (TECHDEBT-LEGACY T20/T22), each with the shader library of its own exe.
+        wanted = function(self.activity, "    private int nativeWanted(String chosen)")
+        self.assertNotIn('gameEdition', wanted)
+        self.assertIn('return "vulkan".equals(chosen) || VulkanDrivers.kind(chosen) != 0 ? NATIVE_VULKAN : NATIVE_GLES;', wanted)
+        self.assertNotIn('optionOn', wanted)
+        self.assertIn('Assets.shaders(this, gameEdition())', function(self.activity, "    private File nativeShaders()"))
+        self.assertIn('nativeRenderer(nativeBackend, shaderLibrary != null ? shaderLibrary.getAbsolutePath() : null,',
+                      self.activity)
         # Every APK engine compiles the DXVK side; -DHOMM5_NO_DXVK alone keeps the GLES stubs.
         bridge = (ROOT / "android/host/d3d9_dxvk.c").read_text(encoding="utf-8")
         guard = "#if defined(VOID_ANDROID_APP) && defined(HOMM5_DXVK)"
@@ -191,9 +228,11 @@ class LauncherGameFlowTest(unittest.TestCase):
         self.assertIn("#if !defined(HOMM5_DXVK) && !defined(HOMM5_NO_DXVK)\n#define HOMM5_DXVK 1\n#endif", head)
         self.assertNotIn('"-DHOMM5_NO_DXVK"', (ROOT / "tools/build_android.py").read_text())
         spec = json.loads((ROOT / "android/port.json").read_text(encoding="utf-8"))
-        self.assertEqual([m['id'] for m in spec['renderers']['modes']], ['gles', 'turnip', 'dxvk'])
+        self.assertEqual([m['id'] for m in spec['renderers']['modes']], ['gles', 'vulkan', 'vulkan-turnip', 'vulkan-panvk'])
         self.assertEqual(spec['renderers']['default'], 'gles')
-        self.assertEqual({tuple(d['renderers']) for d in spec['distributions']}, {('gles', 'turnip', 'dxvk')})
+        every = ('vulkan', 'vulkan-turnip', 'vulkan-panvk', 'gles')
+        self.assertEqual({d['id']: tuple(d['renderers']) for d in spec['distributions']},
+                         {'toe': every, 'hof': every, 'vanilla': every})
 
 
 if __name__ == "__main__":

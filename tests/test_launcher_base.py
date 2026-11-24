@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import time
 import unittest
 import xml.etree.ElementTree as ET
@@ -21,8 +22,8 @@ from android_tools import SDK  # noqa: E402
 SPEC = ROOT / "android/port.json"
 MANIFEST = ROOT / "android/app/AndroidManifest.xml"
 APP = ROOT / "android/app/src/org/homm5/port"
-PLATFORM_JAR = SDK / "platforms/android-37.0/android.jar"
-AAPT = SDK / "build-tools/36.1.0/aapt2.exe"
+PLATFORM_JAR = SDK / "platforms/android-37.2/android.jar"
+AAPT = SDK / "build-tools/37.0.0/aapt2.exe"
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 EDITIONS = ("toe", "hof", "vanilla")
 
@@ -37,7 +38,7 @@ def launcher_base():
 LAUNCHER = launcher_base()
 if LAUNCHER is not None and str(LAUNCHER / "tools") not in sys.path:
     sys.path.insert(0, str(LAUNCHER / "tools"))
-needs_base = unittest.skipUnless(LAUNCHER is not None and PLATFORM_JAR.is_file(), "the launcher base and android-37.0 are required")
+needs_base = unittest.skipUnless(LAUNCHER is not None and PLATFORM_JAR.is_file(), "the launcher base and android-37.2 are required")
 
 
 def spec():
@@ -152,7 +153,7 @@ class LauncherSpecTest(unittest.TestCase):
         for d in data["distributions"]:
             with self.subTest(edition=d["id"]):
                 self.assertEqual(d["activity"], activities[d["id"]])
-                self.assertEqual(d["renderers"], ["gles", "turnip", "dxvk"])   # every edition: OpenGL ES or DXVK
+                self.assertEqual(d["renderers"], ["vulkan", "vulkan-turnip", "vulkan-panvk", "gles"])
                 self.assertEqual(d["intro"], {"default": True})          # the old launcher skipped the videos by default
                 part, = d["parts"]
                 key, required = games[d["id"]]
@@ -168,18 +169,43 @@ class LauncherSpecTest(unittest.TestCase):
                 self.assertEqual(part["needed"], ["bin/", "bina1/", "data/", "dataa1/", "datals/", "music/", "video/", "profiles/",
                                                   "maps/", "usercampaigns/", "usermods/", "hwcursors/", "duelpresets/", *splash])
         self.assertEqual(len({d["parts"][0]["folder"] for d in data["distributions"]}), 2)
-        self.assertEqual([m["id"] for m in data["renderers"]["modes"]], ["gles", "turnip", "dxvk"])
-        self.assertEqual(data["renderers"]["default"], "gles")                  # DXVK modes only by the player's choice
+        self.assertEqual([m["id"] for m in data["renderers"]["modes"]], ["gles", "vulkan", "vulkan-turnip", "vulkan-panvk"])
+        self.assertEqual(data["renderers"]["default"], "gles")
         modes = {m["id"]: m for m in data["renderers"]["modes"]}
-        bridge = {"libh5dxvk.so", "libdxvk_d3d9.so", "libc++_shared.so"}
-        self.assertTrue(bridge <= set(modes["dxvk"]["libraries"]) <= set(modes["turnip"]["libraries"]))
-        self.assertEqual((modes["turnip"]["kind"], modes["turnip"]["driver"], modes["turnip"]["minSdk"]), ("turnip", "libh5turnip.so", 30))
-        self.assertEqual((modes["dxvk"]["kind"], modes["dxvk"]["vulkan"], modes["dxvk"]["minSdk"]), ("vulkan", "1.3", 30))
-        self.assertTrue(modes["turnip"]["needsBC"] and modes["dxvk"]["needsBC"])   # the game's DXT textures, unconverted
+        # 2026-11-24: no DXVK mode and no DXVK library; the port's own Vulkan renderer on three drivers, each
+        # checked by its own probe: system Vulkan 1.1 (SPIR-V 1.0 shaders), any textures
+        # (the converted cache is read, originals go to a driver with BC1-3), no option gate.
+        for mode in modes.values():
+            self.assertFalse({"libh5dxvk.so", "libdxvk_d3d9.so"} & set(mode.get("libraries", [])))
+            self.assertEqual(mode["textureCache"], "read")
+        for name in ("vulkan", "vulkan-turnip", "vulkan-panvk"):
+            native = modes[name]
+            self.assertEqual((native["vulkan"], native["probe"]), ("1.1" if name == "vulkan" else "1.0", "version"))
+            self.assertEqual(native["vulkanRequires"], ["androidSurface", "swapchain", "graphicsQueue"])
+            self.assertNotIn("option", native)
+            self.assertNotIn("needsBC", native)
+            self.assertNotIn("maintenance1", native)             # the renderer never flips the viewport
+        self.assertNotIn("libraries", modes["vulkan"])
+        turnip, panvk = modes["vulkan-turnip"], modes["vulkan-panvk"]
+        self.assertEqual((turnip["kind"], turnip["driver"], turnip["minSdk"], turnip["adreno"]), ("turnip", "libh5turnip.so", 30, [600, 799]))
+        # The shared PanVK reference (launcher/drivers/panvk, MANIFEST.json) imports the C11 threads of API 30.
+        self.assertEqual((panvk["kind"], panvk["driver"], panvk["minSdk"]), ("panvk", "libvulkan_panfrost.so", 30))
+        self.assertIn("libadrenotools.so", turnip["libraries"])
+        self.assertEqual(panvk["libraries"], ["libadrenotools.so", "libvulkan_panfrost.so"])
+        # The renderer opens its driver with the base's loader and calls no libvulkan.so symbol directly.
+        loader = (ROOT / "android/render/h5r_vk_loader.c").read_text(encoding="utf-8")
+        self.assertIn('#include "replacements/vulkan_driver.h"', loader)
+        self.assertIn('getenv(panvk ? "PORT_PANVK_DRIVER" : "PORT_TURNIP_DRIVER")', loader)
+        self.assertIn("port_open_vulkan_driver(driver_dir, name, error, size)", loader)
+        backend = (ROOT / "android/render/h5r_vulkan.c").read_text(encoding="utf-8")
+        self.assertNotIn("#include <vulkan/vulkan.h>", backend)
+        self.assertNotIn("VK_API_VERSION_1_1;", backend.replace("? VK_API_VERSION_1_1 : VK_API_VERSION_1_0;", ""))
+        self.assertNotIn('link.append("-lvulkan")', (ROOT / "tools/build_android.py").read_text(encoding="utf-8"))
+        self.assertIn('"--target-env=vulkan1.0"', (ROOT / "tools/build_shaderlib.py").read_text(encoding="utf-8"))
         options = {o["key"]: o for o in data["options"]}
         self.assertEqual(set(options), {"new_creature_framework", "lan_peers", "large_address_aware",
-                                        "main_menu_3d", "fast_main_menu"})
-        for key, default in (("main_menu_3d", "1"), ("fast_main_menu", "0")):
+                                        "main_menu_3d", "fast_main_menu", "adpf", "gles_submit_thread"})
+        for key, default in (("main_menu_3d", "1"), ("fast_main_menu", "0"), ("adpf", "1")):
             self.assertEqual((options[key]["type"], options[key]["default"]), ("bool", default))
             self.assertNotIn("only", options[key])
         self.assertEqual((options["new_creature_framework"]["type"], options["new_creature_framework"]["default"]), ("bool", "0"))
@@ -189,6 +215,13 @@ class LauncherSpecTest(unittest.TestCase):
         self.assertIs(memory["arm64Only"], True)
         self.assertNotIn("only", memory)                                      # all three editions use the runtime limit
         self.assertEqual(options["new_creature_framework"]["only"], ["toe"])   # MMH5.5's patch data exists for 3.1 only
+        submit = options["gles_submit_thread"]
+        self.assertEqual((submit["type"], submit["default"]), ("bool", "1"))
+        self.assertNotIn("only", submit)                                      # every edition since 2026-11-29
+        submit_langs = ["en", "ru", "de", "pl", "fr", "it", "es", "cs"]
+        self.assertEqual(list(submit["title"]), submit_langs)
+        self.assertEqual(list(submit["hint"]), submit_langs)
+        self.assertTrue(all(submit["title"][lang] and submit["hint"][lang] for lang in submit_langs))
         self.assertNotIn("only", options["lan_peers"])                         # every edition's LAN search
         for name in (app["hooks"], data["textures"]["backend"]):
             self.assertTrue((ROOT / "android/app/src" / (name.replace(".", "/") + ".java")).is_file(), name)
@@ -353,7 +386,7 @@ class LauncherImportTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if LAUNCHER is None or not PLATFORM_JAR.is_file():
-            raise unittest.SkipTest("the launcher base and android-37.0 are required")
+            raise unittest.SkipTest("the launcher base and android-37.2 are required")
         cls.out = ROOT / "build/tests/launcher-base/import"
         prepared = prepare(cls.out / "prepared")
         source = cls.out / "src/org/homm5/port/launcher/HeroesImportCheck.java"

@@ -29,6 +29,50 @@ static struct {
     uint32_t width, height, fourcc;
 } pending;
 
+#if defined(__ANDROID__)
+int void_file_has_mod_textures(uint32_t handle);
+uint8_t *void_file_mod_texture(uint32_t handle, uint32_t offset, uint32_t crc, uint32_t bytes);
+void sub_0047BC70(void);
+
+/* CZipArchive::OpenEntry (ToE 0x0047BC70). Keep the engine's chosen archive
+ * and entry, and use the same owning memory stream as its inflate path. */
+void void_open_mod_texture(void)
+{
+    uint32_t zip = g_ecx, handle = MEM32(zip + 0x18);
+    if (void_file_has_mod_textures(handle)) {
+        uint32_t entry = MEM32(MEM32(zip + 0x0C) + 4 * ARG(0));
+        uint32_t bytes = MEM32(entry + 0x18);
+        uint8_t *dds = void_file_mod_texture(handle, MEM32(entry + 0x2A), MEM32(entry + 0x10), bytes);
+        if (dds) {
+            uint32_t fourcc;
+            memcpy(&fourcc, dds + 84, sizeof fourcc);
+            uint32_t stream_size = 0x18;
+            uint32_t stream = d3d_native_supported(d3d_native_find(fourcc))
+                ? void_call_guest(0x00878FD0u, 1, &stream_size, 0) : 0;
+            if (stream) {
+                void_call_guest_this(0x004034D0u, stream, 0, NULL);
+                void_call_guest_this(0x008C7610u, stream, 1, &bytes);
+                uint32_t target = MEM32(stream + 4);
+                if (target) {
+                    memcpy(GPTR(target), dds, bytes);
+                    free(dds);
+                    static int logged;
+                    if (!logged++) void_log("[texture] using a converted mod texture");
+                    g_eax = stream;
+                    g_esp += 8;
+                    return;
+                }
+                uint32_t destroy = 1;
+                void_call_guest_this(0x00403500u, stream, 1, &destroy);
+            }
+            free(dds);
+        }
+    }
+    g_ecx = zip;
+    sub_0047BC70();
+}
+#endif
+
 static int dxt_code(uint32_t fourcc)
 {
     switch (fourcc) {

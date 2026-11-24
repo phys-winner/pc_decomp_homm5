@@ -153,9 +153,10 @@ class ConstructionLayoutTest(unittest.TestCase):
         text = port_patches.legacy_ui_branch(path.read_bytes().replace(b"\r\n", b"\n"), edition != "toe").decode()
         start = text.index("static uint32_t scale_placement(")
         stop = text.index("\ntypedef struct {", start)
-        actual = "\n".join(function(text, signature) for signature in (
+        actual = "static int safe_mode = 1;\n" + "\n".join(function(text, signature) for signature in (
             "static uint32_t scale_read32(", "static uint32_t scale_root(",
-            "static uint32_t scale_screen_root(", "static int scale_safe_owner(")) + text[start:stop]
+            "static uint32_t scale_screen_root(", "static int scale_safe_screen(",
+            "static int scale_safe_owner(")) + text[start:stop]
         mapping = port_patches.load_contract(edition).get("addresses", {})
         va = lambda original: mapping.get(original, original)
         constants = {

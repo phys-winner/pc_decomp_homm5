@@ -31,6 +31,23 @@ OVERRIDES = {"port_ui": ("build_port_ui_override", "z_homm5_android_ui.pak", b"u
 DXVK_RUNTIME = {"libdxvk_d3d9.so": b"dxvk-d3d9", "libh5dxvk.so": b"dxvk-bridge", "libh5turnip.so": b"turnip-driver"}
 DXVK_LICENSES = {"dxvk.txt": b"dxvk zlib notice", "turnip-mesa.txt": b"mesa note"}
 DXVK_SOURCE = b"bridge source"
+# What the APK takes from that stage since 2026-11-24: Mesa Turnip for the native Vulkan renderer. DXVK and
+# its bridge (a Direct3D shader bytecode compiler) stay out of the APK.
+DXVK_ONLY = {"libdxvk_d3d9.so", "libh5dxvk.so", "dxvk.txt"}
+DRIVERS = {name: data for name, data in DXVK_RUNTIME.items() if name not in DXVK_ONLY}
+DRIVER_LICENSES = {name: data for name, data in DXVK_LICENSES.items() if name not in DXVK_ONLY}
+# Mesa PanVK as tools/build_panvk_runtime.py stages it (build/panvk-runtime, pinned by dependencies-panvk.json).
+PANVK = {"libvulkan_panfrost.so": b"panvk-driver", "PanVK-NOTICE.txt": b"panvk notice"}
+PANVK_PINS = json.dumps({"files": {name: {"target": name, "sha256": hashlib.sha256(data).hexdigest()}
+                                   for name, data in PANVK.items()}}).encode()
+DRIVERS["libvulkan_panfrost.so"] = PANVK["libvulkan_panfrost.so"]
+DRIVER_LICENSES["PanVK-NOTICE.txt"] = PANVK["PanVK-NOTICE.txt"]
+
+
+def panvk_receipt():
+    return json.dumps({"manifest_sha256": hashlib.sha256(PANVK_PINS).hexdigest(),
+                       "outputs": [{"path": "build/panvk-runtime/" + name, "sha256": hashlib.sha256(data).hexdigest()}
+                                   for name, data in PANVK.items()]}).encode()
 
 
 def dxvk_receipt():
@@ -79,6 +96,9 @@ class ApkPGORoutingTest(unittest.TestCase):
                 "build/dxvk/build-receipt.json": dxvk_receipt(),
                 **{"build/dxvk/runtime/" + name: data for name, data in DXVK_RUNTIME.items()},
                 **{"build/dxvk/licenses/" + name: data for name, data in DXVK_LICENSES.items()},
+                "dependencies-panvk.json": PANVK_PINS,
+                "build/panvk-runtime/build-receipt.json": panvk_receipt(),
+                **{"build/panvk-runtime/" + name: data for name, data in PANVK.items()},
             }
             if not gog:
                 port_spec = json.loads(inputs["android/port.json"])
@@ -214,15 +234,16 @@ class ApkPGORoutingTest(unittest.TestCase):
                 def launcher_tool(base):
                     tool = real_launcher_tool(base)
 
-                    def build_probe(directory, package, ndk=None):
+                    def build_probe(directory, package, ndk=None, api=None):
                         self.assertEqual(package, "org.homm5.port.launcher")
                         self.assertEqual(Path(ndk), module.CLANG.parents[5])   # the NDK of the engines' clang
+                        self.assertEqual(api, 26)
                         library = Path(directory) / "libportprobe.so"
                         library.parent.mkdir(parents=True, exist_ok=True)
                         library.write_bytes(b"vulkan-driver-probe")
                         return library
 
-                    tool.build_probe = build_probe
+                    stack.enter_context(patch.object(tool, "build_probe", build_probe))
                     return tool
 
                 stack.enter_context(patch.object(module, "launcher_tool", side_effect=launcher_tool))
@@ -283,10 +304,12 @@ class ApkPGORoutingTest(unittest.TestCase):
             # The launcher's texture converter ships beside the game library.
             self.assertEqual(archive.read("lib/arm64-v8a/libtexconv.so"), TEXCONV)
             self.assertEqual(archive.read("lib/arm64-v8a/libhomm5xz.so"), b"native-xz-decoder")
-            # android/port.json offers the DXVK modes: the staged runtime travels packed in assets/native
-            # (DxvkRuntime.java installs it), the launcher's driver probe in lib/.
+            # android/port.json offers the Turnip and PanVK modes: the staged drivers travel packed in
+            # assets/native (VulkanDrivers.java installs a set), the launcher's driver probe in lib/. DXVK does not travel.
             index = archive.read("assets/native/index.txt").decode()
-            for name, data in DXVK_RUNTIME.items():
+            for name in DXVK_ONLY:
+                self.assertFalse([entry for entry in archive.namelist() if name in entry])
+            for name, data in DRIVERS.items():
                 self.assertEqual(lzma.decompress(archive.read("assets/native/" + name + ".xz")), data)
                 self.assertNotIn("lib/arm64-v8a/" + name, archive.namelist())
                 self.assertEqual(len(next(row for row in index.splitlines() if row.split()[0] == name).split()), 5)
@@ -332,7 +355,8 @@ class ApkPGORoutingTest(unittest.TestCase):
                     self.assertEqual(lzma.decompress(archive.read("assets/native/libhomm5_common.so.xz")), b"shared-dll-code")
                     self.assertEqual(lzma.decompress(archive.read("assets/native/libhomm5.so.xz")), b"engine-linked-against-common")
                     rows = [line.split() for line in archive.read("assets/native/index.txt").decode().splitlines()]
-                    self.assertEqual([row[0] for row in rows], ["lib" + row["library"] + ".so" for row in EDITIONS.values()] + ["libhomm5_common.so"] + sorted(DXVK_RUNTIME))
+                    engines_and_common = ["lib" + row["library"] + ".so" for row in EDITIONS.values()] + ["libhomm5_common.so"]
+                    self.assertEqual([row[0] for row in rows], engines_and_common + sorted(DRIVERS))
                     self.assertTrue(all(len(row) == 6 and row[5] == "libhomm5_common.so" for row in rows[:3]))
                     self.assertEqual(len(rows[3]), 5)
                     receipts = json.loads(archive.read("assets/edition-patches.json"))
@@ -372,7 +396,7 @@ class ApkPGORoutingTest(unittest.TestCase):
             self.assertIn(archive, link_call)
             self.assertNotIn("-R", link_call)
             self.assertEqual(link_call[link_call.index("-A") + 1], str(out / "assets"))
-            # The launcher base: its expanded manifest, linked against android-37.0 (target SDK 37).
+            # The launcher base: its expanded manifest, linked against android-37.2 (target SDK 37).
             self.assertEqual(link_call[link_call.index("-I") + 1], str(root / "sdk/android.jar"))
             manifest = Path(link_call[link_call.index("--manifest") + 1])
             self.assertEqual(manifest, out / "launcher/AndroidManifest.xml")
@@ -419,12 +443,23 @@ class ApkPGORoutingTest(unittest.TestCase):
             with zipfile.ZipFile(out / "heroes-v.apk") as archive:
                 files = {name: archive.read(name) for name in archive.namelist() if name.startswith("assets/") and not name.startswith("assets/native/")}
 
-            def index(entries):
-                # "path size sha256" a line, sorted (Assets.java copies by path; newline style is the host's).
-                return [f"{name} {len(data)} {hashlib.sha256(data).hexdigest()}" for name, data in sorted(entries.items())]
+            def shared_index(prefix, entries, seen):
+                # Later editions point at an earlier copy of the same bytes (share_identical_assets).
+                lines, kept = [], {}
+                for name, data in sorted(entries.items()):
+                    digest = hashlib.sha256(data).hexdigest()
+                    asset = prefix + "/" + name.replace("\\", "/")
+                    previous = seen.get(digest)
+                    if previous is not None and previous != asset:
+                        lines.append(f"{name} {len(data)} {digest} {previous}")
+                    else:
+                        seen.setdefault(digest, asset)
+                        lines.append(f"{name} {len(data)} {digest}")
+                        kept["assets/" + asset] = data
+                return lines, kept
 
             expected = {"assets/licenses/" + name: (ROOT / relative).read_bytes() for name, relative in module.LICENSE_FILES.items()}
-            expected.update({"assets/licenses/" + name: data for name, data in DXVK_LICENSES.items()})   # the DXVK modes' runtime
+            expected.update({"assets/licenses/" + name: data for name, data in DRIVER_LICENSES.items()})
             receipts = json.loads(files.pop("assets/edition-patches.json"))
             # The launcher base's assets: the specification as written and this build's identity.
             self.assertEqual(json.loads(files.pop("assets/launcher/port.json")), json.loads((root / "android/port.json").read_bytes()))
@@ -434,6 +469,7 @@ class ApkPGORoutingTest(unittest.TestCase):
             self.assertEqual((build["versionName"], build["versionCode"], build["commit"]),
                              (version("versionName"), int(version("versionCode")), "0123abcd"))
             self.assertEqual(set(receipts), set(EDITIONS))
+            seen_lifted, seen_overlay = {}, {}
             for edition, row in EDITIONS.items():
                 suffix = row["assets_suffix"]
                 distinct = b"" if edition == "toe" else edition.encode()
@@ -453,11 +489,13 @@ class ApkPGORoutingTest(unittest.TestCase):
                     for name in ("H5_Game.exe", "granny2.dll")
                     for data in (LIFTED + edition.encode() + name.encode(),)).encode()
                 lifted = {"originals.txt": originals, "fmod.dll": LIFTED + edition.encode() + b"fmod.dll"}
-                self.assertEqual(files.pop("assets/lifted" + suffix + "/index.txt").decode().splitlines(), index(lifted))
-                self.assertEqual(files.pop("assets/overlay" + suffix + "/index.txt").decode().splitlines(), index(overlay))
-                expected.update({**{"assets/lifted" + suffix + "/" + name: data for name, data in lifted.items()},
-                                 **{"assets/overlay" + suffix + "/" + name: data for name, data in overlay.items()},
-                                 "assets/overlay-intro" + suffix + "/" + ("intro.xml" if edition == "vanilla" else "intro_a1.xml"): b"<Base><Movies/></Base>"})
+                lifted_lines, lifted_kept = shared_index("lifted" + suffix, lifted, seen_lifted)
+                overlay_lines, overlay_kept = shared_index("overlay" + suffix, overlay, seen_overlay)
+                self.assertEqual(files.pop("assets/lifted" + suffix + "/index.txt").decode().splitlines(), lifted_lines)
+                self.assertEqual(files.pop("assets/overlay" + suffix + "/index.txt").decode().splitlines(), overlay_lines)
+                expected.update(lifted_kept)
+                expected.update(overlay_kept)
+                expected["assets/overlay-intro" + suffix + "/" + ("intro.xml" if edition == "vanilla" else "intro_a1.xml")] = b"<Base><Movies/></Base>"
                 self.assertEqual(receipts[edition]["overlay"], {"edition": edition, "mandatory": True})
             self.assertEqual(files, expected)
 
@@ -472,20 +510,23 @@ class ApkPGORoutingTest(unittest.TestCase):
                 self.assertFalse(removed)
                 self.assertFalse(sdk)
 
-    def test_vulkan_modes_carry_dxvk_and_no_dxvk_or_a_gles_spec_omits_it(self):
+    def test_vulkan_modes_carry_mesa_drivers_and_gles_only_can_omit_them(self):
         def dxvk_files(names):
-            return [name for name in names if name.endswith(tuple(DXVK_RUNTIME)) or name.endswith(tuple(n + ".xz" for n in DXVK_RUNTIME))
-                    or name.endswith(tuple(DXVK_LICENSES))]
+            every = {**DXVK_RUNTIME, **DRIVERS}
+            return [name for name in names if name.endswith(tuple(every)) or name.endswith(tuple(n + ".xz" for n in every))
+                    or name.endswith(tuple({**DXVK_LICENSES, **DRIVER_LICENSES}))]
         with self.fixture() as (module, root, out, native, sdk, removed):
             self.library(root, "arm64", b"ordinary-library")
             for args in (["--skip-native"], ["--skip-native", "--dxvk"]):   # --dxvk: the old opt-in, now the default
                 self.invoke(module, args)
                 with zipfile.ZipFile(out / "heroes-v.apk") as archive:
-                    for name, data in DXVK_RUNTIME.items():
+                    for name, data in DRIVERS.items():
                         self.assertEqual(lzma.decompress(archive.read("assets/native/" + name + ".xz")), data)
-                    for name, data in DXVK_LICENSES.items():
+                    for name, data in DRIVER_LICENSES.items():
                         self.assertEqual(archive.read("assets/licenses/" + name), data)
-            for args in (["--skip-native", "--no-dxvk"], ["--skip-native", "--dxvk", "--no-dxvk"]):
+                    for name in DXVK_ONLY:
+                        self.assertFalse([entry for entry in archive.namelist() if name in entry])
+            for args in (["--skip-native", "--no-dxvk"], ["--skip-native", "--no-vulkan-drivers"], ["--skip-native", "--dxvk", "--no-dxvk"]):
                 self.invoke(module, args)
                 with zipfile.ZipFile(out / "heroes-v.apk") as archive:
                     names = archive.namelist()
@@ -520,15 +561,16 @@ class ApkPGORoutingTest(unittest.TestCase):
             self.assertNotIn("lib/arm64-v8a/libportprobe.so", names)
 
     def test_stale_or_changed_dxvk_stage_stops_packaging(self):
-        for defect in ("source", "library", "license"):
+        for defect in ("source", "library", "license", "panvk", "panvk-pins"):
             with self.subTest(defect=defect), self.fixture() as (module, root, out, native, sdk, removed):
                 self.library(root, "arm64", b"ordinary-library")
-                changed = {"source": "android/dxvk/bridge.cpp", "library": "build/dxvk/runtime/libh5dxvk.so",
-                           "license": "build/dxvk/licenses/dxvk.txt"}[defect]
-                (root / changed).write_bytes(b"edited after tools/build_dxvk.py")
+                changed = {"source": "android/dxvk/bridge.cpp", "library": "build/dxvk/runtime/libh5turnip.so",
+                           "license": "build/dxvk/licenses/turnip-mesa.txt",
+                           "panvk": "build/panvk-runtime/libvulkan_panfrost.so", "panvk-pins": "dependencies-panvk.json"}[defect]
+                (root / changed).write_bytes(b'{"files": {}}' if defect == "panvk-pins" else b"edited after tools/build_dxvk.py")
                 with self.assertRaises(SystemExit) as failure:
                     self.invoke(module, ["--skip-native", "--dxvk"])
-                self.assertIn("DXVK", str(failure.exception))
+                self.assertIn("PanVK" if defect.startswith("panvk") else "DXVK", str(failure.exception))
                 self.assertEqual((out / "keep-until-valid-library").read_bytes(), b"previous-apk")
                 self.assertEqual((native, sdk, removed), ([], [], []))
 
@@ -550,6 +592,16 @@ class ApkPGORoutingTest(unittest.TestCase):
                 self.assertEqual(native[-1], self.texconv_call(root))
                 self.assertEqual((out / "keep-until-valid-library").read_bytes(), b"previous-apk")
                 self.assertEqual((sdk, removed), ([], []))
+
+    def test_allow_mismatch_is_forwarded_only_to_native_engine_builds(self):
+        for skip in (False, True):
+            with self.subTest(skip_native=skip), self.fixture() as (module, root, out, native, _, _):
+                self.library(root, "arm64", b"ordinary-library")
+                self.invoke(module, ["--pgo-allow-mismatch", *(["--skip-native"] if skip else [])])
+                self.assertEqual(len(native), 1 if skip else 4)
+                self.assertNotIn("--pgo-allow-mismatch", native[-1])
+                for command in native[:-1]:
+                    self.assertIn("--pgo-allow-mismatch", command)
 
     def test_generate_forwards_flag_and_packages_instrumented_library(self):
         for skip in (False, True):

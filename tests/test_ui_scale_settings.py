@@ -149,6 +149,9 @@ static float ui_applied = -1, render_applied = -1;
 static int ui_sets, render_sets;
 static void void_touch_set_scale(float scale) { ui_applied = scale; ++ui_sets; }
 static void void_touch_set_render_scale(float scale) { render_applied = scale; ++render_sets; }
+/* touch_scale.c's cutout-margin setter, every edition. */
+static int cutout_applied = -1, cutout_sets;
+void void_touch_set_cutout_margin(int mode) { cutout_applied = mode; ++cutout_sets; }
 static int notifications, notified_which[64];
 static float notified_value[64];
 void void_android_settings_changed(int which, float value) {
@@ -344,6 +347,7 @@ int main(void) {
     void_port_enable_army_actions();void_port_settings_pump();
     assert(void_port_army_actions()&&notified(4,1)&&profile_saves==1&&engine_sets==sets_before+1);
     assert(g_esp == army_esp && g_ebx == army_ebx);
+    /* CUTOUT_CHECKS */
     MEM32(port_text_storage + 16) = MEM32(port_text_storage + 12) - 1; assert(void_port_fps_limit() == 60.0f);
     MEMF(port_storage + 28) = 1; assert(void_port_lan_vpn());
     MEMF(port_storage + 28) = 0; assert(!void_port_lan_vpn());
@@ -416,7 +420,7 @@ class PortSettingsTest(unittest.TestCase):
         for category in categories[:2]:
             self.assertFalse(any(o.findtext("ID", "").startswith("port_") for o in category.findall(".//Options/Item")))
         self.assertEqual([[o.findtext("ID") for o in page.findall("Options/Item")] for page in categories[2].findall("Pages/Item")],
-                         [["port_ui_scale", "port_lan_vpn", "port_console", "port_army_actions"],
+                         [["port_ui_scale", "port_cutout_margin", "port_lan_vpn", "port_console", "port_army_actions"],
                           ["port_camera_sensitivity", "port_cursor_offset_x", "port_cursor_offset_y", "port_touch_cursor",
                            "port_split_hints", "port_split_zones", "port_fast_ai", "port_combat_confirm", "port_attack_hints",
                            "port_combat_route"]])
@@ -440,6 +444,23 @@ class PortSettingsTest(unittest.TestCase):
             legacy = ET.fromstring(port_ui.patch_uiconsts(original, edition)).find(".//Options/Item[ID='port_ui_scale']")
             self.assertEqual((legacy.findtext("Type"), legacy.findtext("GlobalVar1"), legacy.findtext("DefaultValue1")),
                              ("OPTION_COMBO_BOX", "port_ui_scale_item", "2"))
+        # The cutout margin is a list of three, bound to its item index, default "description screens".
+        cutout = categories[2].find(".//Options/Item[ID='port_cutout_margin']")
+        self.assertEqual((cutout.findtext("Type"), cutout.findtext("GlobalVar1"), cutout.findtext("DefaultValue1"),
+                          cutout.findtext("UseItemNameAsValue")),
+                         ("OPTION_COMBO_BOX", "port_cutout_margin", "1", "false"))
+        self.assertEqual([item.findtext("Value") for item in cutout.findall("Items/Item")], ["0", "1", "2"])
+        prefix = "UI/Consts/GameOptions/Port_port_cutout_margin/"
+        self.assertEqual([port_ui.texts()[f"{prefix}Item{i:02d}.txt"].decode("utf16") for i in range(3)],
+                         ["Нет", "Экраны описаний", "Всегда"])
+        self.assertEqual(port_ui.texts()[prefix + "Name.txt"].decode("utf16"), "Отступ от выреза")
+        self.assertIn("«Всегда»", port_ui.texts()[prefix + "Tooltip.txt"].decode("utf16"))
+        for edition in ("vanilla", "hof"):   # 1.6/2.1 have the same list (TECHDEBT-LEGACY T25)
+            legacy = ET.fromstring(port_ui.patch_uiconsts(original, edition))
+            pages = legacy.findall("GameOptions/Categories/Item[ID='port_additional']/Pages/Item")
+            self.assertEqual([o.findtext("ID") for o in pages[0].findall("Options/Item")][:2],
+                             ["port_ui_scale", "port_cutout_margin"])
+            self.assertEqual(port_ui.texts(edition)[prefix + "Item01.txt"].decode("utf16"), "Экраны описаний")
         native = (ROOT / "android/host/port_settings.c").read_text(encoding="utf8")
         items = next(o for o in port_ui.OPTIONS if o[0] == "port_ui_scale")[7]
         self.assertIn("port_ui_items[] = { " + ", ".join(f"{v!r}f" for v in items) + " };", native)
@@ -475,7 +496,7 @@ class PortSettingsTest(unittest.TestCase):
                 fit = legacy.find(".//Options/Item[ID='port_combat_fit']")
                 self.assertIsNone(fit)
                 toe = ET.fromstring(ET.tostring(categories[index]))
-                # Only the interface scale differs: a list in ToE, the slider in 1.6/2.1 (checked above).
+                # Only the interface scale may differ (checked above).
                 for category in (legacy, toe):
                     for page in category.findall(".//Options"):
                         for option in page.findall("Item[ID='port_ui_scale']"):
@@ -660,7 +681,7 @@ public class GameActivity {
             source = source.replace(f'#include "{name}"\n', "")
         options = {option[0]: option for option in port_ui.options(edition)}
         names = ("port_ui_scale", "port_render_scale", "port_camera_sensitivity", "port_fps_limit", "port_cursor_offset_x", "port_cursor_offset_y", "port_touch_cursor")
-        self.assertEqual(set(options), set(names) | {"port_lan_vpn", "port_console", "port_world_filter", "port_ui_filter", "port_sharpness", "port_split_hints", "port_split_zones", "port_combat_confirm", "port_attack_hints", "port_combat_route", "port_lod_fix", "port_fog", "port_battle_blur", "port_fast_ai", "port_army_actions", "port_shadow_fix"})
+        self.assertEqual(set(options), set(names) | {"port_lan_vpn", "port_console", "port_world_filter", "port_ui_filter", "port_sharpness", "port_split_hints", "port_split_zones", "port_combat_confirm", "port_attack_hints", "port_combat_route", "port_lod_fix", "port_fog", "port_battle_blur", "port_fast_ai", "port_army_actions", "port_shadow_fix", "port_cutout_margin"})
         rows, counts = [], []
         for name in names:
             values = options[name][7]
@@ -668,10 +689,27 @@ public class GameActivity {
             rows.append("{" + ",".join(f"{value!r}f" for value in values) + "}")
             counts.append(str(len(values)))
         harness = NATIVE_HARNESS.replace("/* OPTION_VALUES */", ",".join(rows)).replace("/* OPTION_COUNTS */", ",".join(counts))
-        harness = harness.replace("/* SPLIT_NAMES */", ', "port_split_hints", "port_split_zones", "port_combat_confirm", "port_attack_hints", "port_combat_route", "port_lod_fix", "port_fog", "port_battle_blur", "port_fast_ai", "port_army_actions", "port_shadow_fix"')
+        harness = harness.replace("/* SPLIT_NAMES */", ', "port_split_hints", "port_split_zones", "port_combat_confirm", "port_attack_hints", "port_combat_route", "port_lod_fix", "port_fog", "port_battle_blur", "port_fast_ai", "port_army_actions", "port_shadow_fix", "port_cutout_margin"')
         lod_default = 0
         harness = harness.replace("EXPECTED_LOD_DEFAULT", str(lod_default))
-        harness = harness.replace("/* SPLIT_DEFAULTS */", ', "1", "1", "0", "0", "1", "0", "1", "0", "1", "0", "0"')
+        harness = harness.replace("/* SPLIT_DEFAULTS */", ', "1", "1", "0", "0", "1", "0", "1", "0", "1", "0", "0", "1"')
+        # The cutout margin (a combobox item index, default 1 = description screens) reaches
+        # touch_scale.c once per change, clamped and rounded; profiles store the index.
+        self.assertEqual(options["port_cutout_margin"][7:9], ((0.0, 1.0, 2.0), 1))
+        harness = harness.replace("    /* CUTOUT_CHECKS */", r'''
+    assert(void_port_cutout_margin() == 1 && cutout_applied == 1 && cutout_sets == 1);
+    void_port_settings_pump(); assert(cutout_sets == 1);
+    const float cutout_values[] = {0, 2, 1, 7, -3, NAN, 0.4f, 1.6f};
+    const int cutout_modes[] = {0, 2, 1, 2, 0, 1, 0, 2};
+    for (int i = 0; i < 8; ++i) {
+        int sets = cutout_sets;
+        MEMF(port_storage + 4 * PORT_CUTOUT) = cutout_values[i]; void_port_settings_pump();
+        assert(void_port_cutout_margin() == cutout_modes[i] && cutout_applied == cutout_modes[i]);
+        assert(cutout_sets == sets + (i && cutout_modes[i] == cutout_modes[i - 1] ? 0 : 1));
+        void_port_settings_pump(); assert(cutout_sets == sets + (i && cutout_modes[i] == cutout_modes[i - 1] ? 0 : 1));
+    }
+    MEMF(port_storage + 4 * PORT_CUTOUT) = 1; void_port_settings_pump(); assert(cutout_applied == 1);
+''')
         checks = ''
         for name in ("hints", "zones"):
             index = "PORT_SPLIT_" + name.upper()

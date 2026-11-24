@@ -63,6 +63,18 @@ RUNTIME_IMPORTS = (
 VISIBILITY_ANCHOR = b'#define VOID_HIDDEN __attribute__((visibility("hidden")))'
 SYSTEM_LIBRARIES = {"libc.so", "libm.so", "libdl.so"}
 DEFAULT_YIELD = 0x10000
+# Link-only size. DT_ANDROID_RELA (packed "android" relocations) has been in the
+# loader since API 23. DT_RELR is not: API 26 and 27 refuse to load it, so this
+# is android and never relr/android+relr. --icf=safe folds only code whose
+# address is not significant. NDK clang 18 does not emit .llvm_addrsig unless
+# -faddrsig is passed at compile time, which these objects are not, so safe ICF
+# does not merge dispatch entries. --icf=all would: two guest entries could
+# share one host address, and llvm-symbolizer would name only one of them.
+SIZE_LINK_FLAGS = ["-Wl,--pack-dyn-relocs=android", "-Wl,--icf=safe"]
+DT_RELR = 36
+DT_RELRSZ = 35
+DT_ANDROID_REL = 0x6000000F
+DT_ANDROID_RELA = 0x60000011
 
 
 def common_root(modes, root=ROOT):
@@ -141,6 +153,35 @@ def elf_dynamic(path):
     return dict(needed=needed, soname=soname, runpath=runpath, symbols=symbols)
 
 
+def assert_android_packed_relocs(path):
+    """The library the loader maps uses Android packed relocations and not DT_RELR.
+
+    Fixture links that do not produce an ELF are ignored. A real library without
+    DT_ANDROID_REL/RELA, or with DT_RELR, does not load on every API this port
+    supports (minSdk 26)."""
+    path = Path(path)
+    data = path.read_bytes()
+    if data[:4] != b"\x7fELF" or data[4] != 2:
+        return
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
+    dynamic = [s for s in sections if s[1] == 6]
+    if len(dynamic) != 1:
+        raise SystemExit(f"{path}: packed-relocation check found no dynamic section")
+    _, _, _, _, doff, dsize, _, _, _, dentsize = dynamic[0]
+    tags = set()
+    for i in range(dsize // dentsize):
+        tag, _value = struct.unpack_from("<qQ", data, doff + i * dentsize)
+        if tag == 0:
+            break
+        tags.add(tag)
+    if DT_RELR in tags or DT_RELRSZ in tags:
+        raise SystemExit(f"{path}: DT_RELR is not supported by the API 26 and 27 loaders")
+    if DT_ANDROID_REL not in tags and DT_ANDROID_RELA not in tags:
+        raise SystemExit(f"{path}: dynamic relocations are not packed (missing DT_ANDROID_RELA)")
+
+
 def exported(info):
     return {s["name"] for s in info["symbols"] if s["defined"] and s["bind"] in (1, 2)}
 
@@ -206,14 +247,16 @@ def profile_inputs(root=ROOT):
     return rows
 
 
-def config(clang, modes, pgo, root=ROOT):
+def config(clang, modes, pgo, root=ROOT, pgo_allow_mismatch=False):
     """What the library's objects depend on besides their sources: compiler, builder, runtime
     header and profiles. Engine builds and the packager compare it with the receipt's."""
     tools = Path(root) / "tools"
     return dict(
+        **({"pgo_allow_mismatch": True} if pgo_allow_mismatch else {}),
         modes=list(modes), pgo=bool(pgo),
         compiler_sha256=sha_file(clang),
-        builder_sha256={name: sha_file(tools / name) for name in ("build_android.py", "common_lib.py")},
+        builder_sha256={name: sha_file(tools / name) for name in
+                        ("build_android.py", "common_lib.py", "dedup_transform.py")},
         runtime_sha256=sha_file(Path(root) / "android/runtime/recomp_types.h"),
         profiles={edition: sha_file(path) for edition, path in profile_inputs(root).items()} if pgo else {},
     )
@@ -354,8 +397,12 @@ def build_common(ba, args, modes):
     root.mkdir(parents=True, exist_ok=True)
     os.chdir(ba.ROOT)
     pgo = bool(args.pgo_use)
+    if hasattr(ba, "reset_dedup_state"):
+        ba.reset_dedup_state()
     inventories = {edition: module_inventory(ba, edition) for edition in EDITIONS}
     print(f"[common] transformed sources of {len(EDITIONS)} engines compared in {time.time() - started:.0f}s", flush=True)
+    if hasattr(ba, "print_dedup_stats"):
+        ba.print_dedup_stats("common")
     shared, excluded = [], {}
     for module in CANDIDATE_MODULES:
         rows = [inventories[edition].get(module) for edition in EDITIONS]
@@ -384,6 +431,24 @@ def build_common(ba, args, modes):
         print(f"[common] {module} stays in each engine: {reason}", flush=True)
     if not shared:
         raise SystemExit("[common] no module is identical in all three engines")
+    if hasattr(ba, "DEDUP_BY_MODULE"):
+        # A module that differs is excluded above. Shared text is edition-independent,
+        # so the rewritten names must match; the merged profile drops exactly those.
+        bad = []
+        names = set()
+        for module in shared:
+            sets = [frozenset(ba.DEDUP_BY_MODULE.get(edition, {}).get(module, ())) for edition in EDITIONS]
+            if len(set(sets)) != 1:
+                bad.append(module)
+            names.update(sets[0])
+        if bad:
+            raise SystemExit("[dedup] shared modules rewrote different functions in each engine: " + ", ".join(bad))
+        if hasattr(ba, "REWRITTEN"):
+            ba.REWRITTEN.clear()
+            ba.REWRITTEN.update(names)
+        print(f"[dedup] common profile drops {len(names)} functions from {len(shared)} shared modules", flush=True)
+        if pgo and hasattr(ba, "retarget_pgo_flags"):
+            ba.retarget_pgo_flags()
     yields = {module: {edition: yield_value(ba, module, edition) for edition in EDITIONS} for module in shared}
     variable = [module for module in shared if len(set(yields[module].values())) > 1]
     overrides = sorted({name for module in shared for name in inventories["toe"][module]["overrides"]})
@@ -463,7 +528,8 @@ def build_common(ba, args, modes):
     response.write_text("\n".join(str(job[1]).replace("\\", "/") for job in jobs))
     output = root / LIBRARY
     link = [str(ba.CLANG), "--target=" + ba.TARGET, "-fuse-ld=lld", "-shared", "-Wl,-soname," + LIBRARY,
-            "-Wl,--gc-sections", "-Wl,-z,nostart-stop-gc", "-Wl,-z,max-page-size=16384", "-Wl,--build-id=sha1",
+            "-Wl,--gc-sections", *SIZE_LINK_FLAGS, "-Wl,-z,nostart-stop-gc", "-Wl,-z,max-page-size=16384",
+            "-Wl,--build-id=sha1",
             "-Wl,--version-script=" + script.as_posix(), "@" + str(response), "-o", str(output), "-lm"]
     if "thinlto" in modes:
         link += ["-flto=thin", "-Wl,--lto-O2", "-Wl,-mllvm,-basic-aa-separate-storage",
@@ -475,6 +541,7 @@ def build_common(ba, args, modes):
     if result.returncode:
         print(result.stderr[-6000:])
         sys.exit(1)
+    assert_android_packed_relocs(output)
     info = elf_dynamic(output)
     expected = {PREFIX + name for name in RUNTIME_IMPORTS + tuple(overrides)} | {yield_symbol(m) for m in variable}
     unexpected = sorted(imported(info) - expected)
@@ -486,7 +553,7 @@ def build_common(ba, args, modes):
         raise SystemExit("[common] the library exports more than sub_*: " + ", ".join(n for n in exports if not n.startswith("sub_"))[:400])
     receipt = dict(
         library=LIBRARY, library_sha256=sha_file(output), modules=shared, excluded=excluded,
-        config=config(ba.CLANG, modes, pgo, ba.ROOT), profile_sha256=sha_file(args.pgo_use) if pgo else None,
+        config=config(ba.CLANG, modes, pgo, ba.ROOT, getattr(args, "pgo_allow_mismatch", False)), profile_sha256=sha_file(args.pgo_use) if pgo else None,
         sources=sources, headers=headers,
         flags=flags_by_module, imports=sorted(imported(info)), yields={m: yields[m] for m in variable},
         constant_yields={m: yields[m]["toe"] for m in shared if m not in variable},
@@ -514,7 +581,7 @@ def engine_plan(ba, args, modes, prepared_generated, rebuild=True):
     problem = None
     try:
         receipt = load_receipt(modes, ba.ROOT)
-        if receipt.get("config") != config(ba.CLANG, modes, pgo, ba.ROOT):
+        if receipt.get("config") != config(ba.CLANG, modes, pgo, ba.ROOT, getattr(args, "pgo_allow_mismatch", False)):
             problem = "built with another compiler, builder, runtime header, mode or profile"
     except ValueError as error:
         receipt, problem = None, str(error)
@@ -547,6 +614,7 @@ def engine_plan(ba, args, modes, prepared_generated, rebuild=True):
         command = [sys.executable, "-X", "utf8", str(Path(ba.__file__).resolve()), "--common", "--shared",
                    "--jobs", str(args.jobs), *("--" + flag for flag in mode_flags(modes)),
                    *(["--no-pgo"] if not pgo else []),
+                   *(["--pgo-allow-mismatch"] if getattr(args, "pgo_allow_mismatch", False) else []),
                    *(["--thinlto-jobs", str(args.thinlto_jobs)] if args.thinlto_jobs else [])]
         if subprocess.run(command, cwd=ba.ROOT).returncode:
             raise SystemExit(f"{LIBRARY} build failed")
@@ -607,7 +675,8 @@ def validate_package(engines, modes, clang, root=ROOT):
     link record and both libraries' dynamic tables."""
     receipt = load_receipt(modes, root)
     library = common_root(modes, root) / LIBRARY
-    if receipt["config"] != config(clang, modes, receipt["config"]["pgo"], root):
+    if receipt["config"] != config(clang, modes, receipt["config"]["pgo"], root,
+                                     receipt["config"].get("pgo_allow_mismatch", False)):
         raise ValueError(f"{library} was built with another compiler, builder, runtime header or profile; "
                          "rebuild it with --common")
     common_info = elf_dynamic(library)

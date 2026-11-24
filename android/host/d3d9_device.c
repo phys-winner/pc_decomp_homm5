@@ -233,8 +233,19 @@ static const void_fn d3d9_methods[] = {
 };
 static void_com_class d3d9_class = { "IDirect3D9", 17, d3d9_methods, 0 };
 
+#ifndef HOMM5_LEGACY_UI
+/* android/render (tools/build_android.py links it into the APK engine); the shell build has none. */
+__attribute__((weak)) uint32_t h5r_create9(uint32_t sdk) { (void)sdk; return 0; }
+#endif
+
 WINAPI_EXPORT("d3d9.dll", Direct3DCreate9, 1)
 {
+#ifndef HOMM5_LEGACY_UI
+    /* The launcher's native renderer (android/render, Tribes of the East): Direct3D 9 straight on
+     * OpenGL ES or Vulkan; 0 when it was not chosen or cannot start (this layer renders then). */
+    uint32_t native = h5r_create9(ARG(0));
+    if (native) return native;
+#endif
     /* The launcher's DXVK renderer (d3d9_dxvk.c); 0 when GLES was chosen or DXVK cannot start. */
     uint32_t dxvk = void_dxvk_create9(ARG(0));
     if (dxvk) return dxvk;

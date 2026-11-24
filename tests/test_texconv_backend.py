@@ -85,7 +85,7 @@ public class BackendCheck {
 '''
 
 
-@unittest.skipUnless(LAUNCHER is not None and PLATFORM_JAR.is_file(), "the launcher base and android-37.0 are required")
+@unittest.skipUnless(LAUNCHER is not None and PLATFORM_JAR.is_file(), "the launcher base and android-37.2 are required")
 class TexconvBackendTest(unittest.TestCase):
     def test_backend_over_production_textures(self):
         out = ROOT / "build/tests/texconv-backend"
@@ -110,7 +110,8 @@ class TexconvBackendTest(unittest.TestCase):
         classes = out / "classes"
         if classes.exists():
             shutil.rmtree(classes)
-        javac(classes, [*map(Path, prepared["sources"]), APP / "TexconvBackend.java", source / "Textures.java", source / "BackendCheck.java"])
+        javac(classes, [*map(Path, prepared["sources"]), APP / "Games.java", APP / "TexconvBackend.java",
+                        source / "Textures.java", source / "BackendCheck.java"])
         self.assertIn("PASS TexconvBackend", java(classes, "org.homm5.port.BackendCheck"))
 
     def test_port_json_names_the_backend_and_the_textures_feature_stays(self):

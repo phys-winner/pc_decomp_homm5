@@ -14,6 +14,38 @@
 #include "input.h"
 #include "touch.h"
 
+#if defined(VOID_ANDROID_APP) && !defined(HOMM5_LEGACY_UI)
+#include <jni.h>
+/* GameActivity's modes of the native renderers (android/render, Tribes of the East only), beside
+ * android/dxvk/bridge_abi.h's HOMM5_RENDERER_GLES / _DXVK / _TURNIP (0-2). */
+enum { RENDERER_NATIVE_GLES = 3, RENDERER_NATIVE_VULKAN = 4 };
+void h5r_select(int backend, const char *shaders);
+int h5r_active_backend(void);
+
+/* A native mode: Direct3DCreate9 (d3d9_device.c) asks android/render first; `folder` holds the
+ * shader library (Assets.shaders). 1 when the mode was a native one. */
+static int native_renderer_select(JNIEnv *env, jint mode, jstring folder)
+{
+    if (mode != RENDERER_NATIVE_GLES && mode != RENDERER_NATIVE_VULKAN) return 0;
+    const char *f = folder ? (*env)->GetStringUTFChars(env, folder, NULL) : NULL;
+    if (f) {
+        h5r_select(mode == RENDERER_NATIVE_VULKAN ? 2 : 1, f);
+        (*env)->ReleaseStringUTFChars(env, folder, f);
+    }
+    return 1;
+}
+
+static int native_renderer_active(void)
+{
+    int backend = h5r_active_backend();
+    return backend == 2 ? RENDERER_NATIVE_VULKAN : backend == 1 ? RENDERER_NATIVE_GLES : -1;
+}
+#elif defined(VOID_ANDROID_APP)
+#include <jni.h>
+static int native_renderer_select(JNIEnv *env, jint mode, jstring folder) { (void)env; (void)folder; return mode == 3 || mode == 4; }
+static int native_renderer_active(void) { return -1; }
+#endif
+
 /* Every APK engine carries the DXVK side (2026-11-14); it starts only when the launcher chose a
  * DXVK mode and the APK has libh5dxvk.so (tools/build_game_apk.py), else OpenGL ES renders.
  * -DHOMM5_NO_DXVK keeps the stubs below. */
@@ -503,6 +535,7 @@ JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeRenderer(JNIEnv *e
     jstring library_dir, jstring cache)
 {
     (void)type;
+    if (native_renderer_select(env, mode, library_dir)) return;
     if (mode < HOMM5_RENDERER_GLES || mode > HOMM5_RENDERER_TURNIP || !library_dir || !cache || dxvk_state) return;
     const char *l = (*env)->GetStringUTFChars(env, library_dir, NULL), *c = (*env)->GetStringUTFChars(env, cache, NULL);
     if (l && c) {
@@ -518,6 +551,8 @@ JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeRenderer(JNIEnv *e
 JNIEXPORT jint JNICALL Java_org_homm5_port_GameActivity_nativeRendererActive(JNIEnv *env, jclass type)
 {
     (void)env; (void)type;
+    int native = native_renderer_active();
+    if (native >= 0) return native;
     return dxvk_state > 0 ? dxvk_mode : dxvk_state < 0 ? HOMM5_RENDERER_GLES : -1;
 }
 
@@ -528,12 +563,14 @@ JNIEXPORT jint JNICALL Java_org_homm5_port_GameActivity_nativeRendererActive(JNI
 JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeRenderer(JNIEnv *env, jclass type, jint mode,
     jstring library_dir, jstring cache)
 {
-    (void)env; (void)type; (void)mode; (void)library_dir; (void)cache;
+    (void)type; (void)cache;
+    native_renderer_select(env, mode, library_dir);
 }
 JNIEXPORT jint JNICALL Java_org_homm5_port_GameActivity_nativeRendererActive(JNIEnv *env, jclass type)
 {
     (void)env; (void)type;
-    return 0;
+    int native = native_renderer_active();
+    return native >= 0 ? native : 0;
 }
 #endif
 uint32_t void_dxvk_create9(uint32_t sdk) { (void)sdk; return 0; }

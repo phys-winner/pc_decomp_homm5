@@ -9,14 +9,17 @@
 
 static const char d3d_cubic_glsl[] =
 "#ifndef VP_FILTER_OPAQUE\n#define VP_FILTER_OPAQUE 0\n#endif\n"
+"#ifndef VP_FILTER_PREMULT\n#define VP_FILTER_PREMULT false\n#endif\n"
 "float vpCubic(float x){x=abs(x);return x<1.0?1.5*x*x*x-2.5*x*x+1.0:x<2.0?-.5*x*x*x+2.5*x*x-4.0*x+2.0:0.0;}\n"
 "vec4 vpCubicSample(highp sampler2D image,highp vec2 uv){\n"
 " vec2 size=vec2(textureSize(image,0)),p=uv*size-.5,f=floor(p);vec4 sum=vec4(0.0);\n"
 " for(int y=-1;y<=2;++y)for(int x=-1;x<=2;++x){vec2 o=vec2(x,y);\n"
-"  vec4 c=texture(image,(f+o+.5)/size);\n"
+/* UI kernels must not wrap the opposite sprite edge through the inherited sampler. */
+"  vec4 c=VP_FILTER_PREMULT?texelFetch(image,clamp(ivec2(f)+ivec2(x,y),ivec2(0),textureSize(image,0)-1),0):texture(image,(f+o+.5)/size);\n"
 "#if VP_FILTER_OPAQUE\n c.a=1.0;\n#endif\n"
-" c.rgb*=c.a;sum+=c*vpCubic(p.x-f.x-o.x)*vpCubic(p.y-f.y-o.y);}\n"
-" sum=clamp(sum,0.0,1.0);sum.rgb=sum.a>0.00001?clamp(sum.rgb/sum.a,0.0,1.0):vec3(0.0);return sum;}\n";
+" c.rgb=VP_FILTER_PREMULT?min(c.rgb,vec3(c.a)):c.rgb*c.a;sum+=c*vpCubic(p.x-f.x-o.x)*vpCubic(p.y-f.y-o.y);}\n"
+" sum=clamp(sum,0.0,1.0);sum.rgb=VP_FILTER_PREMULT?min(sum.rgb,vec3(sum.a)):"
+"sum.a>0.00001?clamp(sum.rgb/sum.a,0.0,1.0):vec3(0.0);return sum;}\n";
 
 /* Rewrites only ordinary texture lookups; explicit LOD/gradient/depth reads keep their D3D meaning. */
 static inline char *d3d_ui_filter_source(const char *source)

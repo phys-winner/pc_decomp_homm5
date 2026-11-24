@@ -223,7 +223,7 @@ public class RuntimeCheck {
         subprocess.run([str(JAVA / "javac.exe"), "--release", "8", "-cp", str(self.out), "-d", str(self.out), str(harness)], check=True)
         subprocess.run([str(JAVA / "java.exe"), "-ea", "-cp", str(self.out), "org.homm5.port.RuntimeCheck"], check=True)
 
-    @unittest.skipUnless(LAUNCHER is not None and PLATFORM_JAR.is_file(), "the launcher base and android-37.0 are required")
+    @unittest.skipUnless(LAUNCHER is not None and PLATFORM_JAR.is_file(), "the launcher base and android-37.2 are required")
     def test_production_java_callers_compile(self):
         prepared = prepare(self.out / "launcher")
         javac(self.out / "android", [*sorted(JAVA_SOURCE.glob("*.java")), *map(Path, prepared["sources"])])

@@ -1059,6 +1059,11 @@ static long cpu_value(int cpu, const char *name)
     return value;
 }
 
+long void_cpu_max_freq(int cpu)
+{
+    return cpu_value(cpu, "cpufreq/cpuinfo_max_freq");
+}
+
 static void big_cores_init(void)
 {
     const char *env = getenv("VOID_BIG_CORES");
@@ -1069,7 +1074,7 @@ static void big_cores_init(void)
     long value[CPU_SETSIZE];
     int cpus = 0, use_capacity = cpu_value(0, "cpu_capacity") > 0;
     for (; cpus < CPU_SETSIZE; ++cpus) {
-        value[cpus] = use_capacity ? cpu_value(cpus, "cpu_capacity") : cpu_value(cpus, "cpufreq/cpuinfo_max_freq");
+        value[cpus] = use_capacity ? cpu_value(cpus, "cpu_capacity") : void_cpu_max_freq(cpus);
         if (value[cpus] <= 0) break;
     }
     long best = 0, worst = 0;
@@ -1123,11 +1128,34 @@ static void pin_checked(int rc, int err)
     else void_log("[void] affinity of %d (%s): %llx, now %llx", t_tid, name, wanted, applied);
 }
 
+/* Lazy renewal of the pins (void_pin_renewal_lazy, set by an engine that wants it: Tribes of the East's
+ * fmod_output.c): a thread is pinned again when the activity's lifecycle moved on (Android may reset
+ * affinity then; void_audio_pause_state counts the transitions) or a second after its last pin, not at every
+ * acquisition of the machine: sched_setaffinity was 7-8 % of FMOD's mixer thread and a syscall per hand-over
+ * of the game's thread (the test tablet profile, 2026-11-21). Off: every acquisition pins, as before. */
+static _Atomic int pin_renewal_lazy;
+void void_pin_renewal_lazy(int on) { atomic_store(&pin_renewal_lazy, on != 0); }
+
+static int pin_still_fresh(void)
+{
+    static __thread uint64_t epoch = UINT64_MAX, pinned_ns;
+    if (!atomic_load_explicit(&pin_renewal_lazy, memory_order_relaxed)) return 0;
+    struct timespec coarse;
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &coarse);
+    uint64_t now = (uint64_t)coarse.tv_sec * 1000000000ull + (uint64_t)coarse.tv_nsec;
+    uint64_t current = void_audio_pause_state() >> 1;
+    if (current == epoch && now - pinned_ns < 1000000000ull) return 1;
+    epoch = current;
+    pinned_ns = now;
+    return 0;
+}
+
 static void pin_guest_thread(void)
 {
     pthread_once(&big_cores_once, big_cores_init);
     if (t_slot < 0) slot_register();
     if (!big_cores_count) return;
+    if (pin_still_fresh()) return;
     int rc = sched_setaffinity(0, sizeof big_cores, &big_cores);
     pin_checked(rc, rc ? errno : 0);
 }

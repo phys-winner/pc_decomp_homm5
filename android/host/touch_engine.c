@@ -60,6 +60,11 @@ static int touch_mode;
 static uint64_t cursor_started_ns;
 static float touch_cursor_x = -1, touch_cursor_y = -1;
 static struct { uint32_t screen; float x, y; uint64_t frame; int pending; } pointer_text;
+static struct {
+    int dragging;
+    uint64_t down_ns, tap_ns;
+    float tap_x, tap_y, remainder_x, remainder_y;
+} mouse;
 static void_fn original_cursor;
 static void_fn original_cursor_draw;
 static void_fn original_cursor_hardware_query;
@@ -100,9 +105,9 @@ void void_touch_frame_presented(void) { ++touch_frame; }
 int void_touch_engine_ready(int kind)
 {
     if (kind == TOUCH_ABORT || kind == TOUCH_POINTER || kind == TOUCH_PAD_CAMERA) return 1;
-    if (kind == TOUCH_BEGIN && gesture.retiring && touch_frame == gesture.release_frame) return 0;
+    if ((kind == TOUCH_BEGIN || kind == TOUCH_MOUSE_BUTTON) && gesture.retiring && touch_frame == gesture.release_frame) return 0;
     return !(gesture.active && gesture.ui &&
-             (kind == TOUCH_TAP || kind == TOUCH_DOUBLE_TAP) && touch_frame == gesture.begin_frame);
+             (kind == TOUCH_TAP || kind == TOUCH_DOUBLE_TAP || kind == TOUCH_MOUSE_BUTTON) && touch_frame == gesture.begin_frame);
 }
 
 static uint32_t read32(uint32_t address)
@@ -1695,11 +1700,7 @@ static int troop_drop(float x,float y)
 
 static int resurrection_split(void)
 {
-#ifdef HOMM5_LEGACY_UI
-    return 0;
-#else
     return read32(gesture.screen) == 0x00E42A1Cu;
-#endif
 }
 
 static struct { troop_cell source; uint32_t helper,held,count,type,remaining; uint64_t deadline; } troop_preview;
@@ -3818,6 +3819,7 @@ static void adventure_double(float x, float y)
 
 void void_touch_engine_init(void)
 {
+    memset(&mouse, 0, sizeof mouse);
     if (!original_combat_direct) {
         original_combat_direct = void_dispatch_find(0x00542420u);
         if (original_combat_direct) void_dispatch_add(0x00542420u, combat_direct_commit);
@@ -3880,11 +3882,104 @@ static float cursor_axis(float point, int dimension, float offset)
     return point + distance * t * t * (3 - 2 * t);
 }
 
+static int mouse_drag_at(float x, float y)
+{
+    touch_gesture previous = gesture;
+    memset(&gesture, 0, sizeof gesture);
+    gesture.screen = current_screen();
+    gesture.root = read32(gesture.screen + 0xA0);
+    gesture.kind = screen_kind(gesture.screen);
+    uint32_t helper = read32(gesture.screen + 0x150);
+    troop_cell portrait;
+    int claim = gesture.root && ui_idle() &&
+        (dnd_claim_at(helper, x, y) || troop_portrait_at(x, y, &portrait) ||
+         (gesture.kind == SCREEN_COMBAT && read32(gesture.screen + 0x2E0) == 0x1000 &&
+          placement_reserve_slot(x, y) >= 0));
+    if (!same_screen()) claim = 0;
+    gesture = previous;
+    return claim;
+}
+
+static void mouse_event(const void_touch_event *event)
+{
+    uint32_t x, y;
+    void_input_cursor(&x, &y);
+    const void_touch_event pointer = {.kind = TOUCH_POINTER, .scale = 1};
+    if (event->kind == TOUCH_MOUSE_MOVE) {
+        float px = event->x, py = event->y;
+        if (event->dx) {
+            px += mouse.remainder_x; py += mouse.remainder_y;
+            mouse.remainder_x = px - truncf(px); mouse.remainder_y = py - truncf(py);
+            px = x + truncf(px); py = y + truncf(py);
+        } else mouse.remainder_x = mouse.remainder_y = 0;
+        int w, h; void_input_screen_size(&w, &h);
+        int nx = (int)fminf((float)(w - 1), fmaxf(0, px)), ny = (int)fminf((float)(h - 1), fmaxf(0, py));
+        if (!mouse.dragging) void_touch_engine_event(&pointer);
+        if (nx != (int)x || ny != (int)y) void_input_mouse_move(nx - (int)x, ny - (int)y);
+        if (mouse.dragging && gesture.active &&
+            (gesture.panning || hypotf(nx - gesture.start_x, ny - gesture.start_y) >= 4)) {
+            const void_touch_event drag = {
+                .kind = void_perf_now_ns() - mouse.down_ns >= 450000000ull ? TOUCH_HOLD_DRAG : TOUCH_PAN,
+                .x = (float)nx, .y = (float)ny, .scale = 1};
+            void_touch_engine_event(&drag);
+        }
+        return;
+    }
+    if (event->kind == TOUCH_MOUSE_BUTTON) {
+        if (event->dx < 0 || event->dx > 7 || event->dx != truncf(event->dx)) return;
+        int button = (int)event->dx, down = event->dy != 0;
+        if (button == 0 && !down && mouse.dragging) {
+            if (gesture.active) {
+                if (!gesture.panning) {
+                    uint64_t now = void_perf_now_ns();
+                    int twice = mouse.tap_ns && now - mouse.tap_ns < 300000000ull &&
+                        hypotf(x - mouse.tap_x, y - mouse.tap_y) < 32;
+                    const void_touch_event tap = {.kind = twice ? TOUCH_DOUBLE_TAP : TOUCH_TAP,
+                        .x = (float)x, .y = (float)y, .scale = 1};
+                    void_touch_engine_event(&tap);
+                    mouse.tap_ns = twice ? 0 : now; mouse.tap_x = (float)x; mouse.tap_y = (float)y;
+                } else mouse.tap_ns = 0;
+                const void_touch_event end = {.kind = TOUCH_END, .x = (float)x, .y = (float)y, .scale = 1};
+                void_touch_engine_event(&end);
+            }
+            mouse.dragging = 0;
+            touch_mode = 0;
+            return;
+        }
+        if (down) void_touch_engine_event(&pointer);
+        if (button == 0 && down && mouse_drag_at((float)x, (float)y)) {
+            mouse.dragging = 1; mouse.down_ns = void_perf_now_ns();
+            const void_touch_event begin = {.kind = TOUCH_BEGIN, .x = (float)x, .y = (float)y, .scale = 1};
+            void_touch_engine_event(&begin);
+            return;
+        }
+        void_input_mouse_button(button, down);
+        if (button == 0 && down) {
+            const void_touch_event click = {.kind = TOUCH_POINTER_CLICK, .x = (float)x, .y = (float)y, .scale = 1};
+            void_touch_engine_event(&click);
+        }
+        return;
+    }
+    if (!event->dy || fabsf(event->dy) > 12000) return;
+    void_touch_engine_event(&pointer);
+    uint32_t screen = current_screen();
+    int kind = screen_kind(screen);
+    /* Apply each impulse once; a polled DirectInput Z snapshot can merge opposite impulses. */
+    if (kind != SCREEN_MENU && !ui_pick(screen, (float)x, (float)y) && current_screen() == screen &&
+        void_touch_camera(screen, kind == SCREEN_TOWN ? 2 : kind == SCREEN_COMBAT ? 1 : 0,
+            (float)x, (float)y, 0, 0, powf(1.1f, event->dy / 120), 0)) return;
+    void_input_mouse_wheel((int)event->dy);
+}
+
 void void_touch_engine_event(const void_touch_event *event)
 {
     if (!event || !isfinite(event->x) || !isfinite(event->y) ||
         !isfinite(event->dx) || !isfinite(event->dy) || !isfinite(event->scale) ||
         !isfinite(event->rotation)) return;
+    if (event->kind == TOUCH_MOUSE_MOVE || event->kind == TOUCH_MOUSE_BUTTON || event->kind == TOUCH_MOUSE_WHEEL) {
+        mouse_event(event);
+        return;
+    }
     if (event->kind == TOUCH_ARMY_ACTION) {
         if (event->x>=0 && event->x<=0xFFFFFF && event->y>=0 && event->y<=3)
             army_actions_command((uint32_t)event->x,(unsigned)event->y);
@@ -3896,7 +3991,7 @@ void void_touch_engine_event(const void_touch_event *event)
     if (event->kind != TOUCH_ABORT && event->kind != TOUCH_POINTER && event->kind != TOUCH_POINTER_CLICK &&
         event->kind != TOUCH_PAD_CAMERA && event->kind != TOUCH_TRANSFORM && event->kind != TOUCH_TILT &&
         event->kind != TOUCH_THREE_FINGER_TAP && event->kind != TOUCH_CONSOLE_TOGGLE && event->kind != TOUCH_TWO_FINGER_TAP &&
-        event->kind != TOUCH_TWO_FINGER_BEGIN && event->kind != TOUCH_TWO_FINGER_CANCEL && event->x >= 0 && event->y >= 0) {
+        event->kind != TOUCH_TWO_FINGER_BEGIN && event->kind != TOUCH_TWO_FINGER_CANCEL && !mouse.dragging && event->x >= 0 && event->y >= 0) {
         float ox = void_port_cursor_offset(0), oy = void_port_cursor_offset(1);
         if (ox != 0 || oy != 0) {
             int width, height; void_input_screen_size(&width, &height);
@@ -3947,6 +4042,7 @@ void void_touch_engine_event(const void_touch_event *event)
         return;
     }
     if (event->kind==TOUCH_ABORT) {
+        mouse.dragging = 0;
         army_actions_clear();
         combat_pending_clear();
         split_zone_hide();

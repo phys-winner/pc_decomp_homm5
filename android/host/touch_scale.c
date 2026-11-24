@@ -1,5 +1,6 @@
 /* Native UI virtual coordinates; the renderer and camera keep their resolution. */
 #include "host.h"
+#include "audio_native.h"
 #include "input.h"
 #include "touch.h"
 #include <math.h>
@@ -14,6 +15,10 @@ static int scale_percent = 100;
 static struct { int width, height, edge[4]; } safe_pending, safe_current;
 static float safe_active[4];
 static uint32_t safe_root;
+/* The cutout margin (port_settings.c: port_cutout_margin, latched by the frame pump):
+   0 none, 1 description screens, 2 every screen. safe_applied: a root other than the
+   current one may still hold an inset parent rectangle. */
+static int safe_mode = 1, safe_mode_pending = 1, safe_applied;
 static uint32_t viewport_scratch;
 static struct {
     uint32_t screen, root, type;
@@ -24,6 +29,17 @@ static struct {
    element of it would not fit on the screen otherwise. */
 static struct { uint32_t screen; int requested, percent; } fit;
 static struct { uint32_t screen, root; float width, height; } loading_layout;
+/* A screen can keep drawing underneath the current screen. Its layout and
+   conversion to pixels must use the same canvas until it becomes current again. */
+typedef struct {
+    uint32_t screen, root, window, type, resource;
+    float width, height;
+    int requested, percent;
+    struct { uint32_t widget, window, placement; float width, height, x, y; } modal;
+} scale_layer;
+static scale_layer layers[64];
+static unsigned next_layer, drawing_layer;
+static struct { uint32_t method; void_fn original; } layer_draw_hooks[64];
 
 static uint32_t scale_read32(uint32_t address)
 {
@@ -68,6 +84,91 @@ static uint32_t scale_root(uint32_t screen, int require_idle)
 static uint32_t scale_screen_root(uint32_t screen)
 {
     return scale_root(screen, 1);
+}
+
+static int scale_layer_live(const scale_layer *layer)
+{
+    return layer->screen && scale_read32(layer->screen) == layer->type &&
+           scale_root(layer->screen, 0) == layer->root &&
+           scale_read32(layer->root + 0xC8) == layer->resource;
+}
+
+/* CWindowScreen's native modal owner (the same field used to restrict pointer hits). */
+static uint32_t scale_modal_widget(uint32_t root)
+{
+    return scale_read32(root - 0xF8 + 0x1F4);
+}
+
+static void scale_draw_in_canvas(void_fn draw, float width, float height)
+{
+    const float saved_w = MEMF(0x00F74BE0u), saved_h = MEMF(0x00F74BE4u);
+    MEMF(0x00F74BE0u) = width;
+    MEMF(0x00F74BE4u) = height;
+    ++drawing_layer;
+    draw();
+    --drawing_layer;
+    MEMF(0x00F74BE0u) = saved_w;
+    MEMF(0x00F74BE4u) = saved_h;
+}
+
+static void scale_layer_draw(void)
+{
+    uint32_t method = scale_read32(scale_read32(g_ecx) + 0x38);
+    unsigned hook = 0;
+    while (hook < sizeof layer_draw_hooks / sizeof *layer_draw_hooks &&
+           layer_draw_hooks[hook].method != method) ++hook;
+    if (hook == sizeof layer_draw_hooks / sizeof *layer_draw_hooks || !layer_draw_hooks[hook].original) return;
+    void_fn draw = layer_draw_hooks[hook].original;
+    for (unsigned i = 0; i < sizeof layers / sizeof *layers; ++i) {
+        const scale_layer *layer = &layers[i];
+        if (layer->window == g_ecx && layer->width > 0 && scale_layer_live(layer)) {
+            scale_draw_in_canvas(draw, layer->width, layer->height);
+            return;
+        }
+        if (layer->modal.window == g_ecx && scale_layer_live(layer) &&
+            scale_modal_widget(layer->root) == layer->modal.widget) {
+            scale_draw_in_canvas(draw, layer->modal.width, layer->modal.height);
+            return;
+        }
+    }
+    draw();
+}
+
+static uint32_t scale_hook_draw(uint32_t widget)
+{
+    /* IWindow is the virtual base reached through the complete CWindow's +0x10 table. */
+    uint32_t window = scale_virtual_base(widget + 0x0C, 8);
+    if (!window) return 0;
+    uint32_t method = scale_read32(scale_read32(window) + 0x38);
+    if (!method) return 0;
+    for (unsigned i = 0; i < sizeof layer_draw_hooks / sizeof *layer_draw_hooks; ++i) {
+        if (layer_draw_hooks[i].method == method) return window;
+        if (!layer_draw_hooks[i].method) {
+            void_fn original = void_dispatch_find(method);
+            if (!original || original == scale_layer_draw) return 0;
+            layer_draw_hooks[i].method = method;
+            layer_draw_hooks[i].original = original;
+            void_dispatch_add(method, scale_layer_draw);
+            return window;
+        }
+    }
+    return 0;
+}
+
+static scale_layer *scale_layer_current(uint32_t screen)
+{
+    uint32_t root = screen ? scale_root(screen, 0) : 0;
+    if (!root) return NULL;
+    for (unsigned i = 0; i < sizeof layers / sizeof *layers; ++i) {
+        scale_layer *layer = &layers[i];
+        if (layer->screen == screen && layer->root == root && scale_layer_live(layer)) return layer;
+    }
+    uint32_t window = scale_hook_draw(root - 0xF8);
+    if (!window) return NULL;
+    scale_layer *layer = &layers[next_layer++ % (sizeof layers / sizeof *layers)];
+    *layer = (scale_layer){.screen = screen, .root = root, .window = window,
+                           .type = scale_read32(screen), .resource = scale_read32(root + 0xC8)};
+    return layer;
 }
 
 #ifdef HOMM5_LEGACY_UI
@@ -147,11 +248,43 @@ static int scale_viewport_apply(void)
     return isfinite(viewport.actual_x) && isfinite(viewport.actual_y);
 }
 
+/* The screens that keep clear of a display cutout. A description screen has the hero
+   screen's layout: its root spans the canvas (ALIGN_SCREEN) and a 512-wide page sits at
+   its low edge (x 60), the bookmark tabs at x 2..89, where a landscape cutout covers them.
+   The ToE classes (primary vtables, their CBaseScreen at offset 0) and their resources; the
+   1.6/2.1 contracts map each vtable to the same RTTI class of their engine (the port's
+   legacy_widescreen gives their resources the same page layout). */
+static int scale_safe_screen(uint32_t screen)
+{
+    uint32_t type = scale_read32(screen);
+    if (!type) return 0;
+    static const uint32_t pages[] = {
+        0x00E3584Cu, /* CHeroScreen2: hero details and the meeting/exchange (HeroScreen3) */
+        0x00E2BF74u, /* CTavernScreen: hire, rumours and thieves' guild (TavernScreen) */
+        0x00E3673Cu, /* CHireScreen: creature hire and caravans (HireCreatures) */
+        0x00E403BCu, /* CCreatureInfoScreen (CreatureInfo) */
+        0x00E2B4F4u, /* CMarketplaceAndMailScreen (MarketplaceAndMail) */
+        0x00E2C59Cu, /* CCreatureArtifactsUser: Academy creature artifacts (AcademyCreatureArtifacts) */
+        0x00E4094Cu, /* CGhostInfo (GhostInfo) */
+        0x00E2B814u, /* CMageGuild2 (MageGuild) */
+        0x00E2E24Cu, /* CTownInfoScreen (TownInfo) */
+    };
+    if (safe_mode <= 0) return 0;
+    /* Always: every screen but two. The loading screen lays out its own root before its
+       progress draws (void_touch_loading_frame) and has nothing at an edge. The town build
+       tree (CTownBuildScreen, TownBuildNew) keeps its native root: its root-owned arrows follow
+       the holder only on a zero-origin root (scale_town_holder), and its building icons start
+       at x 118, clear of a cutout band. */
+    if (safe_mode >= 2) return type != 0x00E34674u && type != 0x00E2D9D4u;
+    for (unsigned i = 0; i < sizeof pages / sizeof *pages; ++i)
+        if (type == pages[i]) return 1;
+    return 0;
+}
+
 static void scale_cutout_insets(uint32_t screen, float width, float height, float edge[4])
 {
     memset(edge, 0, 4 * sizeof *edge);
-    /* HeroScreen3 owns both hero details and the native meeting/exchange UI. */
-    if (scale_read32(screen) != 0x00E3584Cu || safe_current.width <= 0 || safe_current.height <= 0) return;
+    if (!scale_safe_screen(screen) || safe_current.width <= 0 || safe_current.height <= 0) return;
     int w, h;
     void_input_screen_size(&w, &h);
     if (w <= 0 || h <= 0) return;
@@ -167,7 +300,7 @@ static void scale_cutout_insets(uint32_t screen, float width, float height, floa
 
 static int scale_safe_owner(uint32_t owner)
 {
-    return safe_root && owner == safe_root && scale_read32(viewport.screen) == 0x00E3584Cu;
+    return safe_root && owner == safe_root && scale_safe_screen(viewport.screen);
 }
 
 /* The screen's root keeps the 1024x768 frame its windows are drawn for, anchored at
@@ -208,9 +341,29 @@ static int scale_viewport_ready(float width, float height)
     float base_y = vertical == 1 ? (canvas_h - 768) * 0.5f : vertical == 2 ? canvas_h - 768 : 0;
     viewport.screen = screen; viewport.root = root; viewport.type = scale_read32(screen);
     viewport.width = width; viewport.height = height;
-    viewport.rect[0] = base_x + edge[0]; viewport.rect[1] = base_y + edge[1];
-    viewport.rect[2] = base_x + span_w - edge[2]; viewport.rect[3] = base_y + span_h - edge[3];
-    if (scale_viewport_apply()) return 1;
+    const float frame[4] = {base_x, base_y, base_x + span_w, base_y + span_h};
+    const float inner[4] = {edge[0], edge[1], canvas_w - edge[2], canvas_h - edge[3]};
+    for (int axis = 0; axis < 2; ++axis) {
+        float lo = frame[axis], hi = frame[axis + 2];
+        if (hi - lo <= inner[axis + 2] - inner[axis]) {
+            /* A 1024x768 frame that fits beside the cutout moves there whole (a centred one
+               usually already is): its windows keep their own layout. */
+            float shift = lo < inner[axis] ? inner[axis] - lo : hi > inner[axis + 2] ? inner[axis + 2] - hi : 0;
+            viewport.rect[axis] = lo + shift; viewport.rect[axis + 2] = hi + shift;
+        } else {
+            /* A frame spanning the canvas (ALIGN_SCREEN) narrows to the cutout's inner side. */
+            viewport.rect[axis] = fmaxf(lo, inner[axis]);
+            viewport.rect[axis + 2] = fminf(hi, inner[axis + 2]);
+        }
+    }
+    if (safe_root) safe_applied = 1;
+    if (scale_viewport_apply()) {
+        if (safe_root)
+            VLOG("[touch] ui-safe screen=%08X type=%08X mode=%d root=%.1f,%.1f..%.1f,%.1f edge=%.0f,%.0f,%.0f,%.0f",
+                 screen, viewport.type, safe_mode, viewport.rect[0], viewport.rect[1], viewport.rect[2],
+                 viewport.rect[3], edge[0], edge[1], edge[2], edge[3]);
+        return 1;
+    }
     viewport.root = 0;
     return 0;
 }
@@ -263,6 +416,15 @@ static float scale_clamp(float lo, float size, float view)
     return roundf(fminf(fmaxf(lo, 0), view - size));
 }
 
+/* UI 200% halves the 100% canvas. A dialog centred on that canvas then has its
+   centre on the shrunk view's far edge; clamping it to view-size pins the plate
+   in the corner. A window that merely sits past the edge still clamps. */
+static int scale_centred_on_full(float lo, float size, float view)
+{
+    float centre = lo + size * 0.5f;
+    return size + 2.0f < view && lo < view && lo + size > view && centre >= view - 2.0f;
+}
+
 /* The shift that brings [lo, lo+size) of a frame [frame_lo, frame_hi) onto the
    screen's [0, view): to the edge it belongs to (its mode, else where it is drawn
    in the frame), or the centre, and never past an edge when it fits. */
@@ -271,7 +433,10 @@ static float scale_anchor_shift(uint32_t mode, float lo, float size, float frame
     float frame = frame_hi - frame_lo;
     if (frame <= view + 0.5f) {
         /* Self-positioned dialogs may retain their old position after the root has resized. */
-        if (mode != 2 && size <= view) return scale_clamp(lo, size, view) - lo;
+        if (mode != 2 && size <= view) {
+            if (scale_centred_on_full(lo, size, view)) return (view - size) * 0.5f - lo;
+            return scale_clamp(lo, size, view) - lo;
+        }
         return 0;
     }
     float centre = (lo + size * 0.5f - frame_lo) / frame, shift;
@@ -648,8 +813,13 @@ static void scale_anchor(uint32_t parent, unsigned depth, scale_pass *pass)
             float top = scale_safe_owner(owner) ? safe_active[1] : 0;
             float right = scale_safe_owner(owner) ? safe_active[2] : 0;
             float bottom = scale_safe_owner(owner) ? safe_active[3] : 0;
-            float keep_x = left + scale_clamp(x - left, size[0], pass->view_w - left - right);
-            float keep_y = top + scale_clamp(y - top, size[1], pass->view_h - top - bottom);
+            float span_x = pass->view_w - left - right, span_y = pass->view_h - top - bottom;
+            float keep_x = scale_centred_on_full(x - left, size[0], span_x)
+                               ? left + (span_x - size[0]) * 0.5f
+                               : left + scale_clamp(x - left, size[0], span_x);
+            float keep_y = scale_centred_on_full(y - top, size[1], span_y)
+                               ? top + (span_y - size[1]) * 0.5f
+                               : top + scale_clamp(y - top, size[1], span_y);
             if (size[0] < 1 || size[1] < 1 || (keep_x == x && keep_y == y)) continue;
             shift[0] = keep_x - position[0];
             shift[1] = keep_y - position[1];
@@ -673,14 +843,16 @@ static int scale_fits(uint32_t root, int anchor, float width, float height, floa
 {
     scale_pass pass = {.view_w = width, .view_h = height, .anchor = anchor, .remaining = 4096, .hud_top = height, .map_bottom = height};
     if (!scale_is_root(root)) return 0;
+    /* The canvas is smaller than the 100% one; a cutout-only pass keeps the native camera frames. */
+    int enlarged = width < base_w - 0.5f || height < base_h - 0.5f;
     scale_anchor(root, 0, &pass);
     /* Both ends of the combat HUD must fit together, not merely on their own. */
     if (pass.combat_left > 0 && pass.combat_right > 0)
         pass.need_w = fmaxf(pass.need_w, pass.combat_left + pass.combat_right);
     /* The enlarged HUD is compensated as soon as it is measured, before stack labels appear. */
-    if (anchor && scale_read32(viewport.screen) == 0x00E1DA84u)
+    if (anchor && enlarged && scale_read32(viewport.screen) == 0x00E1DA84u)
         void_touch_combat_frame(viewport.screen, width, height, pass.hud_top, pass.stack_top, pass.stack_bottom);
-    if (anchor && scale_read32(viewport.screen) == 0x00E230E4u)
+    if (anchor && enlarged && scale_read32(viewport.screen) == 0x00E230E4u)
         void_touch_adventure_frame(viewport.screen, height, pass.map_army ? pass.map_top : 0,
                                     pass.map_army ? pass.map_bottom : height);
     if (pass.moved) VLOG("[touch] ui-anchor root=%08X moved=%u view=%.0fx%.0f", root, pass.moved, width, height);
@@ -863,12 +1035,108 @@ static void scale_refresh_text(void)
     }
 }
 
+static int scale_relayout_layer(const scale_layer *layer)
+{
+    if (!layer || !scale_layer_live(layer)) return 0;
+#ifdef HOMM5_LEGACY_UI
+    if (!viewport_scratch) viewport_scratch = void_galloc(16);
+    if (!viewport_scratch || !void_vm_writable(viewport_scratch, 16)) return 0;
+    void_touch_console_close();
+    void_touch_legacy_root_rect(layer->root, viewport_scratch);
+    void_call_guest_this(0x00487990u, layer->root, 1, &viewport_scratch);
+    void_call_guest_this(0x00488220u, layer->root - 0xF8, 0, NULL);
+#else
+    void_call_guest_this(0x00488330u, layer->root, 0, NULL);
+#endif
+    unsigned remaining = 4096;
+    scale_refresh_window(layer->root - 0xF8, 0, &remaining);
+    return 1;
+}
+
+/* Modal windows such as JoinFlee are attached to the map's root. The original
+   input path already gives them exclusive hits, so the current canvas can be
+   the modal's while the map and the modal each draw with their own canvas. */
+static int scale_fit_modal(scale_layer *layer, int requested, float base_w, float base_h)
+{
+    if (!layer || layer->width <= 0 || requested <= 100) return 0;
+    uint32_t widget = scale_modal_widget(layer->root);
+    if (!widget) return 0;
+    uint32_t placement = scale_placement(widget);
+    uint32_t root = layer->root - 0xF8, owner = scale_read32(widget + 0x28);
+    for (unsigned depth = 0; owner && owner != root && depth < 64; ++depth)
+        owner = scale_read32(owner + 0x28);
+    float frame[4], parent[4];
+    if (!placement || !MEM8(placement + 0x70) || owner != root ||
+        !scale_rect(root, frame) || !scale_rect(scale_read32(widget + 0x28), parent)) return 0;
+    uint32_t layout = scale_read32(scale_read32(widget) + 0x24);
+    if (!layout || !void_dispatch_find(layout)) return 0;
+    float natural_w = MEMF(placement + 0xA4), natural_h = MEMF(placement + 0xA8);
+    if (!isfinite(natural_w) || !isfinite(natural_h) || natural_w < 1 || natural_h < 1) return 0;
+    float edge[4];
+    scale_cutout_insets(layer->screen, base_w, base_h, edge);
+    float available_w = base_w - edge[0] - edge[2], available_h = base_h - edge[1] - edge[3];
+    int percent = requested;
+    if (MEM32(placement + 0x9C) != 3) percent = (int)fminf((float)percent, floorf(available_w * 100 / natural_w));
+    if (MEM32(placement + 0x94) != 3) percent = (int)fminf((float)percent, floorf(available_h * 100 / natural_h));
+    if (percent < 100) percent = 100;
+    float width = (float)((double)base_w * 100 / percent), height = (float)((double)base_h * 100 / percent);
+    uint32_t draw_window = scale_hook_draw(widget);
+    if (!draw_window) return 0;
+    if (!viewport_scratch) viewport_scratch = void_galloc(16);
+    if (!viewport_scratch || !void_vm_writable(viewport_scratch, 16)) return 0;
+
+    if (MEMF(0x00F74BE0u) != width || MEMF(0x00F74BE4u) != height) {
+        const void_touch_event abort = {.kind = TOUCH_ABORT, .scale = 1};
+        void_touch_engine_event(&abort);
+        if (!scale_layer_live(layer) || scale_modal_widget(layer->root) != widget) return 0;
+        MEMF(0x00F74BE0u) = width;
+        MEMF(0x00F74BE4u) = height;
+    }
+    if (layer->modal.widget == widget && layer->modal.window == draw_window && layer->modal.placement == placement &&
+        layer->modal.width == width && layer->modal.height == height &&
+        layer->modal.x == MEMF(widget + 0x64) && layer->modal.y == MEMF(widget + 0x68)) return 1;
+
+    scale_cutout_insets(layer->screen, width, height, edge);
+    float pos[2], size[2], shift[2];
+    scale_place(placement, parent, frame, width, height, pos, size, shift);
+    for (unsigned axis = 0; axis < 2; ++axis) {
+        float limit = (axis ? height : width) - edge[axis] - edge[axis + 2];
+        shift[axis] = edge[axis] + scale_clamp(pos[axis] + shift[axis] - edge[axis], size[axis], limit) - pos[axis];
+    }
+    const float moved[4] = {parent[0] + shift[0], parent[1] + shift[1], parent[2] + shift[0], parent[3] + shift[1]};
+    memcpy(GPTR(viewport_scratch), moved, sizeof moved);
+    void_call_guest_this(layout, widget, 1, &viewport_scratch);
+    if (scale_layer_live(layer) && scale_modal_widget(layer->root) == widget) {
+        unsigned remaining = 4096;
+        scale_refresh_window(widget, 0, &remaining);
+        layer->modal.widget = widget;
+        layer->modal.window = draw_window;
+        layer->modal.placement = scale_placement(widget);
+        layer->modal.width = width;
+        layer->modal.height = height;
+        layer->modal.x = MEMF(widget + 0x64);
+        layer->modal.y = MEMF(widget + 0x68);
+        VLOG("[touch] ui-modal screen=%08X window=%08X scale=%d%% backdrop=%d%%",
+             layer->screen, widget, percent, layer->percent);
+    }
+    return 1;
+}
+
 void void_touch_set_scale(float scale)
 {
     if (!isfinite(scale)) return;
     scale = fminf(2.0f, fmaxf(0.5f, scale));
     pthread_mutex_lock(&scale_lock);
     scale_percent = (int)lroundf(scale * 100.0f);
+    pthread_mutex_unlock(&scale_lock);
+}
+
+/* port_settings.c, when the options page or a profile changes port_cutout_margin. */
+void void_touch_set_cutout_margin(int mode)
+{
+    if (mode < 0 || mode > 2) return;
+    pthread_mutex_lock(&scale_lock);
+    safe_mode_pending = mode;
     pthread_mutex_unlock(&scale_lock);
 }
 
@@ -888,7 +1156,7 @@ static int scale_pump(uint32_t screen)
 {
     int explicit_screen = screen != 0;
     /* Readiness also prevents applying initial PE defaults before D3D resizes UI. */
-    if (void_module_exe_base() != 0x00400000u ||
+    if (drawing_layer || void_module_exe_base() != 0x00400000u ||
         !void_vm_writable(0x00F74BE0u, 8) ||
         !void_vm_readable(0x00F74BE8u, 16) ||
         !void_vm_readable(0x00FE719Cu, 4) ||
@@ -916,11 +1184,18 @@ static int scale_pump(uint32_t screen)
     void_input_screen_size(&buffer_w, &buffer_h);
     if (buffer_w <= 0 || buffer_h <= 0 ||
         physical_w != (float)buffer_w || physical_h != (float)buffer_h) return 0;
+    static int layer_buffer_w, layer_buffer_h;
+    if (layer_buffer_w != buffer_w || layer_buffer_h != buffer_h) {
+        memset(layers, 0, sizeof layers);
+        layer_buffer_w = buffer_w;
+        layer_buffer_h = buffer_h;
+    }
 
     pthread_mutex_lock(&scale_lock);
     int requested = scale_percent;
     int safe_changed = memcmp(&safe_current, &safe_pending, sizeof safe_current) != 0;
     safe_current = safe_pending;
+    int mode = safe_mode_pending;
     pthread_mutex_unlock(&scale_lock);
     /* Match B295D0's original aspect threshold and integer rounding first. */
     double aspect = (double)buffer_w / (double)buffer_h;
@@ -938,21 +1213,48 @@ static int scale_pump(uint32_t screen)
     /* Above 100% the scale is the screen's: a new screen, or a new request, starts
        from the request and anchoring lowers it while an element does not fit. */
     if (!screen) screen = scale_current_screen();
-    if (safe_changed && scale_read32(screen) == 0x00E3584Cu) {
+    if (mode != safe_mode) {
+        VLOG("[touch] cutout margin %d -> %d", safe_mode, mode);
+        safe_mode = mode;
+        uint32_t screens = MEM32(0x00FE719Cu);
+        if (safe_applied && screens && void_vm_readable(screens, 12)) {
+            /* Every inset root returns to its native parent (the original relayout, as for a
+               new scale); the current screen takes the new margin below, the others when
+               they are shown again. */
+            const void_touch_event abort = {.kind = TOUCH_ABORT, .scale = 1};
+            void_touch_engine_event(&abort);
+            viewport.root = safe_root = 0;
+            memset(safe_active, 0, sizeof safe_active);
+            memset(layers, 0, sizeof layers);
+#ifdef HOMM5_LEGACY_UI
+            void_touch_legacy_relayout();
+#else
+            const uint32_t unused = 0;
+            void_call_guest(0x0066A4D0u, 1, &unused, 1);
+#endif
+            safe_applied = 0;
+        }
+    }
+    int safe_screen = scale_safe_screen(screen);
+    if (safe_changed && safe_screen) {
         const void_touch_event abort = {.kind = TOUCH_ABORT, .scale = 1};
         void_touch_engine_event(&abort);
     }
     /* Keep the ordinary UI100 layout fast after leaving the cutout-aware screen. */
-    if (scale_read32(screen) != 0x00E3584Cu) safe_root = 0;
+    if (!safe_screen) safe_root = 0;
     if (!explicit_screen && scale_read32(screen) != 0x00E34674u) loading_layout.root = 0;
     /* Cinematic viewports and loading artwork keep the native frame instead of cropping at the saved UI scale. */
     if (scale_read32(screen) == 0x00E3261Cu || scale_read32(screen) == 0x00E3DD4Cu ||
         scale_read32(screen) == 0x00E3D1ECu || scale_read32(screen) == 0x00E34674u) requested = 100;
+    scale_layer *layer = scale_layer_current(screen);
+    if (scale_fit_modal(layer, requested, base_w, base_h)) return 1;
+    if (layer) layer->modal.window = 0;
     if (scale_read32(screen) != 0x00E1DA84u && scale_read32(screen) != 0x00E230E4u)
         void_touch_combat_frame(0, 0, 0, 0, 0, 0);
     if (requested <= 100 || fit.screen != screen || fit.requested != requested) {
         fit.screen = screen;
-        fit.requested = fit.percent = requested;
+        fit.requested = requested;
+        fit.percent = layer && layer->requested == requested ? layer->percent : requested;
     }
     for (int round = 0; round < 2; ++round) {
         int percent = fit.percent;
@@ -962,7 +1264,8 @@ static int scale_pump(uint32_t screen)
         if (wanted_w < 1 || wanted_h < 1 || wanted_w > 16384 || wanted_h > 16384) return 0;
         /* The original resize path may reset virtual coordinates: compare every pump,
            but relayout only when their actual values differ from the requested pair. */
-        if (current_w != wanted_w || current_h != wanted_h) {
+        if (current_w != wanted_w || current_h != wanted_h ||
+            (layer && layer->width > 0 && (layer->width != wanted_w || layer->height != wanted_h))) {
             uint32_t screens = MEM32(0x00FE719Cu);
             if (!screens || !void_vm_readable(screens, 12) ||
                 (!explicit_screen && !void_call_guest(0x008385A0u, 0, NULL, 1))) return 0;
@@ -971,22 +1274,39 @@ static int scale_pump(uint32_t screen)
             viewport.root = 0;
             MEMF(0x00F74BE0u) = current_w = wanted_w;
             MEMF(0x00F74BE4u) = current_h = wanted_h;
+            /* A covered screen already laid out at its own scale keeps that layout. */
+            if (!layer || layer->width != wanted_w || layer->height != wanted_h) {
+                if (!scale_relayout_layer(layer)) {
+                    /* Loading artwork is laid out by void_touch_loading_frame. The global
+                       relayout walks every interface and rebuilds the adventure UI on the
+                       100% canvas: one ~20 s frame, and dialogs keep that position. */
+                    if (scale_read32(screen) != 0x00E34674u) {
 #ifdef HOMM5_LEGACY_UI
-            void_touch_legacy_relayout();
+                        void_touch_legacy_relayout();
 #else
-            const uint32_t unused = 0;
-            void_call_guest(0x0066A4D0u, 1, &unused, 1);
+                        const uint32_t unused = 0;
+                        void_call_guest(0x0066A4D0u, 1, &unused, 1);
 #endif
-            /* Fixed-width buttons cache physical glyph geometry across virtual-only resizes. */
-            scale_refresh_text();
+                        safe_applied = 0;
+                        /* Fixed-width buttons cache physical glyph geometry across virtual-only resizes. */
+                        scale_refresh_text();
+                    }
+                }
+            }
             VLOG("[touch] ui-scale=%d%% (requested %d%%) virtual=%.2fx%.2f backbuffer=%dx%d",
                  percent, requested, wanted_w, wanted_h, buffer_w, buffer_h);
+        }
+        if (layer) {
+            layer->width = wanted_w;
+            layer->height = wanted_h;
+            layer->requested = requested;
+            layer->percent = percent;
         }
         /* Arm the battle lens before labels or deployment widgets are visible, at every UI scale. */
         if (scale_read32(screen) == 0x00E1DA84u)
             void_touch_combat_frame(screen, wanted_w, wanted_h, wanted_h, 0, 0);
         if (requested <= 100) {
-            if (scale_read32(screen) == 0x00E3584Cu &&
+            if (safe_screen &&
                 (safe_root || safe_current.edge[0] || safe_current.edge[1] || safe_current.edge[2] || safe_current.edge[3])) {
                 uint32_t root = scale_viewport_ready(wanted_w, wanted_h) ? viewport.root : 0;
                 /* Removing/letterboxing the cutout restores the native parent too,
@@ -1016,11 +1336,11 @@ static int scale_pump(uint32_t screen)
         } else {
             /* Shown at 100% because an element needs it: the original layout, measured
                to see whether it still does. */
-            /* The hero screen always falls back here (its pages are 768 tall). Its root
-               takes the cutout inset of this canvas, as at a requested 100%; otherwise the
-               layout hook kept the larger scale's inset and moved only the overhanging
+            /* The description screens always fall back here (their pages are 768 tall). The
+               root takes the cutout inset of this canvas, as at a requested 100%; otherwise
+               the layout hook kept the larger scale's inset and moved only the overhanging
                windows. */
-            int safe = scale_read32(screen) == 0x00E3584Cu &&
+            int safe = safe_screen &&
                        (safe_root || safe_current.edge[0] || safe_current.edge[1] ||
                         safe_current.edge[2] || safe_current.edge[3]);
             uint32_t root = safe && scale_viewport_ready(wanted_w, wanted_h) ? viewport.root :
@@ -1057,6 +1377,7 @@ void void_touch_loading_frame(uint32_t screen)
     uint32_t hwnd = void_window_main(), root;
     if (!hwnd || void_window_thread(hwnd) != void_thread_id() || active ||
         scale_read32(screen) != 0x00E34674u || !(root = scale_root(screen, 0))) return;
+    void_audio_loading_frame();
     void_regs saved;
     void_regs_save(&saved);
     active = 1;
@@ -1070,7 +1391,8 @@ void void_touch_loading_frame(uint32_t screen)
         !void_dispatch_find(0x00488220u)) goto done;
     if (!viewport_scratch) viewport_scratch = void_galloc(16);
     if (!viewport_scratch || !void_vm_writable(viewport_scratch, 16)) goto done;
-    const float rect[4] = {0, 0, width, height};
+    /* Cover the last pixel after the background converts to integer bounds. */
+    const float rect[4] = {0, 0, width + 1.0f, height};
     memcpy(GPTR(viewport_scratch), rect, sizeof rect);
     void_call_guest_this(0x00487990u, root, 1, &viewport_scratch);
     if (!loading_same(screen, root, hwnd, width, height)) goto done;

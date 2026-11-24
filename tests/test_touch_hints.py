@@ -167,6 +167,7 @@ class TouchHintsTest(unittest.TestCase):
     def test_actual_activity_hints(self):
         source = (ROOT / "android/app/src/org/homm5/port/GameActivity.java").read_text(encoding="utf-8")
         methods = "\n".join(function(source, signature) for signature in (
+            "    static boolean russianWords()",
             "    private static String cheatText(String english, String russian)",
             "    private static String touchHintText(int id)",
             "    private static void showTouchHint(int id)",

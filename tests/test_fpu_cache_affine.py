@@ -115,7 +115,7 @@ class AffineCacheTest(unittest.TestCase):
         for mode in ('precise','strict'):
             with self.subTest(fp=mode):
                 compile_probe('affine_'+mode,fixture,{},extra_flags=('/O2','/fp:'+mode,
-                    '/clang:-ffp-contract=off','/clang:-fno-strict-aliasing','/clang:-fwrapv'),compiler_override=compiler)
+                    '-Wno-overriding-option','/clang:-ffp-contract=off','/clang:-fno-strict-aliasing','/clang:-fwrapv'),compiler_override=compiler)
 
 
 if __name__=='__main__':

@@ -1,3 +1,5 @@
+#define PORT_ADPF_IMPLEMENTATION
+#include "port_adpf.h"
 /* Android application glue: JNI from GameActivity, the native window, the
  * game thread, touch input in DirectInput scan codes, and AAudio output for
  * the DirectSound mixer. */
@@ -17,6 +19,9 @@
 int void_game_main(const char *game, const char *data, const char *images, int selftest);
 void void_process_exit(uint32_t code, int run_detach);
 void d3d_gl_combat_route(const float *route, unsigned count);
+/* android/render/h5r_route.c: the native renderers draw the same route. Weak: only the APK engine of
+ * Tribes of the East links them; in the other engines this stub keeps the call a no-op. */
+__attribute__((weak)) void h5r_combat_route(const float *route, unsigned count) { (void)route; (void)count; }
 
 static ANativeWindow *window;
 static pthread_mutex_t window_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -211,6 +216,7 @@ JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeStart(JNIEnv *env,
 
 JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeSurface(JNIEnv *env, jobject self, jobject surface)
 {
+    port_adpf_block(2, surface == NULL);
     (void)self;
     pthread_mutex_lock(&window_lock);
     ANativeWindow *old = window;
@@ -236,6 +242,7 @@ JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeSurface(JNIEnv *en
  * surface; the audio stream pauses with the activity. */
 JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativePause(JNIEnv *env, jobject self, jboolean paused)
 {
+    port_adpf_block(1, paused);
     (void)env; (void)self;
     uint64_t state = void_audio_pause_state(), next;
     /* Keep transitions even when Home and resume both fall between worker ticks. */
@@ -321,27 +328,17 @@ JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativePointer(JNIEnv *en
     jfloat x, jfloat y, jboolean relative)
 {
     (void)env; (void)self;
-    static float remainder_x, remainder_y;
     if (!isfinite(x) || !isfinite(y) || fabsf(x) > 4 || fabsf(y) > 4) return;
-    uint32_t old_x, old_y; void_input_cursor(&old_x, &old_y);
     int w, h; void_input_screen_size(&w, &h);
-    int px, py;
+    float px, py;
     if (relative) {
-        float dx = x * w + remainder_x, dy = y * h + remainder_y;
-        int ix = (int)dx, iy = (int)dy;
-        remainder_x = dx - ix; remainder_y = dy - iy;
-        px = (int)old_x + ix; py = (int)old_y + iy;
+        px = x * w; py = y * h;
     } else {
-        float gx, gy, dx, dy;
-        if (map_touch_point(x, y, 0, 0, &gx, &gy, &dx, &dy) < 0) return;
-        px = (int)gx; py = (int)gy;
-        remainder_x = remainder_y = 0;
+        float dx, dy;
+        if (map_touch_point(x, y, 0, 0, &px, &py, &dx, &dy) < 0) return;
     }
-    px = px < 0 ? 0 : px >= w ? w - 1 : px;
-    py = py < 0 ? 0 : py >= h ? h - 1 : py;
-    if (px == (int)old_x && py == (int)old_y) return;
-    physical_input_mode();
-    void_input_mouse_move(px - (int)old_x, py - (int)old_y);
+    const void_touch_event event = {TOUCH_MOUSE_MOVE, px, py, relative ? 1.0f : 0.0f, 0, 1, 0};
+    void_touch_enqueue(&event);
 }
 
 JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeMouseButton(JNIEnv *env, jobject self,
@@ -349,21 +346,16 @@ JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeMouseButton(JNIEnv
 {
     (void)env; (void)self;
     if (button < 0 || button > 7) return;
-    if (down) physical_input_mode();
-    void_input_mouse_button(button, down);
-    if (button == 0 && down) {
-        uint32_t x, y; void_input_cursor(&x, &y);
-        void_touch_event event = {TOUCH_POINTER_CLICK, (float)x, (float)y, 0, 0, 1, 0};
-        void_touch_enqueue(&event);
-    }
+    const void_touch_event event = {.kind = TOUCH_MOUSE_BUTTON, .dx = (float)button, .dy = down ? 1.0f : 0.0f, .scale = 1};
+    void_touch_enqueue(&event);
 }
 
 JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeWheel(JNIEnv *env, jobject self, jint delta)
 {
     (void)env; (void)self;
     if (!delta || delta < -12000 || delta > 12000) return;
-    physical_input_mode();
-    void_input_mouse_wheel(delta);
+    const void_touch_event event = {.kind = TOUCH_MOUSE_WHEEL, .dy = (float)delta, .scale = 1};
+    void_touch_enqueue(&event);
 }
 
 JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativePadCamera(JNIEnv *env, jobject self,
@@ -522,6 +514,7 @@ void void_android_combat_overlay(uint32_t generation, uint32_t hint_epoch, int h
     const float *route, unsigned count)
 {
     d3d_gl_combat_route(route, count);
+    h5r_combat_route(route, count);
     static uint32_t sent_generation = UINT32_MAX, sent_epoch;
     static int sent_hint;
     if (sent_generation == generation && sent_epoch == hint_epoch && sent_hint == hint) return;

@@ -101,6 +101,13 @@ public class HardwareInputCheck {
         padKey(KeyEvent.KEYCODE_BUTTON_A,false);assert !buttons.get(0);
         mouse.action=MotionEvent.ACTION_SCROLL;mouse.axes[MotionEvent.AXIS_VSCROLL]=-2;
         hardware.mouse(mouse);assert wheels==-240;wheels=0;
+        mouse.x=700;mouse.y=300;mouse.axes[MotionEvent.AXIS_VSCROLL]=.001f;
+        for(int i=0;i<1000;i++)hardware.mouse(mouse);
+        assert wheels==120&&moveX==.35f&&moveY==.3f;wheels=0;
+        mouse.axes[MotionEvent.AXIS_VSCROLL]=-.001f;
+        for(int i=0;i<1000;i++)hardware.mouse(mouse);
+        assert wheels==-120;wheels=0;
+        mouse.axes[MotionEvent.AXIS_VSCROLL]=Float.NaN;hardware.mouse(mouse);assert wheels==0;
         assert !hardware.mouse(new MotionEvent(InputDevice.SOURCE_TOUCHSCREEN,8));
         // A held, unchanged stick keeps moving every frame, in pixels independent of axis aspect.
         MotionEvent e=new MotionEvent(InputDevice.SOURCE_JOYSTICK,7);
@@ -142,7 +149,7 @@ class HardwareControlsTest(unittest.TestCase):
         source = (ROOT / "android/app/src/org/homm5/port/GameActivity.java").read_text(encoding="utf8")
         code = function(source, "    private final class HardwareInput ") + function(source, "    private static int keyboardKey(")
         fixture = FIXTURE.replace("    /* ACTUAL_CODE */", code)
-        android = (SDK / 'platforms/android-36/android.jar')
+        android = (SDK / 'platforms/android-37.2/android.jar')
         for kind, cls in (("KEY", "KeyEvent"), ("MOTION", "MotionEvent"), ("DEVICE", "InputDevice")):
             listing = subprocess.check_output([str(JAVA / "javap.exe"), "-constants", "-classpath", str(android), "android.view." + cls], text=True)
             constants = re.findall(r"public static final int (\w+) = (-?\d+);", listing)

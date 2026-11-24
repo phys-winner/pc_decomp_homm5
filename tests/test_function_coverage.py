@@ -104,7 +104,7 @@ class CoverageTests(unittest.TestCase):
         for edition in ("toe", "vanilla", "hof"):
             with self.subTest(edition=edition):
                 records = routes.algorithm_entries(edition)
-                self.assertEqual(len(records), {"toe": 288, "vanilla": 32, "hof": 33}[edition])
+                self.assertEqual(len(records), {"toe": 289, "vanilla": 33, "hof": 34}[edition])
                 self.assertEqual(len({r["address"] for r in records}), len(records) - (edition == "toe"))
                 source = self.generated / "game" / (edition + "_catalog.c")
                 source.write_text("".join(lifted(address) for address in dict.fromkeys(r["address"] for r in records)))
@@ -373,7 +373,7 @@ enum { memory_order_relaxed=__ATOMIC_RELAXED, memory_order_acquire=__ATOMIC_ACQU
     print(ran.stdout, end="")
     if build_arm64:
         sdk = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
-        ndk = Path(os.environ.get("ANDROID_NDK_HOME", sdk / "ndk/27.2.12479018"))
+        ndk = Path(os.environ.get("ANDROID_NDK_HOME", sdk / "ndk/30.0.16248370"))
         clang = ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe"
         common = [str(clang), "--target=aarch64-linux-android26", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                   "-I" + str(ROOT / "tools"), "-I" + str(out)]

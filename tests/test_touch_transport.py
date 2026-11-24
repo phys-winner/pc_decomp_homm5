@@ -282,7 +282,24 @@ int main(void) {
     Java_org_homm5_port_GameActivity_nativeArmyAction(NULL,NULL,123,4);
     Java_org_homm5_port_GameActivity_nativeHardwareKey(NULL,NULL,0x100,1);
     Java_org_homm5_port_GameActivity_nativeHardwareKey(NULL,NULL,7,1);drain();assert(!received_count&&!hardware_keys);
-    puts("PASS touch transport: FIFO, window owner, full GPR/FPU/XMM/EH/backedges, recursive callbacks, concurrent producer, overflow abort, JNI aspect fit and bars; real keyboard/army JNI commands survive dialog focus release without fresh surface contacts; invalid input aborts commands");
+    reset();
+    void_touch_event mouse={.kind=TOUCH_MOUSE_MOVE,.x=1,.y=2,.scale=1};
+    for(int i=0;i<1000;i++){mouse.x=(float)i;void_touch_enqueue(&mouse);}
+    mouse.kind=TOUCH_MOUSE_BUTTON;mouse.dx=0;mouse.dy=1;void_touch_enqueue(&mouse);
+    mouse.kind=TOUCH_MOUSE_MOVE;mouse.x=.25f;mouse.y=-.5f;mouse.dx=1;mouse.dy=0;
+    for(int i=0;i<1000;i++)void_touch_enqueue(&mouse);
+    mouse.kind=TOUCH_MOUSE_WHEEL;mouse.dx=0;mouse.dy=120;void_touch_enqueue(&mouse);
+    mouse.dy=-120;void_touch_enqueue(&mouse);drain();
+    assert(received_count==5&&received[0].x==999&&received[1].kind==TOUCH_MOUSE_BUTTON);
+    assert(received[2].x==250&&received[2].y==-500&&received[3].dy==120&&received[4].dy==-120);
+    reset();mouse.kind=TOUCH_MOUSE_BUTTON;mouse.dy=0;void_touch_enqueue(&mouse);
+    event(TOUCH_ABORT);drain();
+    assert(received_count==2&&received[0].kind==TOUCH_ABORT&&received[1].kind==TOUCH_MOUSE_BUTTON&&!received[1].dy);
+    reset();mouse.kind=TOUCH_MOUSE_WHEEL;mouse.dy=120;
+    for(int i=0;i<TOUCH_QUEUE_CAPACITY;i++)void_touch_enqueue(&mouse);
+    mouse.kind=TOUCH_MOUSE_BUTTON;mouse.dy=0;void_touch_enqueue(&mouse);drain();
+    assert(received_count==2&&received[0].kind==TOUCH_ABORT&&received[1].kind==TOUCH_MOUSE_BUTTON&&!received[1].dy);
+    puts("PASS touch transport: FIFO, window owner, full GPR/FPU/XMM/EH/backedges, recursive callbacks, concurrent producer, overflow abort, JNI aspect fit and bars; hardware releases survive focus changes; mouse motion coalesces without crossing buttons or wheel impulses");
     return 0;
 }
 /* ACTUAL_INITIALIZE */

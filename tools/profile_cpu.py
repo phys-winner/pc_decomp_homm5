@@ -15,7 +15,7 @@ from editions import EDITION_IDS, edition_spec
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "org.homm5.port"
 SDK = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
-NDK = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/27.2.12479018"))
+NDK = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/30.0.16248370"))
 
 
 def process_name(edition="toe"):

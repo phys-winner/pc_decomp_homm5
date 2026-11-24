@@ -1,0 +1,233 @@
+"""Execute the Mali pool policy, sparse gather and Vulkan descriptor writes."""
+import re
+import unittest
+
+from test_d3d_lifecycle import function
+from test_static_tls import ROOT, compile_probe
+
+
+class NativeVulkanTests(unittest.TestCase):
+    def test_resident_pool_policy_is_limited_to_verified_system_devices(self):
+        vk = (ROOT / "android/render/h5r_vulkan.c").read_text(encoding="utf-8")
+        policy = re.search(r'    V.prefer_pool_indices = .*?;', vk, re.S)[0]
+        harness = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#define H5R_VK_DRIVER_SYSTEM 0
+static int driver;
+static int h5r_vk_driver_kind(void) { return driver; }
+static struct { struct { uint32_t vendorID; const char *deviceName; } props; int prefer_pool_indices; } V;
+static int policy(uint32_t vendor, const char *name, int kind) {
+    V.props.vendorID = vendor; V.props.deviceName = name; driver = kind;
+    /* POLICY */
+    return V.prefer_pool_indices;
+}
+int main(void) {
+    assert(policy(0x13B5, "Mali-G715", 0));
+    assert(!policy(0x13B5, "Mali-G715", 1));
+    assert(!policy(0x13B5, "Mali-G76", 0));
+    assert(!policy(0x13B5, "Mali-G615", 0));
+    assert(!policy(0x5143, "Mali-G715", 0));
+    assert(!policy(0x13B5, "Mali-G715 other", 0));
+    assert(policy(0x1010, "PowerVR D-Series DXT-48-1536 MC1", 0));
+    assert(!policy(0x1010, "PowerVR D-Series DXT-48-1536 MC1", 1));
+    assert(policy(0x5143, "Adreno (TM) 650", 0));
+    assert(policy(0x5143, "Adreno (TM) 618", 0));
+    return 0;
+}
+'''.replace("/* POLICY */", policy)
+        compile_probe("native_vulkan_pool_policy", harness, {})
+
+    def test_mali_g76_uses_the_existing_compact_geometry_path(self):
+        vk = (ROOT / "android/render/h5r_vulkan.c").read_text(encoding="utf-8")
+        policy = re.search(r'    if \(V\.props\.vendorID.*?h5r_pool_mode = 0;', vk, re.S)[0]
+        draw = (ROOT / "android/render/h5r_draw.c").read_text(encoding="utf-8")
+        helpers = draw[draw.index("enum { STREAM_DENSE_BYTES"):draw.index("/* A draw from the user-geometry pool")]
+        harness = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#define H5R_STREAM_SLACK 32u
+#define H5R_STREAM_CHUNK (4u << 20)
+typedef struct { uint32_t size; } h5r_buffer;
+#define H5R_LOG(...) ((void)0)
+static struct { struct { uint32_t vendorID; const char *deviceName; } props; } V;
+static int h5r_pool_mode;
+static int policy(uint32_t vendor, const char *name) {
+    V.props.vendorID = vendor; V.props.deviceName = name; h5r_pool_mode = 1;
+    /* POLICY */
+    return h5r_pool_mode;
+}
+#include "gather.h"
+int main(void) {
+    assert(!policy(0x13B5, "Mali-G76"));
+    assert(!policy(0x13B5, "Mali-G76 MC4"));
+    assert(!policy(0x13B5, "Mali-G76 MP10"));
+    assert(policy(0x13B5, "Mali-G615") == 1);
+    assert(policy(0x13B5, "Mali-G760") == 1);
+    assert(policy(0x5143, "Adreno (TM) 650") == 1);
+    assert(policy(0x5143, "Mali-G76") == 1);
+    uint32_t sparse[] = {250000, 3, 17, 250000, 17, 3};
+    uint32_t unique; int index32;
+    stream_indices = malloc(STREAM_MAX_INDICES * 4u); assert(stream_indices);
+    assert(stream_sparse((const uint8_t *)sparse, 4, 6, 3, 249998, &unique, &index32));
+    assert(unique == 3 && !index32);
+    const uint16_t expected[] = {0, 1, 2, 0, 2, 1};
+    assert(!memcmp(stream_indices, expected, sizeof expected));
+    for (unsigned i = 0; i < 6; ++i)
+        assert(stream_order[((uint16_t *)stream_indices)[i]] + 3u == sparse[i]);
+    uint16_t small[] = {9, 2, 9};
+    assert(stream_sparse((const uint8_t *)small, 2, 3, 2, 8, &unique, &index32));
+    assert(unique == 2 && !index32 && stream_order[0] == 7 && stream_order[1] == 0);
+    uint32_t *wide = malloc(65537u * 4u); assert(wide);
+    for (unsigned i = 0; i < 65537; ++i) wide[i] = i;
+    assert(stream_sparse((const uint8_t *)wide, 4, 65537, 0, 65537, &unique, &index32));
+    assert(unique == 65537 && index32);
+    assert(!memcmp(stream_indices, wide, 65537u * 4u));
+    assert(!stream_sparse((const uint8_t *)wide, 4, STREAM_MAX_INDICES + 1, 0, 1, &unique, &index32));
+    const uint32_t far[] = {1u << 30, 0, 1u << 22, 1u << 30, 1u << 22, 0};
+    for (int i = 0; i < 20000; ++i) {
+        assert(stream_sparse((const uint8_t *)far, 4, 6, 0, (1u << 30) + 1u, &unique, &index32));
+        assert(unique == 3 && !index32 && !memcmp(stream_indices, expected, sizeof expected));
+        for (unsigned k = 0; k < 6; ++k)
+            assert(stream_order[((uint16_t *)stream_indices)[k]] == far[k]);
+    }
+    free(wide); free(stream_indices); free(stream_map); free(stream_order);
+    puts("PASS Mali policy and exact sparse index compaction, 16/32-bit indices and limits");
+    return 0;
+}
+'''.replace("/* POLICY */", policy)
+        compile_probe("native_vulkan_gather", harness, {"gather.h": helpers}, extra_flags=("/wd4100", "/wd4189", "/wd4505"))
+
+    def test_sparse_draw_keeps_source_vertices_and_primitive_order(self):
+        draw = (ROOT / "android/render/h5r_draw.c").read_text(encoding="utf-8")
+        helpers = draw[draw.index("enum { STREAM_DENSE_BYTES"):draw.index("void h5r_draw_primitive(")]
+        harness = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#define H5R_STREAM_SLACK 64u
+#define H5R_STREAM_CHUNK (2u << 20)
+#define D3DUSAGE_DYNAMIC 0x200u
+#define H5R_LOG(...) ((void)0)
+#define GPTR(ptr) (ptr)
+typedef struct { uint32_t size, usage, format, locks; int span_tracked; const void *shadow; } h5r_buffer;
+typedef struct { int count; struct { uint32_t stream; } el[2]; } h5r_decl;
+typedef struct {
+    const int *be;
+    struct { h5r_decl *decl; h5r_buffer *streams[16], *indices;
+        uint32_t stream_stride[16], stream_offset[16], stream_freq[16]; } st;
+} h5r_device;
+typedef struct {
+    int indexed; uint32_t start, count, min_index, num_vertices; int32_t base_vertex;
+    const void *up_vertices, *up_indices;
+    const uint32_t *up_vertex_order;
+    uint32_t up_stride, up_vertex_bytes, up_index_bytes;
+    int up_index32;
+} h5r_draw;
+static const int h5r_vulkan_backend = 1;
+int h5r_gles_compact_pool;
+int h5r_gles_direct_ib;
+#include "gather_draw.h"
+
+int main(void) {
+    uint16_t indices[] = {0, 400, 20, 10, 400, 10, 20};
+    uint32_t vertices[500];
+    for (unsigned k = 0; k < 500; ++k) vertices[k] = k * 7;
+    h5r_decl decl = { .count = 1 };
+    h5r_buffer vb = { .size = sizeof vertices, .usage = D3DUSAGE_DYNAMIC, .span_tracked = 1, .shadow = vertices };
+    h5r_buffer ib = { .size = sizeof indices, .usage = D3DUSAGE_DYNAMIC, .shadow = indices };
+    h5r_device d = { .be = &h5r_vulkan_backend, .st = { .decl = &decl, .streams = {&vb}, .indices = &ib,
+        .stream_stride = {4}, .stream_offset = {4} } };
+    const h5r_draw original = { .indexed = 1, .start = 1, .count = 6, .min_index = 10, .num_vertices = 391, .base_vertex = -6 };
+    h5r_draw draw = original;
+    assert(stream_dynamic(&d, &draw));
+    assert(draw.num_vertices == 3 && draw.up_vertex_bytes == 12 && draw.up_index_bytes == 12);
+    assert(!draw.start && !draw.base_vertex && !draw.min_index && !draw.up_index32);
+    const uint32_t *source = draw.up_vertices;
+    const uint16_t *remapped = draw.up_indices;
+    const uint16_t expected[] = {0, 1, 2, 0, 2, 1};
+    assert(!memcmp(remapped, expected, sizeof expected));
+    for (unsigned k = 0; k < 6; ++k)
+        assert(source[draw.up_vertex_order[remapped[k]]] == vertices[indices[1 + k] - 5]);
+
+    draw = original; d.be = NULL;
+    assert(!stream_dynamic(&d, &draw));
+    assert(stream_pool_indices(&d, &draw) && draw.up_indices == indices + 1 && draw.base_vertex == -6);
+    /* Mali-G51 legacy GLES: compact pool draws preserve the same primitive order
+     * and signed base/stream offset as the already tested Vulkan path. */
+    h5r_gles_compact_pool = 1;
+    draw = original;
+    assert(stream_dynamic(&d, &draw) == 2);
+    assert(draw.num_vertices == 3 && draw.up_vertex_bytes == 12 && draw.up_index_bytes == 12);
+    assert(!memcmp(draw.up_indices, expected, sizeof expected));
+    source = draw.up_vertices; remapped = draw.up_indices;
+    for (unsigned k = 0; k < 6; ++k)
+        assert(source[draw.up_vertex_order[remapped[k]]] == vertices[indices[1 + k] - 5]);
+    h5r_gles_compact_pool = 0;
+    draw = original; d.be = &h5r_vulkan_backend;
+    decl.count = 2; decl.el[1].stream = 1;
+    assert(!stream_dynamic(&d, &draw));
+    decl.count = 1;
+    draw.base_vertex = -11;
+    assert(!stream_dynamic(&d, &draw));
+    draw = original; draw.base_vertex = 0; draw.start = 0;
+    draw.up_vertices = vertices; draw.up_stride = 4; draw.up_indices = indices + 1;
+    assert(stream_dynamic(&d, &draw));
+    assert(draw.up_vertices == vertices + 10 && draw.up_vertex_order[0] == 390);
+    puts("PASS sparse Vulkan draw: pool, UP, signed base, offset, order and fallback");
+    return 0;
+}
+'''
+        compile_probe("native_vulkan_sparse_draw", harness, {"gather_draw.h": helpers}, extra_flags=("/wd4100", "/wd4189"))
+
+    def test_uniform_writes_do_not_cross_shader_stage_bindings(self):
+        vk = (ROOT / "android/render/h5r_vulkan.c").read_text(encoding="utf-8")
+        draw = function(vk, "static void vk_draw(")
+        writes = draw[draw.index("VkDescriptorBufferInfo bufs[4]"):draw.index("V.cur_set = set;")]
+        harness = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#define VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET 1
+#define VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC 2
+#define VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER 3
+#define VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL 4
+enum { UBO_CONST = 5120, UBO_FF = 1024, UBO_PORT = 256 };
+typedef unsigned VkSampler;
+typedef struct { unsigned buffer, offset, range; } VkDescriptorBufferInfo;
+typedef struct { unsigned sampler, imageView, imageLayout; } VkDescriptorImageInfo;
+typedef struct { unsigned sType, dstSet, dstBinding, descriptorCount, descriptorType;
+    const VkDescriptorBufferInfo *pBufferInfo; const VkDescriptorImageInfo *pImageInfo; } VkWriteDescriptorSet;
+static struct { unsigned dev; struct { unsigned buf; } uniforms; } V = {7, {8}};
+static void vkUpdateDescriptorSets(unsigned dev, unsigned n, const VkWriteDescriptorSet *w, unsigned copies, const void *p) {
+    assert(dev == 7 && n == 5 && !copies && !p);
+    for (unsigned b = 0; b < 4; ++b) {
+        assert(w[b].dstSet == 9 && w[b].dstBinding == b && w[b].descriptorCount == 1);
+        assert(w[b].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
+        assert(w[b].pBufferInfo->buffer == 8 && !w[b].pBufferInfo->offset);
+    }
+    assert(w[0].pBufferInfo->range == UBO_CONST && w[1].pBufferInfo->range == UBO_CONST);
+    assert(w[2].pBufferInfo->range == UBO_FF && w[3].pBufferInfo->range == UBO_PORT);
+    assert(w[4].dstBinding == 23 && w[4].descriptorCount == 1);
+    assert(w[4].pImageInfo->sampler == 11 && w[4].pImageInfo->imageView == 10);
+}
+int main(void) {
+    unsigned set = 9;
+    struct texture { unsigned view; } tex = {10}, *views[24] = {0};
+    VkSampler samplers[24] = {0}; views[23] = &tex; samplers[23] = 11;
+    /* WRITES */
+    puts("PASS uniform descriptors written independently of stage masks");
+    return 0;
+}
+'''.replace("/* WRITES */", writes)
+        compile_probe("native_vulkan_descriptors", harness, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

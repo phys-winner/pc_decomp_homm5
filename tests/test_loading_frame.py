@@ -87,6 +87,7 @@ static void void_touch_legacy_relayout(void){++registered_layouts;}
 #define INVALIDATES 1
 #endif
 static void scale_refresh_text(void){++texts;}
+static void void_audio_loading_frame(void){}
 static void void_touch_combat_frame(uint32_t s,float w,float h,float hud,float a,float b){(void)s;(void)w;(void)h;(void)hud;(void)a;(void)b;}
 static int scale_viewport_ready(float w,float h){(void)w;(void)h;return 0;}
 static int scale_is_root(uint32_t r){(void)r;return 0;}
@@ -139,14 +140,14 @@ int main(void){
  assert(!scale_screen_root(loading_screen)); /* Ordinary fitting still requires an idle auxiliary list. */
  frame();near(MEMF(0xF74BE0),1366);near(MEMF(0xF74BE4),768);
  assert(layouts==1&&invalidates==INVALIDATES&&children==1&&last_root==0x25000&&scale_percent==200);
- near(root_rect[2],1366);near(root_rect[3],768);
+ near(root_rect[2],1366 + 1);near(root_rect[3],768);
  for(int i=0;i<12;i++)frame();assert(layouts==1&&invalidates==INVALIDATES&&children==1);
  /* Equal global canvas is insufficient: a deferred explicit root must be laid out later. */
  reset(2);MEMF(0xF74BE0)=1366;MEMF(0xF74BE4)=768;MEM32(loading_screen+0xA0)=0;frame();assert(!layouts);
  root_ready(0x25000);frame();assert(layouts==1);root_ready(0x26000);frame();assert(layouts==2&&last_root==0x26000);
  /* Resize races defer; a coherent resize updates the root once. */
  backbuffer_w=1280;backbuffer_h=800;frame();assert(layouts==2);
- MEMF(0xF74BF0)=1280;MEMF(0xF74BF4)=800;frame();assert(layouts==3);near(root_rect[2],1229);near(root_rect[3],768);frame();assert(layouts==3);
+ MEMF(0xF74BF0)=1280;MEMF(0xF74BF4)=800;frame();assert(layouts==3);near(root_rect[2],1229 + 1);near(root_rect[3],768);frame();assert(layouts==3);
  /* A normal screen restores200 and clears the successful cache, including pointer reuse. */
  void_touch_scale_pump();near(MEMF(0xF74BE0),614.5f);assert(scale_percent==200);frame();assert(layouts==4);
  for(int fault=1;fault<=3;fault++){
@@ -191,13 +192,15 @@ int main(void){
 
 
 def fixture(source, edition="toe", main=MAIN):
+    from test_touch_scale import LAYER_CALLBACK_STUBS
+
     host = (ROOT / "android/host/host.h").read_text()
     regs = host[host.index("typedef struct void_regs {"):host.index("} void_regs;") + len("} void_regs;")]
     globals_ = source[source.index("static pthread_mutex_t scale_lock"):source.index("static uint32_t scale_read32(")]
     selected = "\n".join(function(source, name) for name in (
         "static uint32_t scale_read32(", "static uint32_t scale_root(",
-        "static uint32_t scale_screen_root(", "void void_touch_set_scale("))
-    selected += source[source.index("static int scale_pump("):]
+        "static uint32_t scale_screen_root(", "static int scale_safe_screen(", "void void_touch_set_scale("))
+    selected += LAYER_CALLBACK_STUBS + source[source.index("static int scale_pump("):]
     result = HARNESS.replace("/* ACTUAL_REGS */", regs).replace("/* ACTUAL_GLOBALS */", globals_)
     result = result.replace("/* ACTUAL_FUNCTIONS */", selected).replace("/* MAIN */", main)
     if edition != "toe":

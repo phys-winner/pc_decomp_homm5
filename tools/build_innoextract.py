@@ -50,8 +50,8 @@ def main():
     parser.add_argument('--jobs', type=int, default=2)
     args = parser.parse_args()
     prepare(args.fetch)
-    ndk = Path(os.environ.get('ANDROID_NDK') or SDK / 'ndk/27.2.12479018')
-    cmake = SDK / 'cmake/3.22.1/bin/cmake.exe'
+    ndk = Path(os.environ.get('ANDROID_NDK') or SDK / 'ndk/30.0.16248370')
+    cmake = SDK / 'cmake/4.1.2/bin/cmake.exe'
     ninja = cmake.with_name('ninja.exe')
     output = ROOT / 'build/gog-android'
     subprocess.run([str(cmake), '-S', str(ROOT / 'android/gog'), '-B', str(output), '-G', 'Ninja',

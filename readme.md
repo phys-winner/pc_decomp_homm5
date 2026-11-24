@@ -3,7 +3,7 @@
 Heroes of Might and Magic V, Hammers of Fate and Tribes of the East on Android ARM64 through static
 x86 recompilation, with native touch controls and a Direct3D 9 to OpenGL ES bridge.
 
-**Current version: 0.8.2-dev.** All three engines use ThinLTO and their own device-trained PGO profiles.
+**Current version: 0.9-dev.** All three engines use ThinLTO and their own device-trained PGO profiles.
 This is an experimental port for sideloading.
 The original game's menus, adventure maps, towns, battles, sound and saves run
 through a local Win32 compatibility host. The game and eight DLLs are translated
@@ -88,6 +88,7 @@ prepared DLLs. Town music uses the original resources and pause settings.
   [NewCreatureFramework.yml](https://github.com/Might-Magic-Heroes-5-5/MMH55/blob/master/Frameworks/NewCreatureFramework/NewCreatureFramework.yml).
   Enable it only for a mod that provides those creatures: without their files the
   game does not start. Vanilla and HoF are unaffected.
+- The launcher's **OpenGL ES render thread** option (all editions, on by default) sends OpenGL ES commands from a separate thread so the game and the driver work in parallel. Turn it off if the picture stutters or the game becomes unstable. The choice applies at the next game start.
 - Every edition uses OpenGL ES;
   see [Renderers](#renderers).
 - ARM64 Android 8.0 or later and OpenGL ES 3.2 are required. The manifest targets
@@ -100,34 +101,55 @@ prepared DLLs. Town music uses the original resources and pause settings.
 
 ## Renderers
 
-OpenGL ES 3.2 is the default renderer of all three editions. The launcher also
-offers **DXVK (Turnip)** (Android 11+, Adreno 600–799, textures not converted by the
-launcher) and **DXVK (Vulkan)** (a system Vulkan 1.3 driver) when the phone qualifies;
-it never selects them by itself, and a DXVK start that shows no first frame makes the
-launcher offer OpenGL ES again. DXVK 2.4.1 runs the game's Direct3D 9 calls through a
-worker thread; Turnip (Mesa) is loaded through adrenotools, and Heroes V 1.6 and
-Hammers of Fate render in Turnip's system-memory mode (their battle entry hung the GPU
-in tiled mode; `TU_DEBUG=nolrz` also avoids it). The DXVK runtime travels XZ-packed in
-the APK (2.8 MB): the game installs it (about 19 MB) in its private files at the first
-DXVK start, and the launcher's Turnip check unpacks only the Turnip part into the cache
-and removes it afterwards. Players who never choose DXVK do not carry it installed.
+All three editions implement the game's Direct3D 9 calls directly on **OpenGL ES 3.2**
+(the default) or **Vulkan 1.0+**. The launcher offers the system Vulkan driver and,
+on compatible devices, **Vulkan (Turnip)** for Adreno 6xx/7xx on Android 11+ and
+**Vulkan (PanVK)** for Mali on Android 12+. Both Mesa modes can use a compatible
+imported driver. If the chosen Vulkan driver fails to start, the game switches to
+OpenGL ES and reports the reason. Each edition carries its own shader library,
+translated from its executable at build time by `tools/build_shaderlib.py`.
+DXVK and the previous GLES bridge are available in developer shell builds.
 
-Measured on Snapdragon 865 / Adreno 650 at 2400x1080 with a 120 FPS cap (15 November
-2026): OpenGL ES reaches about 38 FPS in Heroes V 1.6's dense adventure view after
-the upload-ring fix, versus 30–34 FPS under DXVK. DXVK is roughly equal in Tribes
-of the East's adventure map and battles, but
-slower in the Tribes of the East main menu (33 vs 45 FPS, GPU-bound) and in Hammers of
-Fate's near view (82 vs 102 FPS: about 3 ms more game-thread time per frame). The port's
-OpenGL ES effects (fog switch, smooth battle-entry blur, scene/UI filters, sharpness)
-do not apply under DXVK, and a render scale below 100% also lowers the UI resolution.
+### Native renderer measurements (Tribes of the East)
+
+On the MediaTek Dimensity 8300 / Mali-G615 tablet (2944x1840, 4x anti-aliasing, the adventure map
+of a 2-vs-2 scenario, 21 November 2026) two fixes made the native renderers as fast as the translation
+layer, which needs a second core for its render thread: the engine's 26 MiB pool of dynamic vertices is
+uploaded only where its allocations were written (instead of gathering every draw's vertices, 34 MiB a
+frame), and Vulkan's upload rings grow instead of waiting for the GPU in the middle of a frame. Measured
+alternately on the hot tablet: translation layer 32.6 / 31.8 FPS, native Vulkan 32.5 / 31.3 FPS, native
+OpenGL ES 34.2 / 34.8 FPS.
+
+Measured on the Snapdragon 865 / Adreno 650 test phone at 2400x1080 (20 November 2026,
+the start of the scenario "Испытание Аграила", 111 draws a frame, 240 FPS cap without
+following the display): Vulkan 172–180 FPS, native OpenGL ES 126–156 FPS; the translation
+layer stayed at the display's 60 FPS with 8.5 ms of game-thread time a frame. Menus, the
+adventure map, 3D dialogues, battles with the battlefield route, the gamma setting, render
+scale changes and leaving and resuming the game were checked on both native renderers, and
+a LAN game between a native Vulkan host and a native OpenGL ES client on a Mali-G51 phone.
+With a render scale below 100% the native renderers draw the interface at the screen's
+resolution over the smaller scene, which they enlarge with the game filter (bilinear,
+bicubic, or FSR 1 EASU plus the FSR sharpness); the game's anti-aliasing option draws the
+picture with 2x or 4x multisampling; the interface filter (nearest, bilinear, bicubic or
+FSR 1 EASU) applies to the interface's textures, and the smooth battle-entry blur replaces
+the blocky zoom into a battle, as on the OpenGL ES renderer.
+
+On a Helio G90T / Mali-G76 MC4 phone (Android 11, 2340x1080, 21 November 2026, the main
+menu without a frame cap) native Vulkan draws 26 FPS at render scale 80% with bilinear
+filters, 18 FPS with the game filter FSR 1 and 14 FPS with FSR 1 for the interface as well;
+native OpenGL ES 20, 14 and 12 FPS; the translation layer 14 FPS at 80% with both FSR
+filters. FSR 1 costs about 15 ms a frame at this resolution on this GPU, once for the scene
+and once more for the interface's full-screen quads. On that phone native OpenGL ES is
+slower than the translation layer at 100% (11.5 against 17.8 FPS): the layer runs OpenGL ES
+on a render thread of its own, the native renderer on the game's thread; native Vulkan is
+as fast as the layer there (15.8 FPS).
 
 OpenGL ES spatial filters independently reconstruct the
 scene (bilinear, bicubic, or FSR 1 EASU plus adjustable RCAS) and UI textures
 (nearest, bilinear, bicubic, or FSR 1 EASU). UI filtering preserves alpha at
-transparent edges. These spatial filters do not provide temporal accumulation
-or frame generation and apply to the OpenGL ES renderer.
+transparent edges. Both native renderers support these filters.
 
-The GLES bridge records commands for a dedicated render thread, which owns the EGL
+In developer shell builds, the older GLES bridge records commands for a dedicated render thread, which owns the EGL
 context and publishes completed GPU query results without blocking the game thread.
 Dynamic buffers retain D3D9 DISCARD/NOOVERWRITE semantics, and UI/filter targets stay
 at display resolution. For a same-build comparison, put `0` or `1` in the edition's
@@ -164,10 +186,10 @@ The current scripts build on **Windows x64**, without Gradle. Install:
 | Tool | Version / requirement |
 | --- | --- |
 | Python | 3.13 used during development |
-| Android SDK platform | `platforms;android-37.0` (the APK targets SDK 37) |
-| Android SDK Build Tools | `build-tools;36.1.0` |
-| Android NDK | `27.2.12479018` |
-| Android SDK CMake | `cmake;3.22.1`, including Ninja |
+| Android SDK platform | `platforms;android-37.2` (the APK targets SDK 37) |
+| Android SDK Build Tools | `build-tools;37.0.0` |
+| Android NDK | `30.0.16248370` |
+| Android SDK CMake | `cmake;4.1.2`, including Ninja |
 | JDK | 17 or later; 24.0.1 used during development |
 | Git | In `PATH`, for fetching and verifying the pinned GOG reader sources |
 | UPX | 5.2.1, for unpacking the private copy of `fmod.dll` |
@@ -248,11 +270,10 @@ python -X utf8 tools/build_game_apk.py --thinlto --no-pgo
 
 Output: **`build/android-game/heroes-v.apk`**.
 
-The DXVK renderer is staged by `python -X utf8 tools/build_dxvk.py` (pinned DXVK
-Native, adrenotools and Turnip binaries from the sibling ut3 port, the bridge
-`android/dxvk/bridge.cpp` built here; the Turnip driver is stripped with its segment
-layout kept). `tools/build_game_apk.py` packs it into `assets/native` beside the engines
-whenever `android/port.json` offers a Vulkan mode; `--no-dxvk` builds an APK without it.
+For the Mesa driver modes, stage Turnip and adrenotools with
+`python -X utf8 tools/build_dxvk.py` and PanVK with
+`python -X utf8 tools/build_panvk_runtime.py`. The APK packs both drivers into
+`assets/native` with their licenses. Use `--no-vulkan-drivers` to omit both Mesa driver sets.
 
 Packaging requires XZ Utils 5.4+ for its ARM64 branch filter (`XZ`, `PATH`, or
 Git for Windows' `mingw64/bin/xz.exe`). All three engines are stored as XZ
@@ -614,11 +635,20 @@ Tailscale devices.
 
 ## Sound
 
-The DirectSound mixer converts FMOD's 44.1 kHz output to 48 kHz with a 32-tap
-windowed-sinc filter instead of repeating samples, which removes the harsh
-aliasing heard on music and effects. The Android output uses the normal
-(server-mixed) path, and the mixer refills the device queue after a late wake, so
-slow frames no longer cause crackling. Every edition shares these changes.
+All three editions play their sound through AAudio. The port
+gives the game's sound library (FMOD 3.75) its own Android output driver: FMOD
+mixes a block only when the output asks for one, and the port converts it from
+44.1 kHz to the device rate with a 32-tap windowed-sinc filter. The opening movies
+play their soundtrack through an AAudio stream of their own. On the test tablet
+the sound threads use about 4.5–5 % of a core instead of 12–13 %. The time from the
+game's mix to the speaker fell to about 0.2 s on that tablet's normal output. The
+sound survives Home and resume and a change of the audio output. A new day's
+autosave can still cause one gap of a few milliseconds. For
+testing, `adb shell setprop debug.homm5.audio lowlatency` asks for Android's
+low-latency output (about 50 ms there, with an occasional short gap while saving),
+and `dsound`, or an empty file `audio-dsound` in `/sdcard/HeroesV/userdata`, brings
+back the previous DirectSound path.
+
 
 ## Logs and crash reports (all editions)
 
@@ -650,26 +680,26 @@ Turbo again and compare.
 
 Starting with 0.8.2-dev, all three editions also follow the display's actual refresh rate (for
 example 120 → 60 Hz when HyperOS limits the panel while hot) instead of waiting for
-frames the panel no longer shows, ask the system for CPU frequency hints (Android's
-ADPF, Android 13+, on HyperOS by default) and, on HyperOS, write `[hyperos]` lines
-about every long frame into the edition's `homm5.log`. Attach `homm5.log`, `homm5.1.log` and
+frames the panel no longer shows. On HyperOS, the port writes `[hyperos]` lines
+about long frames into the edition's `homm5.log`. Version 0.8.3-dev removes the
+ADPF hint sessions. Attach `homm5.log`, `homm5.1.log` and
 `homm5.2.log` to a stutter report. Files in `/sdcard/HeroesV` switch the diagnostics
-for comparisons: `perf-diag` turns them on on any phone, `no-perf-diag` off; `no-adpf`,
-`adpf`, `pace-timer`, `no-refresh-follow`, `cores-near`, `cores-none` and
+for comparisons: `perf-diag` turns them on on any phone, `no-perf-diag` off.
+`pace-timer`, `no-refresh-follow`, `cores-near`, `cores-none` and
 `rt-cores-early` are experiments described in the developer notes.
 
 ## Versions and local release files
 
-The current version is `0.8.2-dev` / code `15`. Earlier development builds used
-`0.1-dev`, `0.2-dev`, `0.3-dev`, `0.3.1-dev`, `0.3.2-dev`, `0.4-dev`, `0.5-dev`, `0.5.1-dev`, `0.6-dev`, `0.7-dev`, `0.8-dev` and `0.8.1-dev`. The version is stored in
+The current version is `0.9-dev` / code `17`. Earlier development builds used
+`0.1-dev`, `0.2-dev`, `0.3-dev`, `0.3.1-dev`, `0.3.2-dev`, `0.4-dev`, `0.5-dev`, `0.5.1-dev`, `0.6-dev`, `0.7-dev`, `0.8-dev`, `0.8.1-dev`, `0.8.2-dev` and `0.8.3-dev`. The version is stored in
 `android/app/AndroidManifest.xml`; increase `android:versionCode` for every
 subsequent published build. Version `0.3-dev` uses code `5` (the replacement
 build supersedes the earlier code `4` APK); `0.3.1-dev` uses code `6`, and
 `0.3.2-dev` uses code `7`, `0.4-dev` uses code `8`, `0.5-dev` uses code `9`, and
 `0.5.1-dev` uses code `10`, `0.6-dev` uses code `11`, `0.7-dev` uses code `12`, and
-`0.8-dev` uses code `13` and `0.8.1-dev` uses code `14`.
+`0.8-dev` uses code `13`, `0.8.1-dev` uses code `14`, `0.8.2-dev` uses code `15`, and `0.8.3-dev` uses code `16`.
 
-Local release copies use `heroes-v-0.8.2-dev-<sha256-prefix>.apk`, where the suffix
+Local release copies use `heroes-v-0.9-dev-<sha256-prefix>.apk`, where the suffix
 is the first eight characters of the APK's SHA-256, with a companion `.sha256`
 file. The `pub/` directory is ignored. Building and naming an APK does not
 automatically publish it or create a Git tag.

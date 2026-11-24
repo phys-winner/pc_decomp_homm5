@@ -2,6 +2,7 @@
 from pathlib import Path
 import unittest
 from test_static_tls import compile_probe
+from test_touch_scale import LAYER_STUBS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -313,7 +314,7 @@ static uint32_t void_call_guest(uint32_t va,int n,const uint32_t *args,int pops)
 }
 ''')
         scale = (ROOT / 'android/host/touch_scale.c').read_text(encoding='utf-8')
-        scale = (function(scale, 'void void_touch_set_scale(') +
+        scale = (LAYER_STUBS + function(scale, 'static int scale_safe_screen(') + function(scale, 'void void_touch_set_scale(') +
                  function(scale, 'static int scale_pump(') + function(scale, 'void void_touch_scale_pump('))
         fixture += r'''
 #define VLOG(...) ((void)0)
@@ -321,6 +322,8 @@ static pthread_mutex_t scale_lock;
 static int scale_percent=100;
 static struct {int width,height,edge[4];} safe_pending,safe_current;
 static uint32_t safe_root;
+static float safe_active[4];
+static int safe_mode=1,safe_mode_pending=1,safe_applied;
 static uint32_t viewport_scratch;
 static struct {uint32_t root;} viewport;
 static struct {uint32_t screen;int requested,percent;} fit;
@@ -418,7 +421,8 @@ void void_touch_legacy_resize(uint32_t width,uint32_t height){
                 for signature in ('static uint32_t scale_screen_root(',):
                     fixture = fixture.replace(function(fixture, signature),
                         function(scale, 'static uint32_t scale_root(') + function(scale, signature))
-                body = (function(scale, 'static uint32_t scale_virtual_base(') +
+                body = (LAYER_STUBS + function(scale, 'static uint32_t scale_virtual_base(') +
+                        function(scale, 'static int scale_safe_screen(') +
                         function(scale, 'void void_touch_legacy_root_rect(') +
                         function(scale, 'void void_touch_legacy_relayout(') +
                         function(scale, 'void void_touch_legacy_resize(').replace('void_touch_legacy_resize(', 'legacy_resize_actual(', 1) +

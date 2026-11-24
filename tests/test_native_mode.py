@@ -150,7 +150,7 @@ def build_arm():
     out.mkdir(parents=True, exist_ok=False)
     (out / "probe.c").write_text(FIXTURE, encoding="utf-8")
     (out / "native_mode.h").write_bytes(HEADER.read_bytes())
-    ndk = Path(os.environ["LOCALAPPDATA"]) / "Android/Sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64"
+    ndk = Path(os.environ["LOCALAPPDATA"]) / "Android/Sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/windows-x86_64"
     binary = out / "native-mode-once"
     args = [str(ndk / "bin/clang.exe"), "--target=aarch64-linux-android26", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
             "-Wl,-z,max-page-size=16384", "probe.c", "-o", str(binary)]

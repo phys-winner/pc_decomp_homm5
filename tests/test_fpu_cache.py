@@ -225,7 +225,7 @@ class FPUCacheTest(unittest.TestCase):
         ndk=NDK
         for mode in ("precise","strict"):
             with self.subTest(fp=mode):
-                compile_probe("fpu_cache",fixture,{},extra_flags=("/O2","/fp:"+mode,"/clang:-ffp-contract=off",
+                compile_probe("fpu_cache",fixture,{},extra_flags=("/O2","/fp:"+mode,"-Wno-overriding-option", "/clang:-ffp-contract=off",
                               "/clang:-fno-strict-aliasing","/clang:-fwrapv"),
                               compiler_override=ndk/"toolchains/llvm/prebuilt/windows-x86_64/bin/clang-cl.exe")
 
@@ -462,7 +462,7 @@ class GrannyFPUCacheTest(unittest.TestCase):
         ndk=NDK
         for mode in ("precise","strict"):
             with self.subTest(fp=mode):
-                compile_probe("granny_fpu_cache",fixture,{},extra_flags=("/O2","/fp:"+mode,"/clang:-ffp-contract=off",
+                compile_probe("granny_fpu_cache",fixture,{},extra_flags=("/O2","/fp:"+mode,"-Wno-overriding-option", "/clang:-ffp-contract=off",
                               "/clang:-fno-strict-aliasing","/clang:-fwrapv","/clang:-Wno-unused-variable","/clang:-Wno-unused-label"),
                               compiler_override=ndk/"toolchains/llvm/prebuilt/windows-x86_64/bin/clang-cl.exe")
         # Prove the differential oracle rejects a real changed arithmetic result,
@@ -471,7 +471,7 @@ class GrannyFPUCacheTest(unittest.TestCase):
         self.assertEqual(fixture.count(needle),1)
         mutant=fixture.replace(needle,"_h5_fp.st[0] = 0.0;",1)
         with self.assertRaisesRegex(AssertionError,"Granny mismatch"):
-            compile_probe("granny_fpu_cache_mutant",mutant,{},extra_flags=("/O2","/fp:strict","/clang:-ffp-contract=off",
+            compile_probe("granny_fpu_cache_mutant",mutant,{},extra_flags=("/O2","/fp:strict","-Wno-overriding-option", "/clang:-ffp-contract=off",
                           "/clang:-fno-strict-aliasing","/clang:-fwrapv","/clang:-Wno-unused-variable","/clang:-Wno-unused-label"),
                           compiler_override=ndk/"toolchains/llvm/prebuilt/windows-x86_64/bin/clang-cl.exe")
 

@@ -22,6 +22,7 @@ import org.homm5.port.launcher.PortHooks;
  *  or native library. */
 public final class LauncherHooks implements PortHooks {
     static final String EXTRA_HANDOVER = "homm5.launcherHandover";
+    static final String EXTRA_MOD_CACHE_CUTOFF = "homm5.modCacheCutoff";
     @Override public void verifyInstallation(Context context, String distribution, String part, File folder) throws java.io.IOException {
         if (!"game".equals(part) || !Games.valid(distribution)) return;
         if ("toe".equals(distribution)) Assets.verifyOriginals(context, folder, distribution, true);
@@ -35,6 +36,7 @@ public final class LauncherHooks implements PortHooks {
         // Android 8.0 uses the window's own fade; later versions dim without a task transition.
         if (Games.valid(distribution)) {
             intent.putExtra(EXTRA_HANDOVER, true);
+            intent.putExtra(EXTRA_MOD_CACHE_CUTOFF, System.currentTimeMillis());
             if (android.os.Build.VERSION.SDK_INT >= 27) intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
         }
     }
@@ -67,15 +69,30 @@ public final class LauncherHooks implements PortHooks {
     static final String[] OLD_FILES = {"game-started", "game-started-vanilla", "game-started-hof", "renderer.properties",
         "renderer.properties.tmp", "renderer-probe.txt", "renderer-probe.part", "renderer-probe.stage"};
 
-    /** The DXVK/Turnip runtime travels packed (DxvkRuntime): the launcher counts it as carried. */
-    @Override public java.util.Set<String> packedLibraries(Context context) { return DxvkRuntime.packed(context); }
+    private static final java.util.regex.Pattern MIDGARD =
+        java.util.regex.Pattern.compile("\\bMali[- ]T[678][0-9]{2}\\b", java.util.regex.Pattern.CASE_INSENSITIVE);
 
-    /** The Turnip check's folder (in the launcher's ":probe" process): DxvkRuntime.forCheck. */
-    @Override public File checkLibraries(Context context, String mode, java.util.List<String> libraries) throws java.io.IOException {
-        return DxvkRuntime.forCheck(context, libraries);
+    @Override public String rendererProblem(Context context, String mode, String gpu, String driver) {
+        if (!"vulkan".equals(mode)) return null;
+        boolean ru = context.getResources().getConfiguration().getLocales().get(0).getLanguage().equals("ru");
+        if (gpu != null && MIDGARD.matcher(gpu).find())
+            return ru ? "Системный Vulkan отключён для Mali Midgard."
+                      : "System Vulkan is disabled on Mali Midgard.";
+        if (new File(context.getFilesDir(), "launcher/homm5-legacy-system-vulkan-lost").isFile())
+            return ru ? "Системный Vulkan отключён после сбоя драйвера."
+                      : "System Vulkan is disabled after a driver failure.";
+        return null;
     }
 
-    @Override public void checkedLibraries(Context context, String mode, File folder) { DxvkRuntime.checked(context, folder); }
+    /** Mesa Turnip, PanVK and adrenotools travel packed (VulkanDrivers): the launcher counts them as carried. */
+    @Override public java.util.Set<String> packedLibraries(Context context) { return VulkanDrivers.packed(context); }
+
+    /** The driver check's folder (in the launcher's ":probe" process): VulkanDrivers.forCheck. */
+    @Override public File checkLibraries(Context context, String mode, java.util.List<String> libraries) throws java.io.IOException {
+        return VulkanDrivers.forCheck(context, libraries);
+    }
+
+    @Override public void checkedLibraries(Context context, String mode, File folder) { VulkanDrivers.checked(context, folder); }
 
     /** The edition's current game log for the launcher's HyperOS tip: <userdata>/homm5.log, which
      *  SessionLog begins and the engine appends to; homm5.1.log and homm5.2.log of the earlier

@@ -49,6 +49,9 @@ static void void_log(const char *fmt, ...) { (void)fmt; }
    tests/test_deflate_native.py; here its hooks stay unregistered and these only link. */
 static const char *void_data_dir(void) { return NULL; }
 static uint64_t void_perf_now_ns(void) { return 0; }
+/* ToE's big native deflate calls release the guest machine; never reached here. */
+static void void_blocking_begin(void) { assert(0); }
+static void void_blocking_end(void) { assert(0); }
 typedef int void_native_mode_cache;
 #define VOID_NATIVE_MODE_CACHE_INIT (-1)
 static int void_native_mode_get(void_native_mode_cache *cache, const char *file, const char *format)

@@ -462,7 +462,14 @@ int main(void) {
                 restored = re.sub(rb" ((?:_h5_fp\.st|_st)\[\d\]) = fp_pc\(\1\); (?=/\* 0x)", b" ", restored)
                 restored = re.sub(rb"float _v = fp_f32\(([^;]+)\);", rb"float _v = (float)\1;", restored)
                 restored = re.sub(rb"fp_set_cw\(([^;]+)\);", rb"_fpu_cw = \1;", restored)
-                self.assertEqual(restored, original)
+                # Cold identical entries are one helper plus wrappers (tools/dedup_transform.py).
+                # Unreachable common-DLL bodies are deleted first (tools/reach_prune.py).
+                from dedup_transform import cold_set, dedup_source
+                from reach_prune import prune_generated, rewrite_generated_dispatch
+                basis = rewrite_generated_dispatch(original) if filename == "recomp_dispatch.c" else prune_generated(original, "fmod")
+                expected, _info = dedup_source(basis, cold_set(BUILDER.ROOT, BUILDER.EDITION, "fmod"),
+                                                BUILDER._dedup_exclude())
+                self.assertEqual(restored, expected)
             self.assertEqual(seen, fmod_overrides())
 
     def test_negative_controls_reject_nominal_clock_and_reset_aba(self):

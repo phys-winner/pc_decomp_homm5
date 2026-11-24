@@ -14,7 +14,7 @@ from test_texconv import ROOT, OUT, build_probe, dds, DXT1, DXT3, later, run
 
 
 def pak_path(root, bank):
-    return root / bank / {'data': 'base.pak', 'DataLS': 'p6-data.pak', 'dataa1': 'a1p1-data.pak'}[bank]
+    return root / bank / {'data': 'data.pak', 'DataLS': 'p6-data.pak', 'dataa1': 'a1p1-data.pak'}[bank]
 
 
 def image_name(bank):
@@ -263,7 +263,7 @@ class TextureBankTest(unittest.TestCase):
                 # Every cross-bank collision stays on the original path, even
                 # when dates differ by years and native priorities disagree.
                 (root / 'data').mkdir()
-                with zipfile.ZipFile(root / 'data/base.pak', 'w') as archive:
+                with zipfile.ZipFile(root / 'data/data.pak', 'w') as archive:
                     archive.writestr(zipfile.ZipInfo('Textures/Winner.dds', (2024, 1, 2, 3, 4, 6)), b'original DDS path')
                 run(self.exe, 'convert-bank', root, bank, 'etc2', 1)
                 with zipfile.ZipFile(converted_path(root, bank)) as archive:

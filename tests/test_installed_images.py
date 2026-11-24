@@ -78,12 +78,14 @@ public class InstalledImagesCheck {
                 }
             }
             write(assets,images+"/originals.txt",first+second);
-            write(assets,images+"/index.txt","fmod.dll 8 unused\noriginals.txt 1 unused\n");
+            write(assets,images+"/index.txt","fmod.dll 8 unused\noriginals.txt 1 unused\nshared.dll 12 unused sibling/shared.dll\n");
             write(assets,images+"/fmod.dll","prepared");
+            write(assets,"sibling/shared.dll","shared-bytes");
             write(own,images+"/.apk-index","old build");
             write(own,images+"/H5_Game.exe","old duplicate"); write(own,images+"/granny2.dll","old duplicate");
             File installed=Assets.images(c,root,id);
             assert new File(installed,"fmod.dll").isFile();
+            assert new String(Files.readAllBytes(new File(installed,"shared.dll").toPath()),StandardCharsets.UTF_8).equals("shared-bytes");
             assert !new File(installed,"H5_Game.exe").exists() && !new File(installed,"granny2.dll").exists();
             assert !new File(assets,images+"/H5_Game.exe").exists();
             write(assets,overlay+"/index.txt","data/ui.pak 2 unused\n"); write(assets,overlay+"/data/ui.pak","UI");

@@ -258,7 +258,9 @@ class TexconvTest(unittest.TestCase):
         with zipfile.ZipFile(data / "a2p1-data.pak") as z:
             self.assertEqual(z.namelist(), [])
         with zipfile.ZipFile(data / "aaa.pak") as z:
-            self.assertEqual(z.namelist(), [])          # older than the converted copy too
+            self.assertEqual(z.namelist(), list(raw["aaa.pak"]))  # user archive, even when shadowed
+            for name, payload in raw["aaa.pak"].items():
+                self.assertEqual(z.read(name), payload)
         manifest = json.loads((data / "zz_port_textures.json").read_text(encoding="utf-8"))
         self.assertTrue(manifest["originals_removed"])
         out = run(self.exe, "remove-converted", root, expect=2)
@@ -300,6 +302,52 @@ class TexconvTest(unittest.TestCase):
             path.write_bytes(valid[:130])
             run(self.exe, "decode", path, 0, output, expect=3)
             run(self.exe, "remove-converted", root)
+
+    def test_archive_read_failure_has_a_reason(self):
+        root, _, _ = self.fresh("game-archive-failure")
+        archive = root / "data/data.pak"
+        raw = archive.read_bytes()
+        invalid_offset = bytearray(raw)
+        struct.pack_into("<I", invalid_offset, len(raw) - 6, 0xFFFFFF00)
+        invalid_entry = bytearray(raw)
+        directory = struct.unpack_from("<I", raw, len(raw) - 6)[0]
+        invalid_entry[directory] = 0
+        for blob, reason in ((b"PK", "too short"), (raw[:-22], "end record is missing"),
+                             (invalid_offset, "invalid ZIP directory (offset"),
+                             (invalid_entry, "invalid ZIP directory entry at")):
+            with self.subTest(reason=reason):
+                archive.write_bytes(blob)
+                result = run(self.exe, "scan", root, expect=2)
+                self.assertIn("Cannot read the archive data.pak", result)
+                self.assertIn(reason, result)
+
+    def test_mod_cache_matches_the_exact_zip_entry_and_source_version(self):
+        root, textures, _ = self.fresh("game-mod-cache")
+        archive, cache = root / "mod.h5u", root / "cache"
+        cache.mkdir()
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as mod:
+            mod.writestr("Textures/Dup.dds", textures["Textures/Dup.dds"])
+            mod.writestr("Textures\\Dup.dds", textures["Textures/Opaque1.dds"])
+            mod.writestr("Info.txt", "leave this alone")
+        original = archive.read_bytes()
+        key = run(self.exe, "mod-key", archive).strip()
+        self.assertIn("done 2/2", run(self.exe, "convert-mod", archive, cache, key))
+        self.assertEqual(archive.read_bytes(), original)
+        converted = cache / (key + ".h5tc")
+        with zipfile.ZipFile(archive) as mod, zipfile.ZipFile(converted) as result:
+            entries = mod.infolist()[:2]
+            self.assertEqual(len(result.infolist()), len(entries))
+            for entry, fourcc in zip(entries, ("H5E2", "H5E1")):
+                args = (converted, entry.header_offset, entry.CRC, entry.file_size)
+                self.assertEqual(run(self.exe, "read-mod", *args).strip(), fourcc)
+                run(self.exe, "read-mod", converted, entry.header_offset, entry.CRC ^ 1, entry.file_size, expect=2)
+        archive.write_bytes(original + b"\x00")
+        self.assertNotEqual(run(self.exe, "mod-key", archive).strip(), key)
+        archive.write_bytes(original)
+        self.assertIn("archive changed", run(self.exe, "convert-mod", archive, cache, key, expect=2))
+        self.assertEqual(list(cache.iterdir()), [converted])
+        archive.unlink()
+        run(self.exe, "mod-key", archive, expect=2)
 
     @unittest.skipUnless((GAME_DATA / "data.pak").exists(), "no installed game")
     def test_real_texture_quality(self):

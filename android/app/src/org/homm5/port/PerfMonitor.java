@@ -51,7 +51,7 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
 
     /* perf_diag.h PERF_OPT_* */
     static final int OPT_DIAG = 1, OPT_NO_DIAG = 1 << 1, OPT_HYPEROS = 1 << 2, OPT_INJECT = 1 << 3,
-        OPT_NO_REFRESH_FOLLOW = 1 << 4, OPT_ADPF = 1 << 5, OPT_NO_ADPF = 1 << 6, OPT_PACE_TIMER = 1 << 7,
+        OPT_NO_REFRESH_FOLLOW = 1 << 4, /* 1 << 5, 1 << 6: the removed ADPF flags */ OPT_PACE_TIMER = 1 << 7,
         OPT_PACE_VSYNC = 1 << 8, OPT_VERBOSE = 1 << 9;
     /* perf_diag.c nativeState keys */
     private static final int STATE_VSYNC50 = 1, STATE_VSYNC95 = 2, STATE_BATT_TEMP = 3, STATE_PLUGGED = 4,
@@ -111,8 +111,6 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
         if (flag(base, "no-perf-diag")) options |= OPT_NO_DIAG;
         if (flag(base, "diag-inject")) options |= OPT_INJECT;
         if (flag(base, "no-refresh-follow")) options |= OPT_NO_REFRESH_FOLLOW;
-        if (flag(base, "adpf")) options |= OPT_ADPF;
-        if (flag(base, "no-adpf")) options |= OPT_NO_ADPF;
         if (flag(base, "pace-timer")) options |= OPT_PACE_TIMER;
         if (flag(base, "pace-vsync")) options |= OPT_PACE_VSYNC;
         if (verbose) options |= OPT_VERBOSE;
@@ -150,7 +148,8 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
             code = String.valueOf(Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode);
         } catch (Exception ignored) {}
         return "pkg=" + word(activity.getPackageName()) + " version=" + word(version) + " code=" + code
-            + " renderer=" + ("dxvk".equals(renderer) ? "vulkan" : "turnip".equals(renderer) ? "turnip" : "gles")
+            + " renderer=" + ("dxvk".equals(renderer) ? "vulkan" : "turnip".equals(renderer) ? "turnip"
+                : renderer.startsWith("native-") ? renderer : "gles")
             + " data=" + dataCategory(activity, gameDir) + " java_hyperos=" + (hyper ? word(Build.VERSION.INCREMENTAL) : "0")
             + " model=" + word(Build.MANUFACTURER + " " + Build.MODEL) + " sdk=" + Build.VERSION.SDK_INT;
     }

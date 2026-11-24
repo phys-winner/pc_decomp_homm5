@@ -122,7 +122,7 @@ final class Assets {
         if (overlay == null) return;
         File mods = Games.child(game, "UserMODs");
         Path maps = new File(overlay, "Maps").toPath();
-        for (String mod : new String[] {"zzzz_h5_static_main_menu", "zzzz_h5_static_hero_markers"}) {
+        for (String mod : Games.HOF_USER_MODS) {
             Path archive = maps.resolve(mod + ".h5m");
             Path part = maps.resolve(mod + ".part");
             try {
@@ -131,7 +131,13 @@ final class Assets {
                     ? Games.child(mods, mod + ".h5u") : null;
                 if (source == null || !Files.isRegularFile(source.toPath(), LinkOption.NOFOLLOW_LINKS)) continue;
                 Files.createDirectories(maps);
-                Files.copy(source.toPath(), part, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+                Files.deleteIfExists(part);
+                try {
+                    // The texture cache identifies the archive by its open file descriptor.
+                    Files.createSymbolicLink(part, source.toPath().toAbsolutePath());
+                } catch (IOException | UnsupportedOperationException e) {
+                    Files.copy(source.toPath(), part, StandardCopyOption.COPY_ATTRIBUTES);
+                }
                 Files.move(part, archive, StandardCopyOption.ATOMIC_MOVE);
             } catch (IOException e) {
                 android.util.Log.w("HeroesV", "UserMODs: " + mod + ": " + e);
@@ -139,6 +145,25 @@ final class Assets {
                 part.toFile().delete();
             }
         }
+    }
+
+    /** The native renderers' shader library of Tribes of the East (assets/shaders). */
+    static File shaders(Context c) {
+        return shaders(c, "toe");
+    }
+
+    /** An edition's native-renderer shader library (assets/shaders, assets/shaders-vanilla,
+     *  assets/shaders-hof: tools/build_shaderlib.py translated each from its own H5_Game.exe): its folder
+     *  in the app's files, copied once per APK by the edition's own process; null when this APK carries none. */
+    static File shaders(Context c, String edition) {
+        String name = "shaders" + Games.suffix(edition);
+        File own = new File(c.getFilesDir(), name);
+        try {
+            if (install(c, name, own)) return own;
+        } catch (IOException e) {
+            android.util.Log.w("HeroesV", name + ": " + e);
+        }
+        return null;
     }
 
     /** Whether the APK carries the game's images (the launcher asks before it starts). */
@@ -164,8 +189,10 @@ final class Assets {
         return "toe".equals(edition) && new File(base, "lifted/fmod.dll").isFile();
     }
 
-    /* assets/<name>/index.txt: "path size sha256" a line; the copy notes the
-     * index it was made from. false when the APK has no such assets. */
+    /* assets/<name>/index.txt: "path size sha256" a line, optional fourth field
+     * an asset path of a shared copy. The copy notes the index it was made from.
+     * false when the APK has no such assets. The file written under dir is still
+     * `path`, with the same bytes. */
     private static boolean install(Context c, String name, File dir) throws IOException {
         String index;
         try {
@@ -179,12 +206,19 @@ final class Assets {
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
         int copied = 0;
         for (String line : index.split("\n")) {
-            String path = line.trim().split(" ")[0];
-            if (path.isEmpty() || path.contains("..")) continue;
+            String[] fields = line.trim().split(" ");
+            if (fields.length == 0 || fields[0].isEmpty() || fields[0].contains("..")) continue;
+            String path = fields[0];
+            String asset = name + "/" + path;
+            if (fields.length >= 4) {
+                asset = fields[3];
+                if (asset.isEmpty() || asset.contains("..") || asset.startsWith("/"))
+                    throw new IOException("invalid shared asset: " + asset);
+            }
             File out = new File(dir, path);
             File parent = out.getParentFile();
             if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new IOException("cannot create " + parent);
-            copy(c, name + "/" + path, out);
+            copy(c, asset, out);
             ++copied;
         }
         try (FileOutputStream o = new FileOutputStream(noted)) { o.write(index.getBytes(StandardCharsets.UTF_8)); }

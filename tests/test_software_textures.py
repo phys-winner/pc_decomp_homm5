@@ -32,6 +32,25 @@ static void void_gfree(uint32_t a) {assert(a==0x10000);frees++;}
 static void void_log(const char *s,...) {(void)s;}
 static const d3d_native_format *d3d_native_find(uint32_t f) {return f==fixture_native.fourcc?&fixture_native:NULL;}
 static int d3d_native_supported(const d3d_native_format *n) {return n!=NULL;}
+#define ARG(n) MEM32(g_esp+4+4*(n))
+static int cache_hit, stream_oom, zip_fallback, stream_destroyed;
+static void sub_0047BC70(void) {assert(g_ecx==0x5000);zip_fallback++;g_eax=0x7777;g_esp+=8;}
+static int void_file_has_mod_textures(uint32_t handle) {assert(handle==0x1234);return 1;}
+static uint8_t *void_file_mod_texture(uint32_t handle,uint32_t offset,uint32_t crc,uint32_t bytes) {
+    assert(handle==0x1234&&offset==0x12abc&&crc==0x47234892&&bytes==208);
+    if(!cache_hit)return NULL;
+    uint8_t *p=malloc(bytes);assert(p);memcpy(p,source_before,bytes);return p;
+}
+static uint32_t void_call_guest(uint32_t va,int n,const uint32_t *args,int pops) {
+    assert(va==0x00878FD0&&n==1&&*args==0x18&&!pops);return fail_alloc?0:0x6000;
+}
+static uint32_t void_call_guest_this(uint32_t va,uint32_t stream,int n,const uint32_t *args) {
+    assert(stream==0x6000);g_ecx=stream;
+    if(va==0x004034D0)assert(!n&&!args);
+    else if(va==0x008C7610) {assert(n==1&&*args==208);MEM32(stream+4)=stream_oom?0:0x8000;}
+    else {assert(va==0x00403500&&n==1&&*args==1);stream_destroyed++;}
+    return stream;
+}
 static int decode(const uint8_t *dds,uint64_t size,uint32_t level,uint8_t *rgba) {
     assert(dds==GPTR(0x4000) && size==208 && level<4);decode_calls++;
     if(fail_decode)return -1;
@@ -101,6 +120,15 @@ static void run(void) {
     assert(allocs==frees);
 }
 int main(void) {
+    for(int mode=0;mode<4;mode++) {
+        setup();cache_hit=mode!=0;fail_alloc=mode==2;stream_oom=mode==3;g_ecx=0x5000;
+        MEM32(0x5018)=0x1234;MEM32(0x500c)=0x5100;ARG(0)=2;MEM32(0x5108)=0x5200;
+        MEM32(0x5210)=0x47234892;MEM32(0x5218)=208;MEM32(0x522a)=0x12abc;
+        void_open_mod_texture();assert(g_esp==0x3008);
+        if(mode==1)assert(g_eax==0x6000&&!memcmp(GPTR(0x8000),source_before,208));
+        else assert(g_eax==0x7777);
+    }
+    assert(zip_fallback==3&&stream_destroyed==1);
     setup();g_ecx=0;sub_00A9CDC0();assert(!shadow_updates);
     g_ecx=0x4004;g_esp=0x3000;sub_00A9CDC0();
     assert(shadow_updates==1&&g_eax==5&&g_esp==0x3004);
@@ -134,8 +162,8 @@ class SoftwareTexturesTest(unittest.TestCase):
                 source = "\n".join(line for line in file.read_text().splitlines() if not line.startswith("#include"))
                 addresses = load_contract(edition)["addresses"]
                 harness = HARNESS
-                for address in ("00A9CDC0", "00CC5F50"):
-                    harness = harness.replace("sub_" + address, "sub_" + addresses[address])
+                for address in ("00A9CDC0", "00CC5F50", "0047BC70", "00878FD0", "004034D0", "008C7610", "00403500"):
+                    harness = harness.replace(address, addresses[address])
                 compile_probe("software-textures-" + edition, harness.replace("/* PRODUCTION */", source), {})
 
 

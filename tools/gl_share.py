@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 SDK = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
-NDK = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/27.2.12479018"))
+NDK = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/30.0.16248370"))
 VENDOR = ("libGLESv2_adreno", "libgsl", "libEGL_adreno", "libllvm-glnext", "libadreno_utils", "libllvm-qcom",
           "libGLES_mali", "libGLESv2_PVR", "libsrv_um", "libCB")
 

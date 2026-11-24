@@ -6,6 +6,7 @@ import unittest
 
 from test_touch_controls import JAVA, ROOT
 from android_tools import ANDROID_JAR
+from test_launcher_base import APP, LAUNCHER
 
 HARNESS = r'''
 package org.homm5.port;
@@ -53,6 +54,15 @@ public class BankCheck {
  static Textures.Job job(File game,int kind,int format){Textures.Job j=new Textures.Job(game,kind,format);Textures.current=j;j.run();return j;}
  static long operations(){return calls.stream().filter(s->!s.startsWith("scan:")).count();}
  static void ready(){for(long[] s:status.values()){s[4]=Textures.ETC2;s[5]=1;s[6]=16;s[8]=16;}}
+ static String modKey(String source, boolean extraPak) {
+  File file=new File(source);
+  return extraPak&&file.getName().equals("data.pak") ? null : file.getName()+"-"+file.length();
+ }
+ static int convertMod(String source,String cache,String key) {
+  calls.add("convert-mod:"+new File(source).getName());
+  try{Files.createFile(Paths.get(cache,key+".h5tc"));}catch(IOException e){throw new AssertionError(e);}
+  return 0;
+ }
  public static void main(String[]args)throws Exception {
   Field loaded=Textures.class.getDeclaredField("loaded");loaded.setAccessible(true);loaded.set(null,Boolean.TRUE);
   Path temp=Files.createTempDirectory("h5-texture-banks-");File game=temp.toFile();
@@ -87,6 +97,39 @@ public class BankCheck {
    Thread.sleep(75);assert calls.size()==scans : "A status scan must not reset an active native cancellation";
    running.cancel();assert cancelled==1;release.countDown();worker.join(5000);inspector.join(5000);
    assert !worker.isAlive()&&!inspector.isAlive()&&running.cancelled&&running.failure==null;
+   android.content.Context context=new android.content.Context(){
+    public File getCacheDir(){return temp.resolve("cache").toFile();}
+    public File getFilesDir(){return temp.resolve("private").toFile();}
+   };
+   Path userMods=Files.createDirectory(temp.resolve("UserMODs"));
+   Path campaign=Files.write(userMods.resolve("campaign.H5U"),new byte[2]);
+   Path menu=Files.write(userMods.resolve(Games.HOF_USER_MODS[0]+".H5U"),new byte[6]);
+   Path maps=Files.createDirectory(temp.resolve("Maps"));
+   Path map=Files.write(maps.resolve("map.H5M"),new byte[5]);
+   Path patch=Files.write(temp.resolve("data/patch.pak"),new byte[3]);
+   Files.write(temp.resolve("data/data.pak"),new byte[4]);
+   Files.write(userMods.resolve("notes.txt"),new byte[5]);
+   reset();
+   assert Textures.pendingMods(context,"vanilla",game).stream().map(mod->mod.archive.getName()).collect(java.util.stream.Collectors.toList())
+      .equals(Arrays.asList("patch.pak", "map.H5M"));
+   assert Textures.pendingMods(context,"hof",game).stream().map(mod->mod.archive.getName()).collect(java.util.stream.Collectors.toList())
+      .equals(Arrays.asList("patch.pak", "map.H5M", menu.getFileName().toString()));
+   Files.delete(menu);Files.delete(map);
+   List<org.homm5.port.launcher.TextureBackend.Mod> pending=Textures.pendingMods(context,"toe",game);
+   assert pending.size()==2&&calls.isEmpty()&&pending.get(0).bytes==3;
+   Textures.markMods(context,pending,false);
+   assert Textures.pendingMods(context,"toe",game).stream().allMatch(mod->mod.offered);
+   Textures.Job mods=new Textures.Job(Textures.modCache(context),pending);mods.run();
+   assert mods.failure==null&&calls.size()==2&&Textures.pendingMods(context,"toe",game).isEmpty();
+   Files.write(campaign,new byte[7]);Files.delete(patch);
+   pending=Textures.pendingMods(context,"toe",game);
+   assert pending.size()==1&&!pending.get(0).offered&&pending.get(0).bytes==7;
+   calls.clear(); Textures.Job updated=new Textures.Job(Textures.modCache(context),pending);updated.run();
+   assert calls.equals(Arrays.asList("convert-mod:campaign.H5U"));
+   Files.write(campaign,new byte[8]);
+   Textures.markMods(context,Textures.pendingMods(context,"toe",game),true);
+   Files.write(campaign,new byte[9]);
+   assert Textures.pendingMods(context,"toe",game).isEmpty();
    System.out.println("PASS production Java texture banks: discovery, partial/mixed status, compound progress, fail-before-write preflight, only-copy guards, removal resume, cancellation and scan serialization");
   } finally {
    try(java.util.stream.Stream<Path> paths=Files.walk(temp)){for(Path p:(Iterable<Path>)paths.sorted(Comparator.reverseOrder())::iterator)Files.delete(p);}
@@ -97,6 +140,7 @@ public class BankCheck {
 
 
 class TextureBankWorkflowTest(unittest.TestCase):
+    @unittest.skipUnless(LAUNCHER is not None, 'the launcher base is required')
     def test_production_java_workflow(self):
         out = ROOT / 'build/tests/texture-bank-workflow'
         out.mkdir(parents=True, exist_ok=True)
@@ -108,6 +152,9 @@ class TextureBankWorkflowTest(unittest.TestCase):
             'nativeRemoveConvertedBank': 'return BankCheck.removeConverted(game,bank);',
             'nativeCancel': 'BankCheck.cancel();', 'nativeProgress': 'return BankCheck.progress();',
             'nativeMessage': 'return BankCheck.message();',
+            'nativeModKey': 'return BankCheck.modKey(source,extraDataPak);',
+            'nativeModBegin': '',
+            'nativeConvertMod': 'return BankCheck.convertMod(source,cache,key);',
         }
         for name, body in bodies.items():
             text, count = re.subn(r'(private static) native ([\w\[\]]+ ' + name + r'\([^;]*\));',
@@ -115,8 +162,13 @@ class TextureBankWorkflowTest(unittest.TestCase):
             self.assertEqual(count, 1, name)
         (out / 'Textures.java').write_text(text, encoding='utf-8')
         (out / 'BankCheck.java').write_text(HARNESS, encoding='utf-8')
+        backend = (LAUNCHER / 'android/src/port/launcher/TextureBackend.java').read_text(encoding='utf-8')
+        (out / 'TextureBackend.java').write_text(backend.replace('package port.launcher;', 'package org.homm5.port.launcher;'), encoding='utf-8')
+        (out / 'Context.java').write_text('package android.content; public abstract class Context { '
+                                         'public abstract java.io.File getCacheDir(); public abstract java.io.File getFilesDir(); }', encoding='utf-8')
         compiled = subprocess.run([str(JAVA / 'javac.exe'), '--release', '8', '-encoding', 'UTF-8',
-                                   '-cp', str(ANDROID_JAR), '-d', str(out), str(out / 'Textures.java'), str(out / 'BankCheck.java')], capture_output=True, text=True)
+                                   '-cp', str(ANDROID_JAR), '-d', str(out), str(APP / 'Games.java'),
+                                   *map(str, out.glob('*.java'))], capture_output=True, text=True)
         self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
         tested = subprocess.run([str(JAVA / 'java.exe'), '-ea', '-cp', str(out) + ';' + str(ANDROID_JAR), 'org.homm5.port.BankCheck'], capture_output=True, text=True, timeout=20)
         self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)

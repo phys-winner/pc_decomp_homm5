@@ -154,7 +154,7 @@ class CombatProjectionTest(unittest.TestCase):
         state = core[core.index('VOID_HIDDEN uint32_t g_eax'):core.index('#define VOID_ENTER_RING')]
         runtime = prepare_windows_runtime.platform_header((ROOT / 'android/runtime/recomp_types.h').read_text())
         compiler, _, _ = build_windows.compiler_environment()
-        flags = ['/clang:-Wno-unused-variable', '/clang:-Wno-unused-label', '/clang:-Wno-unused-function']
+        flags = ['/clang:-Wno-microsoft-goto', '/clang:-Wno-unused-variable', '/clang:-Wno-unused-label', '/clang:-Wno-unused-function']
         for edition, methods in original.items():
             with self.subTest(edition=edition):
                 folder = ROOT / 'generated' / ('' if edition == 'toe' else edition)
@@ -285,7 +285,7 @@ int main(void){
                 runtime = prepare_windows_runtime.platform_header((ROOT / "android/runtime/recomp_types.h").read_text())
                 compiler, _, _ = build_windows.compiler_environment()
                 compile_probe("combat-pc-projection-" + edition, probe, {"runtime.h": runtime, "camera_impl.h": camera},
-                              extra_flags=["/clang:-Wno-unused-variable", "/clang:-Wno-unused-label", "/clang:-Wno-unused-function"],
+                              extra_flags=["/clang:-Wno-microsoft-goto", "/clang:-Wno-unused-variable", "/clang:-Wno-unused-label", "/clang:-Wno-unused-function"],
                               compiler_override=compiler)
 
     def test_original_pc_lens_at_wide_phone_aspects(self):
@@ -310,7 +310,7 @@ int main(void){
         probe = probe.replace("/* CONSTANTS */", "\n".join(constants))
         runtime = prepare_windows_runtime.platform_header((ROOT / "android/runtime/recomp_types.h").read_text())
         compiler, _, _ = build_windows.compiler_environment()
-        flags = ["/clang:-Wno-unused-variable", "/clang:-Wno-unused-label", "/clang:-Wno-unused-function"]
+        flags = ["/clang:-Wno-microsoft-goto", "/clang:-Wno-unused-variable", "/clang:-Wno-unused-label", "/clang:-Wno-unused-function"]
         compile_probe("combat-pc-projection", probe, {"runtime.h": runtime, "camera_impl.h": camera},
                       extra_flags=flags, compiler_override=compiler)
 

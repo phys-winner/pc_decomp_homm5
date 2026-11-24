@@ -16,6 +16,8 @@
  *   port_lod_fix             0 or 1      full-detail creature/hero models on the adventure map (default 0)
  *   port_fog                 0 or 1      the engine's D3D9 fog on OpenGL ES (default 1)
  *   port_battle_blur         0 or 1      smooth battle-entry blur instead of the blocky original (default 0)
+ *   port_cutout_margin       0, 1 or 2   the interface's margin from a display cutout, a combobox
+ *                                        item index: none, description screens (default), always
  *
  * The frame rate is a combobox like the original resolution one: string
  * variables port_fps_items ("30;60;...", the display's rates from
@@ -44,11 +46,12 @@ void void_android_settings_changed(int which, float value);
 #else
 static void void_android_settings_changed(int which, float value) { (void)which; (void)value; }
 #endif
+void void_touch_set_cutout_margin(int mode);   /* touch_scale.c */
 
 enum { PORT_UI, PORT_RENDER, PORT_CAMERA, PORT_FPS, PORT_CURSOR_X, PORT_CURSOR_Y, PORT_TOUCH_CURSOR, PORT_LAN_VPN,
        PORT_CONSOLE, PORT_WORLD_FILTER, PORT_UI_FILTER, PORT_SHARPNESS, PORT_COMBAT_FIT,
        PORT_SPLIT_HINTS, PORT_SPLIT_ZONES, PORT_COMBAT_CONFIRM, PORT_ATTACK_HINTS, PORT_COMBAT_ROUTE,
-       PORT_LOD_FIX, PORT_FOG, PORT_BATTLE_BLUR, PORT_FAST_AI, PORT_ARMY_ACTIONS, PORT_SHADOW_FIX,
+       PORT_LOD_FIX, PORT_FOG, PORT_BATTLE_BLUR, PORT_FAST_AI, PORT_ARMY_ACTIONS, PORT_SHADOW_FIX, PORT_CUTOUT,
        PORT_COUNT };
 static const char *const port_names[PORT_COUNT] = {
     "port_ui_scale", "port_render_scale", "port_camera_sensitivity", "port_fps_limit",
@@ -56,11 +59,13 @@ static const char *const port_names[PORT_COUNT] = {
     "port_console", "port_world_filter", "port_ui_filter", "port_sharpness", "port_combat_fit",
     "port_split_hints", "port_split_zones", "port_combat_confirm", "port_attack_hints", "port_combat_route",
     "port_lod_fix", "port_fog", "port_battle_blur", "port_fast_ai", "port_army_actions", "port_shadow_fix",
+    "port_cutout_margin",
 };
 static float port_defaults[PORT_COUNT] = { 1.0f, 1.0f, 1.0f, 60.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                                          0.0f, 2.0f, 1.0f, 0.25f, 1.0f
                                          , 1.0f, 1.0f, 0.0f, 0.0f, 1.0f
                                          , 0.0f, 1.0f, 0.0f, 1.0f, 0.0f
+                                         , 0.0f, 1.0f   /* the shadow fix as before; the cutout margin */
                                        };
 enum { PORT_TEXT_FPS_ITEMS, PORT_TEXT_FPS_CHOICE, PORT_TEXT_COUNT };
 static const char *const port_text_names[PORT_TEXT_COUNT] = { "port_fps_items", "port_fps_choice" };
@@ -68,7 +73,8 @@ static const uint32_t port_text_levels[PORT_TEXT_COUNT] = { 0, 2 };
 /* Plain numbers: a profile stores the choice unquoted (setvar port_fps_choice = 60). */
 static char port_text_defaults[PORT_TEXT_COUNT][256] = { "20;30;60", "60" };
 static uint32_t port_text_storage;        /* PORT_TEXT_COUNT guest strings {begin, end, capacity} */
-static float port_applied[PORT_COUNT] = { -1.0f, -1.0f, -1.0f, -1.0f, [PORT_ARMY_ACTIONS] = -1.0f };
+static float port_applied[PORT_COUNT] = { -1.0f, -1.0f, -1.0f, -1.0f, [PORT_ARMY_ACTIONS] = -1.0f,
+                                          [PORT_CUTOUT] = -1.0f };
 static uint32_t port_storage;             /* PORT_COUNT guest floats */
 static int port_state;                    /* 0 not yet, 1 registering, 2 registered */
 /* The interface scale is a list (tools/port_ui.py: OPTION_COMBO_BOX). A native combobox stores
@@ -229,6 +235,8 @@ int void_port_shadow_fix(void) { return port_value(PORT_SHADOW_FIX, 0.0f, 1.0f) 
 int void_port_fast_ai(void) { return port_value(PORT_FAST_AI, 0.0f, 1.0f) >= 0.5f; }
 int void_port_filter(int ui) { return (int)lroundf(port_value(ui ? PORT_UI_FILTER : PORT_WORLD_FILTER, 0.0f, ui ? 3.0f : 2.0f)); }
 float void_port_sharpness(void) { return port_value(PORT_SHARPNESS, 0.0f, 1.0f); }
+/* 0 none, 1 the description screens (the hero screen's page layout), 2 every screen. */
+int void_port_cutout_margin(void) { return (int)lroundf(port_value(PORT_CUTOUT, 0.0f, 2.0f)); }
 
 /* Leading decimal of a registered string variable ("60" -> 60), 0 if none. */
 static int port_text_number(int which)
@@ -451,5 +459,11 @@ void void_port_settings_pump(void)
     if (fps != port_applied[PORT_FPS]) {
         port_applied[PORT_FPS] = fps;
         void_android_settings_changed(PORT_FPS, fps);
+    }
+    float cutout = (float)void_port_cutout_margin();
+    if (cutout != port_applied[PORT_CUTOUT]) {
+        port_applied[PORT_CUTOUT] = cutout;
+        void_touch_set_cutout_margin((int)cutout);
+        void_log("[port] cutout margin %d", (int)cutout);
     }
 }

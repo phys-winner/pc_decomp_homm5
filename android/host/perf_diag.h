@@ -1,5 +1,5 @@
 /* Frame monitor (HyperOS / performance diagnostics, research/hyperos-diag.md), the display-rate
- * follower and the ADPF hint session (perf_diag.c), for all three editions. */
+ * follower (perf_diag.c), for all three editions; the ADPF hint session was removed on 2026-11-20. */
 #ifndef PERF_DIAG_H
 #define PERF_DIAG_H
 #include <stdint.h>
@@ -11,8 +11,7 @@ enum {
     PERF_OPT_HYPEROS = 1u << 2,          /* Java saw HyperOS (Build.VERSION.INCREMENTAL, MANUFACTURER) */
     PERF_OPT_INJECT = 1u << 3,           /* diag-inject: classifier self-test */
     PERF_OPT_NO_REFRESH_FOLLOW = 1u << 4,
-    PERF_OPT_ADPF = 1u << 5,             /* ADPF on any device (default: HyperOS only) */
-    PERF_OPT_NO_ADPF = 1u << 6,
+    /* 1u << 5, 1u << 6: the adpf and no-adpf flags of the removed ADPF hint session (2026-11-20) */
     PERF_OPT_PACE_TIMER = 1u << 7,       /* always the timer pacer */
     PERF_OPT_PACE_VSYNC = 1u << 8,       /* never the timer when the cap equals the refresh */
     PERF_OPT_VERBOSE = 1u << 9,
@@ -20,7 +19,7 @@ enum {
 
 /* Nonzero while the diagnostics run (only then the hooks below record anything). */
 extern int void_diag_on;
-/* Nonzero when the frame monitor has work: diagnostics or the ADPF session. */
+/* Nonzero when the frame monitor has work (the diagnostics). */
 extern int void_frame_monitor_on;
 /* The PERF_OPT_* bits of this start. */
 unsigned void_perf_options(void);

@@ -6,12 +6,12 @@
  *    single-producer ring (atomics only, no allocation, no lock it shares); a sampler thread
  *    (nice +10, any CPU, outside the machine) reads cpufreq/thermal/proc files, joins the records
  *    with its samples and the GPU timestamps, classifies long frames and writes every line.
- * 2. The ADPF hint session (APerformanceHint, API 33+, through dlsym): the game's thread, the
- *    render thread and FMOD's threads, the effective frame period as the target and each frame's
- *    work without the limiter's sleep and the vsync wait. On by default on HyperOS (MediaTek's
- *    PowerHAL hands the hints to FPSGO whatever the package name), elsewhere with the adpf flag.
- * Java (PerfMonitor.java) configures both before the engine starts. Without diagnostics no
- * line, thread or descriptor of part 1 exists. */
+ * 2. No ADPF hint session any more (2026-11-20): the APerformanceHint session (on by default on
+ *    HyperOS, elsewhere with the adpf flag file) reported each frame's work against the frame
+ *    period as its target, and the user removed it as a likely limit of the frame rate (the
+ *    PowerHAL may hold the clocks at what that target needs). The flag bits 5 and 6 stay unused.
+ * Java (PerfMonitor.java) configures it before the engine starts. Without diagnostics no line,
+ * thread or descriptor exists. */
 #define _GNU_SOURCE
 #include "host.h"
 #include "perf_diag.h"
@@ -290,150 +290,17 @@ void void_diag_egl(const char *egl_vendor, const char *egl_version, const char *
     atomic_store(&egl_ready_ns, mono_ns());
 }
 
-/* -------------------------------------------------------------------- ADPF */
-typedef void *(*hint_manager_fn)(void);
-typedef void *(*hint_create_fn)(void *, const int32_t *, size_t, int64_t);
-typedef int64_t (*hint_rate_fn)(void *);
-typedef int (*hint_update_fn)(void *, int64_t);
-typedef int (*hint_report_fn)(void *, int64_t);
-typedef void (*hint_close_fn)(void *);
-typedef int (*hint_threads_fn)(void *, const int32_t *, size_t);
+/* ----------------------------------------------------------- libandroid */
 typedef void *(*thermal_acquire_fn)(void);
 typedef float (*thermal_headroom_fn)(void *, int);
 typedef int (*thermal_status_fn)(void *);
 
-static struct {
-    int wanted, loaded;
-    hint_manager_fn get_manager;
-    hint_create_fn create;
-    hint_rate_fn rate;
-    hint_update_fn update;
-    hint_report_fn report;
-    hint_close_fn close;
-    hint_threads_fn set_threads;
-    void *manager, *session;
-    int64_t target_ns, rate_ns;
-    int32_t tids[16];
-    int ntids, failures;
-    uint64_t next_threads_ns, retry_ns;
-} adpf;
-/* For the sampler's win line: 0 off, 1 on, 2 unavailable, 3 error, 4 idle (no surface). */
-static _Atomic int adpf_state;
-static _Atomic uint32_t adpf_reports, adpf_errors;
-static _Atomic int64_t adpf_target;
 
 static void *libandroid(void)
 {
     static void *lib;
     if (!lib) lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
     return lib;
-}
-
-static void adpf_load(void)
-{
-    if (adpf.loaded) return;
-    adpf.loaded = 1;
-    void *lib = libandroid();
-    if (!lib) { atomic_store(&adpf_state, 2); return; }
-    adpf.get_manager = (hint_manager_fn)dlsym(lib, "APerformanceHint_getManager");
-    adpf.create = (hint_create_fn)dlsym(lib, "APerformanceHint_createSession");
-    adpf.rate = (hint_rate_fn)dlsym(lib, "APerformanceHint_getPreferredUpdateRateNanos");
-    adpf.update = (hint_update_fn)dlsym(lib, "APerformanceHint_updateTargetWorkDuration");
-    adpf.report = (hint_report_fn)dlsym(lib, "APerformanceHint_reportActualWorkDuration");
-    adpf.close = (hint_close_fn)dlsym(lib, "APerformanceHint_closeSession");
-    adpf.set_threads = (hint_threads_fn)dlsym(lib, "APerformanceHint_setThreads");
-    adpf.manager = adpf.get_manager ? adpf.get_manager() : NULL;
-    if (!adpf.manager || !adpf.create || !adpf.update || !adpf.report || !adpf.close) {
-        atomic_store(&adpf_state, 2);
-        void_log("[adpf] unavailable on this system (APerformanceHint needs Android 13)");
-        return;
-    }
-    adpf.rate_ns = adpf.rate ? adpf.rate(adpf.manager) : 0;
-}
-
-/* The session's threads: this one, the render thread, FMOD's guest threads. */
-static int adpf_collect(int32_t *tids, int max)
-{
-    int n = 0;
-    tids[n++] = gettid_();
-    int render = d3d_rt_render_tid();
-    if (render > 0 && n < max) tids[n++] = render;
-    void_guest_info guests[48];
-    int count = void_guest_threads(guests, 48, 0);
-    for (int i = 0; i < count && n < max; ++i)
-        if (!strncmp(guests[i].name, "h5-fmod", 7) && guests[i].tid != tids[0]) tids[n++] = guests[i].tid;
-    return n;
-}
-
-static void adpf_close(int state)
-{
-    if (adpf.session) adpf.close(adpf.session);
-    adpf.session = NULL;
-    atomic_store(&adpf_state, state);
-}
-
-static void adpf_open(uint64_t now, int64_t target)
-{
-    if (now < adpf.retry_ns || adpf.failures >= 3) return;
-    adpf.ntids = adpf_collect(adpf.tids, 16);
-    adpf.target_ns = target;
-    adpf.session = adpf.create(adpf.manager, adpf.tids, (size_t)adpf.ntids, target);
-    adpf.next_threads_ns = now + 2000000000ull;
-    if (!adpf.session) {
-        ++adpf.failures;
-        adpf.retry_ns = now + 10000000000ull;
-        atomic_store(&adpf_state, 3);
-        atomic_fetch_add(&adpf_errors, 1);
-        void_log("[adpf] createSession failed (%d of 3)", adpf.failures);
-        if (void_diag_on) diag_line("event", "kind=adpf op=create rc=-1 threads=%d target=%.2f", adpf.ntids, target / 1e6);
-        return;
-    }
-    atomic_store(&adpf_state, 1);
-    atomic_store(&adpf_target, target);
-    char list[160] = "";
-    for (int i = 0, n = 0; i < adpf.ntids && n < (int)sizeof list - 12; ++i)
-        n += snprintf(list + n, sizeof list - (size_t)n, "%s%d", i ? "," : "", adpf.tids[i]);
-    void_log("[adpf] session: threads %s, target %.2f ms, update rate %.2f ms", list, target / 1e6, adpf.rate_ns / 1e6);
-    if (void_diag_on) diag_line("event", "kind=adpf op=create rc=0 threads=%s target=%.2f", list, target / 1e6);
-}
-
-static void adpf_frame(const void_frame_in *in, uint64_t now, uint64_t actual)
-{
-    if (!adpf.wanted) return;
-    adpf_load();
-    if (atomic_load(&adpf_state) == 2) return;
-    float fps = in->eff_cap > 0 ? in->eff_cap : in->cap > 0 ? in->cap : 60.0f;
-    int64_t target = (int64_t)(1e9 / fps);
-    if (!in->surface_live) { if (adpf.session) adpf_close(4); return; }
-    if (!adpf.session) { adpf_open(now, target); if (!adpf.session) return; }
-    if (target != adpf.target_ns) {
-        int rc = adpf.update(adpf.session, target);
-        adpf.target_ns = target;
-        atomic_store(&adpf_target, target);
-        if (rc) atomic_fetch_add(&adpf_errors, 1);
-        if (void_diag_on) diag_line("event", "kind=adpf op=target rc=%d target=%.2f", rc, target / 1e6);
-    }
-    if (now >= adpf.next_threads_ns) {
-        adpf.next_threads_ns = now + 2000000000ull;
-        int32_t tids[16];
-        int n = adpf_collect(tids, 16);
-        if (n != adpf.ntids || memcmp(tids, adpf.tids, sizeof *tids * (size_t)n)) {
-            int rc = -1;
-            if (adpf.set_threads) rc = adpf.set_threads(adpf.session, tids, (size_t)n);
-            if (rc) { adpf_close(0); adpf_open(now, target); }
-            else { memcpy(adpf.tids, tids, sizeof *tids * (size_t)n); adpf.ntids = n; }
-            if (void_diag_on) diag_line("event", "kind=adpf op=threads rc=%d threads=%d", rc, n);
-            if (!adpf.session) return;
-        }
-    }
-    int rc = adpf.report(adpf.session, (int64_t)(actual > 1000 ? actual : 1000));
-    if (rc) {
-        uint32_t errors = atomic_fetch_add(&adpf_errors, 1) + 1u;
-        if (errors <= 5 && void_diag_on) diag_line("event", "kind=adpf op=report rc=%d", rc);
-        if (rc == EPIPE || rc == -EPIPE) adpf_close(3);
-    } else {
-        atomic_fetch_add_explicit(&adpf_reports, 1, memory_order_relaxed);
-    }
 }
 
 /* ------------------------------------------------------------ diag-inject */
@@ -529,7 +396,7 @@ static int read_runq(uint64_t *wait)
 
 void void_frame_monitor(const void_frame_in *in)
 {
-    if (!adpf.wanted && !void_diag_on) return;
+    if (!void_diag_on) return;
     uint64_t now = mono_ns();
     uint64_t cpu = thread_cpu_ns(), lock = void_lock_wait_ns();
     if (!game.init) {
@@ -562,15 +429,6 @@ void void_frame_monitor(const void_frame_in *in)
     uint64_t ring = in->ring_wait_ns - game.last_ring, busy = in->render_busy_ns - game.last_busy;
     game.last_end = now; game.last_pace = in->pace_ns; game.last_swap = in->swap_ns; game.last_fw = in->frame_wait_ns;
     game.last_sync = in->sync_ns; game.last_ring = in->ring_wait_ns; game.last_busy = in->render_busy_ns;
-    /* The work of the frame: no limiter sleep, no wait for the display (the swap, or the game's
-     * wait for the render thread that swaps); the render thread's own work without its swap. */
-    if (adpf.wanted) {
-        uint64_t waits = pace + (in->threaded ? fw : swap_total);
-        uint64_t game_work = wall > waits ? wall - waits : 0;
-        uint64_t render_work = in->threaded && busy > swap_total ? busy - swap_total : 0;
-        adpf_frame(in, now, game_work > render_work ? game_work : render_work);
-    }
-    if (!void_diag_on) return;
     frame_rec r;
     memset(&r, 0, sizeof r);
     r.t_end = now; r.wall = wall; r.frame = in->frame;
@@ -910,12 +768,10 @@ static void window_close(void)
         snprintf(on, sizeof on, "on_p50=- on_p95=- on_p99=- on_max=-");
     }
     hold_text(hold, sizeof hold);
-    static const char *const adpf_names[] = { "off", "on", "unavailable", "error", "idle" };
-    int as = atomic_load(&adpf_state);
     diag_line("win", "frames=%d fps=%.1f p50=%.2f p95=%.2f p99=%.2f max=%.2f over15=%d over2=%d over50=%d %s "
               "avg=%s avg_long=%s %s long_logged=%d lc_frames=%d%s gpu_freq=%s gpu_load=%ld headroom=%.2f headroom10=%.2f "
               "thermal=%d batt_temp=%.1f plugged=%d power_save=%d vsync=%.2f/%.2f display_hz=%.1f cap=%.1f eff_cap=%.1f mismatch=%d "
-              "cores=%s vcsw=%llu ivcsw=%llu psi=%s zmax=%.1f hold_max=%s adpf=%s adpf_target=%.2f adpf_reports=%u adpf_errors=%u "
+              "cores=%s vcsw=%llu ivcsw=%llu psi=%s zmax=%.1f hold_max=%s "
               "diag_us=%.1f/%.1f runq_mode=%s dropped=%u",
               win.frames, seconds > 0 ? win.frames / seconds : 0.0, percentile(win.walls, nw, .5), percentile(win.walls, nw, .95),
               percentile(win.walls, nw, .99), win.walls[nw - 1], win.over15, win.over2, win.over50, on, avg, avg_long, causes,
@@ -923,8 +779,7 @@ static void window_close(void)
               atomic_load(&st_thermal), fbits(atomic_load(&st_batt_temp)), atomic_load(&st_plugged), atomic_load(&st_power_save),
               fbits(atomic_load(&st_vsync50)), fbits(atomic_load(&st_vsync95)), void_port_display_rate(), win.cap, win.eff_cap,
               (int)mismatch_now(win.cap), cores, (unsigned long long)win.vcsw, (unsigned long long)win.ivcsw,
-              psi_text[0] ? psi_text : "!unreadable", zone_max, hold, adpf_names[as >= 0 && as <= 4 ? as : 0],
-              atomic_load(&adpf_target) / 1e6, atomic_load(&adpf_reports), atomic_load(&adpf_errors),
+              psi_text[0] ? psi_text : "!unreadable", zone_max, hold,
               win.diag_sum / 1e3 / win.frames, win.diag_max / 1e3, win.runq_sparse ? "sparse" : "frame",
               atomic_exchange(&frames_dropped, 0));
 }
@@ -1198,9 +1053,9 @@ static void probe_lines(void)
     if (gpu_load_fd >= 0) snprintf(gload, sizeof gload, "%s", gpu_load_path);
     else { int fd = open("/sys/kernel/ged/hal/gpu_utilization", O_RDONLY | O_CLOEXEC); snprintf(gload, sizeof gload, "!errno%d", fd < 0 ? errno : 0); if (fd >= 0) close(fd); }
     diag_line("probe", "part=nodes sconfig=%s temp_state=%s board_sensor_temp=%s psi_cpu=%s psi_io=%s psi_memory=%s schedstat=%s "
-              "schedstat_us=%.1f adpf=%d adpf_rate_ns=%lld thermal_api=%d ged_freq=%s ged_load=%s",
+              "schedstat_us=%.1f adpf=%d thermal_api=%d ged_freq=%s ged_load=%s",
               sconfig, temp_state, board, psi[0], psi[1], psi[2], sched_value, cost / 1e3, has_adpf,
-              (long long)adpf.rate_ns, has_thermal, gfreq, gload);
+              has_thermal, gfreq, gload);
     char zones[1600] = "";
     int n = 0;
     for (int i = 0; i < 40 && n < (int)sizeof zones - 80; ++i) {
@@ -1233,7 +1088,7 @@ static void start_line(void)
     int n = 0;
     static const struct { unsigned bit; const char *name; } bits[] = {
         {PERF_OPT_DIAG, "perf-diag"}, {PERF_OPT_INJECT, "diag-inject"}, {PERF_OPT_NO_REFRESH_FOLLOW, "no-refresh-follow"},
-        {PERF_OPT_ADPF, "adpf"}, {PERF_OPT_NO_ADPF, "no-adpf"}, {PERF_OPT_PACE_TIMER, "pace-timer"},
+        {PERF_OPT_PACE_TIMER, "pace-timer"},
         {PERF_OPT_PACE_VSYNC, "pace-vsync"}, {PERF_OPT_VERBOSE, "verbose"} };
     for (size_t i = 0; i < sizeof bits / sizeof *bits; ++i)
         if (perf_options & bits[i].bit) n += snprintf(flags + n, sizeof flags - (size_t)n, "%s%s", n ? "," : "", bits[i].name);
@@ -1243,11 +1098,11 @@ static void start_line(void)
         if (value && *value) n += snprintf(flags + n, sizeof flags - (size_t)n, "%s%s=%s", n ? "," : "", env[i], value);
     }
     diag_line("start", "reason=%s %s build=%s edition=%s rt=%d flags=%s cores=%s big_cores=%llx fps_choice=%.1f eff_cap=%.1f "
-              "display_hz=%.1f render_scale=%.2f ui_scale=%.2f res=%dx%d window=%dx%d adpf_wanted=%d boot_offset_ms=%.3f "
+              "display_hz=%.1f render_scale=%.2f ui_scale=%.2f res=%dx%d window=%dx%d boot_offset_ms=%.3f "
               "local=%s cap_bytes=%u",
               hyperos_any ? "hyperos" : "perf-diag", java_info, void_build_id(), DIAG_EDITION, atomic_load(&last_threaded), n ? flags : "-",
               policy, big, fbits(atomic_load(&frame_cap_bits)), fbits(atomic_load(&frame_eff_bits)), void_port_display_rate(),
-              render, ui, egl_info.rw, egl_info.rh, egl_info.ww, egl_info.wh, adpf.wanted, offset, local, DIAG_CAP_BYTES);
+              render, ui, egl_info.rw, egl_info.rh, egl_info.ww, egl_info.wh, offset, local, DIAG_CAP_BYTES);
 }
 
 static void end_line(const char *why)
@@ -1427,12 +1282,11 @@ static void configure(unsigned options, const char *info, float display_hz, cons
     hyperos_native = atoi(code_text) >= 1 || !strncmp(name, "OS", 2);
     hyperos_any = hyperos_native || (options & PERF_OPT_HYPEROS);
     void_diag_on = (hyperos_any || (options & PERF_OPT_DIAG)) && !(options & PERF_OPT_NO_DIAG);
-    adpf.wanted = !(options & PERF_OPT_NO_ADPF) && (hyperos_any || (options & PERF_OPT_ADPF));
-    void_frame_monitor_on = void_diag_on || adpf.wanted;
+    void_frame_monitor_on = void_diag_on;
     snprintf(perf_summary, sizeof perf_summary,
-             "[perf] HyperOS %s (native %s/%s, Java %s); diagnostics %s; ADPF %s; refresh follow %s; pacer %s",
+             "[perf] HyperOS %s (native %s/%s, Java %s); diagnostics %s; refresh follow %s; pacer %s",
              hyperos_any ? "yes" : "no", name[0] ? name : "-", code_text[0] ? code_text : "-",
-             (options & PERF_OPT_HYPEROS) ? "yes" : "no", void_diag_on ? "on" : "off", adpf.wanted ? "wanted" : "off",
+             (options & PERF_OPT_HYPEROS) ? "yes" : "no", void_diag_on ? "on" : "off",
              (options & PERF_OPT_NO_REFRESH_FOLLOW) ? "off" : "on",
              (options & PERF_OPT_PACE_TIMER) ? "timer" : (options & PERF_OPT_PACE_VSYNC) ? "vsync" : "auto");
     if (!void_diag_on) return;

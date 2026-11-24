@@ -80,7 +80,7 @@ public class MigrationCheck {
 '''
 
 
-@unittest.skipUnless(LAUNCHER is not None and PLATFORM_JAR.is_file(), "the launcher base and android-37.0 are required")
+@unittest.skipUnless(LAUNCHER is not None and PLATFORM_JAR.is_file(), "the launcher base and android-37.2 are required")
 class LauncherMigrationTest(unittest.TestCase):
     def test_old_preferences_become_base_choices(self):
         out = ROOT / "build/tests/launcher-migration"
@@ -99,7 +99,7 @@ public final class Assets {
         classes = out / "classes"
         if classes.exists():
             shutil.rmtree(classes)
-        javac(classes, [*map(Path, prepared["sources"]), APP / "LauncherHooks.java", APP / "GameShortcuts.java", APP / "Games.java", APP / "DxvkRuntime.java", APP / "NativeLibrary.java", assets, source])
+        javac(classes, [*map(Path, prepared["sources"]), APP / "LauncherHooks.java", APP / "GameShortcuts.java", APP / "Games.java", APP / "VulkanDrivers.java", APP / "NativeLibrary.java", assets, source])
         state = out / "state"
         if state.exists():
             shutil.rmtree(state)

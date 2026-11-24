@@ -704,6 +704,9 @@ typedef void *jobject;
 typedef unsigned char jboolean;
 static int audio_paused;
 static uint64_t audio_pause_state;
+static void port_adpf_block(unsigned reason, int blocked) {
+    assert(reason == 1 && (blocked == 0 || blocked == 1));
+}
 #include "pause_functions.h"
 int main(void) {
     assert(void_audio_pause_state() == 0);

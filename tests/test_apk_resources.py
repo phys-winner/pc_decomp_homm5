@@ -12,7 +12,7 @@ from android_tools import SDK
 from test_launcher_base import LAUNCHER, PLATFORM_JAR, prepare
 
 ROOT = Path(__file__).resolve().parents[1]
-AAPT = SDK / "build-tools/36.1.0/aapt2.exe"
+AAPT = SDK / "build-tools/37.0.0/aapt2.exe"
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 
@@ -60,7 +60,7 @@ class ApkResourcesTest(unittest.TestCase):
                 self.assertEqual(icon.find("monochrome").get(ANDROID + "drawable"), "@drawable/ic_launcher_foreground")
 
     @unittest.skipUnless(AAPT.exists() and PLATFORM_JAR.exists() and LAUNCHER is not None,
-                         "aapt2, android-37.0 and the launcher base required")
+                         "aapt2, android-37.2 and the launcher base required")
     def test_actual_aapt_compile_link_and_manifest(self):
         out = ROOT / "build/apk-resource-check"
         out.mkdir(parents=True, exist_ok=True)

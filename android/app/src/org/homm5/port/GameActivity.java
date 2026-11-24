@@ -82,9 +82,14 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private static native void nativeNewCreatureFramework(boolean enabled);
     private static native void nativeRefreshRates(float[] rates);
     private static native void nativeLanPeers(String peers);
-    /** The renderer of every edition's engine (android/host/d3d9_dxvk.c): 0 OpenGL ES, 1 DXVK, 2 DXVK on
-     *  Turnip (android/dxvk/bridge_abi.h). */
+    /** The renderer of the engine (android/render/h5r_host.c, every edition since 2026-11-22): 3 native
+     *  OpenGL ES, 4 native Vulkan, its only renderers. The shell builds' Direct3D 9 layer and DXVK bridge
+     *  (android/host/d3d9_dxvk.c: 0 the layer, 1 DXVK, 2 DXVK on Turnip) are in no APK engine. */
     private static native void nativeRenderer(int mode, String libraryDir, String cacheDir);
+    /** The Vulkan driver of the native Vulkan renderer (android/render/h5r_vk_loader.c): 0 the system's,
+     *  1 Mesa Turnip, 2 Mesa PanVK, with the folder of adrenotools, its hooks and the port's drivers
+     *  (VulkanDrivers.install; null for the system driver, or when the set could not be installed). */
+    private static native void nativeVulkanDriver(int kind, String directory);
     /** The mode the session renders with once Direct3D was created (-1 before; 0 OpenGL ES). */
     private static native int nativeRendererActive();
     private static native boolean nativeText(int generation, String text);
@@ -119,7 +124,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     /* The launcher's record of this start (folders, options, first frame, exit); null without the
        launcher's assets in the APK. */
     private Launch launch;
-    /* The launcher's language ("en", "ru", ...) for this activity's own words; null: the system's. */
+    /* The language the player picked in the launcher ("en", "ru", ...) for this activity's own words (hints,
+       split zones, prompts); null when the launcher follows the system: then they follow the game's text, which
+       is Russian in every supported release (gameWords()). */
     private static volatile String language;
     private Object backCallback;
     private boolean firstFrameShown;
@@ -160,8 +167,16 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private boolean resumed;
     /* DXVK keeps one surface for the activity's life: hidden from the game on pause, handed back on resume. */
     private String renderer = GLES;
-    /** The DXVK runtime's folder for this start (DxvkRuntime.install); null: OpenGL ES. */
+    /** The DXVK runtime's folder of a shell build's start; no APK engine has the bridge: always null. */
     private File dxvkRuntime;
+    /** The Mesa driver set of this start (VulkanDrivers.install) for "vulkan-turnip" / "vulkan-panvk"; else null. */
+    private File vulkanDrivers;
+    /** The native renderer of this start (android/render, every edition; nativeRenderer's modes):
+     *  NATIVE_GLES or NATIVE_VULKAN (0 before chooseRenderer), with the folder of this edition's shader
+     *  library Assets.shaders installed (null: none, OpenGL ES then translates the shaders on the device). */
+    private static final int NATIVE_GLES = 3, NATIVE_VULKAN = 4;
+    private int nativeBackend;
+    private File shaderLibrary;
     private boolean surfaceHidden;
     private long launchStarted;
     private long launchDimStarted;
@@ -176,7 +191,14 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         /* The launcher's hand-over first, before any native code: this start's distribution, folders
            and options (PORT_* in the environment too) and its record. */
         launch = attachLauncher();
-        language = launch != null ? launch.language() : null;
+        language = launch != null ? launch.chosenLanguage() : null;
+        long cutoff = getIntent().getLongExtra(LauncherHooks.EXTRA_MOD_CACHE_CUTOFF, System.currentTimeMillis());
+        try {
+            android.system.Os.setenv("HOMM5_MOD_CACHE_DIR", Textures.modCache(this).getAbsolutePath(), true);
+            android.system.Os.setenv("HOMM5_MOD_CACHE_CUTOFF_MS", Long.toString(cutoff), true);
+        } catch (android.system.ErrnoException e) {
+            android.util.Log.w("HeroesV", "mod texture snapshot: " + e);
+        }
         launchStarted = SystemClock.uptimeMillis();
         launchTiming("create");
         requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -213,11 +235,13 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 Assets.verifyOriginals(this, originals, gameEdition(), allowUnsupported);
                 NativeLibrary.load(this, Games.library(gameEdition()));
                 launchTiming("library-ready");
-                final File runtime = dxvkRuntime();
+                final File drivers = vulkanDriverSet();
+                final File shaders = nativeShaders();
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     nativeReady = true;
-                    chooseRenderer(runtime);
+                    vulkanDrivers = drivers;
+                    chooseRenderer(null, shaders);
                     startGame();
                 });
             } catch (Assets.UnsupportedOriginalException e) {
@@ -285,36 +309,77 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
     /* ------------------------------------------------------------ renderer */
 
-    /** The launcher's renderer for this start (port.json "renderers": gles, dxvk, turnip), the same
-     *  in every edition. A DXVK mode needs Android 11 (the surface lifecycle and adrenotools) and the
-     *  APK's DXVK runtime, installed for it (dxvkRuntime); without them, and when DXVK cannot start
-     *  (d3d9_dxvk.c), OpenGL ES renders. */
-    private void chooseRenderer(File runtime) {
+    /** The launcher's renderer for this start (port.json "renderers"): every edition renders with the
+     *  native renderers only (nativeWanted; Heroes V and Hammers of Fate too since 2026-11-22). The DXVK
+     *  branch (a DXVK mode with Android 11 and the APK's runtime, dxvkRuntime) is taken by no edition: no
+     *  APK engine has the DXVK bridge (d3d9_dxvk.c) any more. */
+    private void chooseRenderer(File runtime, File shaders) {
         String chosen = launch != null ? launch.renderer() : null;
-        boolean dxvk = "dxvk".equals(chosen) || "turnip".equals(chosen);
+        nativeBackend = nativeWanted(chosen);
+        shaderLibrary = nativeBackend != 0 ? shaders : null;
+        if (nativeBackend != 0 && shaders == null)
+            android.util.Log.w("HeroesV", "native renderer: this APK has no shader library, OpenGL ES translates the shaders");
+        boolean dxvk = nativeBackend == 0 && ("dxvk".equals(chosen) || "turnip".equals(chosen));
         renderer = dxvk && Build.VERSION.SDK_INT >= 30 && runtime != null ? chosen : GLES;
         dxvkRuntime = GLES.equals(renderer) ? null : runtime;
+    }
+
+    /** The native renderer of a start, every engine's only renderers (android/render): the launcher's
+     *  "vulkan" mode, else OpenGL ES (also for a DXVK mode an older launcher saved). A renderer that cannot
+     *  start, or whose GPU device is lost, stops the start (h5r_journal.c, the launcher's renderer failure
+     *  policy): the launcher then offers the next renderer; no other one takes its place here. */
+    private int nativeWanted(String chosen) {
+        return "vulkan".equals(chosen) || VulkanDrivers.kind(chosen) != 0 ? NATIVE_VULKAN : NATIVE_GLES;
+    }
+
+    /** On the library thread: adrenotools, its hooks and the port's Turnip or PanVK when the launcher
+     *  chose "vulkan-turnip" or "vulkan-panvk", installed from the APK's packed copy on the first such
+     *  start of a build; with the player's own driver (PORT_TURNIP_DRIVER / PORT_PANVK_DRIVER, set by
+     *  Launch.attach) only the loader. null: the system driver's mode, or the set could not be
+     *  installed - the renderer then reports the missing driver as its start failure (never the
+     *  system Vulkan driver in the Mesa driver's place, never OpenGL ES). */
+    private File vulkanDriverSet() {
+        String chosen = launch != null ? launch.renderer() : null;
+        int kind = VulkanDrivers.kind(chosen);
+        if (kind == 0) return null;
+        String own = android.system.Os.getenv(kind == 1 ? "PORT_TURNIP_DRIVER" : "PORT_PANVK_DRIVER");
+        try {
+            return VulkanDrivers.install(this, chosen, own != null && !own.isEmpty());
+        } catch (java.io.IOException | UnsatisfiedLinkError | SecurityException e) {
+            android.util.Log.w("HeroesV", chosen + " driver set unavailable: " + e);
+            return null;
+        }
+    }
+
+    /** On the library thread: this edition's shader library when this start wants a native renderer
+     *  (each engine reads its own: assets/shaders, shaders-vanilla, shaders-hof). */
+    private File nativeShaders() {
+        return nativeWanted(launch != null ? launch.renderer() : null) != 0 ? Assets.shaders(this, gameEdition()) : null;
+    }
+
+    /** The renderer as the frame monitor's start line names it (PerfMonitor). */
+    private String rendererLabel() {
+        int driver = VulkanDrivers.kind(launch != null ? launch.renderer() : null);
+        return nativeBackend == NATIVE_VULKAN ? (driver == 1 ? "native-vulkan-turnip" : driver == 2 ? "native-vulkan-panvk" : "native-vulkan")
+            : nativeBackend == NATIVE_GLES ? "native-gles" : renderer;
     }
 
     /** On the library thread: the DXVK runtime when the launcher chose a DXVK mode, installed from
      *  the APK's packed copy on the first such start of a build (DxvkRuntime); null otherwise or
      *  when it cannot be installed (OpenGL ES then renders, and the log says why). */
     private File dxvkRuntime() {
-        String chosen = launch != null ? launch.renderer() : null;
-        if (!("dxvk".equals(chosen) || "turnip".equals(chosen)) || Build.VERSION.SDK_INT < 30 || !DxvkRuntime.available(this))
-            return null;
-        try {
-            return DxvkRuntime.install(this);
-        } catch (java.io.IOException | UnsatisfiedLinkError | SecurityException e) {
-            android.util.Log.w("HeroesV", "DXVK runtime unavailable, OpenGL ES renders: " + e);
-            return null;
-        }
+        /* The APK packs no DXVK (tools/build_game_apk.py DXVK_ONLY): a DXVK mode an older launcher
+           saved renders with native OpenGL ES (nativeWanted). */
+        return null;
     }
 
     /** android/dxvk/bridge_abi.h: HOMM5_RENDERER_GLES / _DXVK / _TURNIP. */
     private static int nativeMode(String mode) { return "dxvk".equals(mode) ? 1 : "turnip".equals(mode) ? 2 : 0; }
 
-    private boolean dxvkSurface() { return !GLES.equals(renderer) && Build.VERSION.SDK_INT >= 30; }
+    /* A Vulkan swapchain (DXVK or the native Vulkan renderer) keeps the activity's one surface. */
+    private boolean dxvkSurface() {
+        return (!GLES.equals(renderer) || nativeBackend == NATIVE_VULKAN) && Build.VERSION.SDK_INT >= 30;
+    }
 
     private void startGame() {
         currentActivity = new WeakReference<>(this);
@@ -333,11 +398,17 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         game.setBackgroundColor(Color.BLACK);
         surface = new SurfaceView(this);
         /* DXVK keeps a presenter (swapchain) per window: one surface for the activity's life,
-           hidden and handed back around onStop/onStart, never leaves one behind per Home press. */
-        if (dxvkSurface()) surface.setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT);
+           hidden and handed back around onStop/onStart, never leaves one behind per Home press.
+           setSurfaceLifecycle is Android 14 API: on 11-13 the surface follows visibility and the
+           hide/show below hands the new one over (native Vulkan crashed at start there with
+           NoSuchMethodError, Redmi Note 8 Pro / Android 11, 2026-11-21). */
+        if (dxvkSurface() && Build.VERSION.SDK_INT >= 34)
+            surface.setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT);
         surface.getHolder().addCallback(this);
         game.addView(surface, new FrameLayout.LayoutParams(-1, -1));
         touch = new TouchLayer(this);
+        // The transparent input view keeps keyboard focus without a framework border over the game.
+        touch.setDefaultFocusHighlightEnabled(false);
         game.addView(touch, new FrameLayout.LayoutParams(-1, -1));
         troopZones = new TroopZones(this);
         game.addView(troopZones, new FrameLayout.LayoutParams(-1, -1));
@@ -403,8 +474,19 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         nativeRefreshRates(displayRefreshRates());
         /* Tailscale/VPN players for the LAN search, used with the game's option (network.c). */
         nativeLanPeers(option("lan_peers"));
+        /* So is the native renderer (android/render, every edition): Direct3D 9 straight on OpenGL ES
+           or Vulkan, its shaders from the library the build translated from this edition's exe;
+           Direct3DCreate9 starts it. */
+        if (nativeBackend != 0) {
+            if (nativeBackend == NATIVE_VULKAN)
+                nativeVulkanDriver(VulkanDrivers.kind(launch != null ? launch.renderer() : null),
+                    vulkanDrivers != null ? vulkanDrivers.getAbsolutePath() : null);
+            nativeRenderer(nativeBackend, shaderLibrary != null ? shaderLibrary.getAbsolutePath() : null,
+                getCacheDir().getAbsolutePath());
+            android.util.Log.i("HeroesV", "renderer " + rendererLabel());
+        }
         /* So is the DXVK renderer (android/host/d3d9_dxvk.c): its libraries in the folder DxvkRuntime installed. */
-        if (!GLES.equals(renderer) && dxvkRuntime != null) {
+        else if (!GLES.equals(renderer) && dxvkRuntime != null) {
             nativeRenderer(nativeMode(renderer), dxvkRuntime.getAbsolutePath(), getCacheDir().getAbsolutePath());
             android.util.Log.i("HeroesV", "renderer " + renderer);
         }
@@ -417,7 +499,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
            folder (the engine appends to this one: <userdata>/homm5.log). */
         SessionLog.begin(this, data);
         /* Every edition's engine has the frame monitor (android/host/perf_diag.c). */
-        perf = PerfMonitor.start(this, base, gameDir, renderer, new File(base, "verbose").exists());
+        perf = PerfMonitor.start(this, base, gameDir, rendererLabel(), new File(base, "verbose").exists());
         if (resumed) perf.resume();
         launchTiming("native-start");
         nativeStart(gameDir.getAbsolutePath(), data.getAbsolutePath(), images.getAbsolutePath(),
@@ -844,6 +926,26 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         handler.post(loadingTick);
     }
 
+    private void offerModTextures() {
+        if (getIntent().getBooleanExtra(LauncherHooks.EXTRA_HANDOVER, false)) return;
+        File folder = gameFolder();
+        new Thread(() -> {
+            if (launch != null && !launch.mightNeedTextureConversion()) return;
+            java.util.List<org.homm5.port.launcher.TextureBackend.Mod> mods = Textures.pendingMods(this, gameEdition(), folder);
+            mods.removeIf(mod -> mod.offered);
+            if (mods.isEmpty()) return;
+            Textures.markMods(this, mods, false);
+            handler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                String hint = russianWords() ? "Текстуры новых модов можно сконвертировать в лаунчере."
+                    : "de".equals(language) ? "Neue Mod-Texturen lassen sich im Launcher konvertieren."
+                    : "pl".equals(language) ? "Nowe tekstury modów możesz przekonwertować w launcherze."
+                    : "You can convert new mod textures in the launcher.";
+                android.widget.Toast.makeText(this, hint, android.widget.Toast.LENGTH_LONG).show();
+            });
+        }, "mod-texture-offer").start();
+    }
+
     private final Runnable loadingTick = new Runnable() {
         @Override public void run() {
             if (loading == null) return;
@@ -860,6 +962,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                    straight into the game again (port.json "autoLaunch"); an update notice shows once. */
                 firstFrameShown = true;
                 if (launch != null) launch.firstFrame(game);
+                offerModTextures();
                 if (work > 50) preferences.edit().putInt("startup_work", work).apply();
                 View done = loading;
                 loading = null;
@@ -890,10 +993,17 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
     private static final int T_LOADING = 0, T_SWITCH_GAME = 1, T_OPEN_LAUNCHER = 2, T_CANCEL = 3, T_CURRENT_GAME = 4,
         T_PREPARING = 5, T_FILES_MISSING = 6, T_RUNTIME_MISSING = 7, T_UNSUPPORTED_ORIGINAL = 8, T_LAUNCH_ANYWAY = 9;
-    /** This activity's words in the launcher's language (Russian or English; the system's before it). */
+    /** Whether this activity's words (prompts, hints over the game) are Russian: the language the player picked
+     *  in the launcher, else the game's own text language, Russian in the supported releases — a player on an
+     *  English phone reads Russian menus and should not get English hints over them. */
+    static boolean russianWords() {
+        String lang = language != null ? language : "ru";
+        return "ru".equals(lang) || "uk".equals(lang) || "be".equals(lang);
+    }
+
+    /** This activity's words in the player's launcher language, else the game's (Russian or English). */
     private static String text(int id) {
-        String lang = language != null ? language : Locale.getDefault().getLanguage();
-        boolean ru = "ru".equals(lang) || "uk".equals(lang) || "be".equals(lang);
+        boolean ru = russianWords();
         switch (id) {
         case T_LOADING: return ru ? "Загрузка" : "Loading";
         case T_SWITCH_GAME: return ru ? "Сменить игру" : "Switch game";
@@ -912,8 +1022,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private static String cheatText(String english, String russian) {
-        String lang = language != null ? language : Locale.getDefault().getLanguage();
-        return "ru".equals(lang) || "uk".equals(lang) || "be".equals(lang) ? russian : english;
+        return russianWords() ? russian : english;
     }
 
     private static String touchHintText(int id) {
@@ -1170,7 +1279,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         textPreviewScroll.addView(textPreviewValue, new FrameLayout.LayoutParams(-2, -2));
         textPreview.addView(textPreviewScroll, new LinearLayout.LayoutParams(0, dp(40), 1));
         TextView done = new TextView(this);
-        done.setText("ru".equals(language == null ? Locale.getDefault().getLanguage() : language) ? "Готово" : "Done");
+        done.setText(russianWords() ? "Готово" : "Done");
         done.setTextSize(16);
         done.setTextColor(0xFFEBCB7F);
         done.setGravity(Gravity.CENTER);
@@ -1399,6 +1508,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private final class HardwareInput implements InputManager.InputDeviceListener {
         private final Map<Long, Integer> held = new HashMap<>();
         private final Map<Integer, Pad> pads = new HashMap<>();
+        private final Map<Integer, Float> wheelRemainders = new HashMap<>();
         private boolean ticking;
         private long lastTick;
 
@@ -1433,7 +1543,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
         void release() {
             for (int value : new HashSet<>(held.values())) output(value, false);
-            held.clear(); pads.clear();
+            held.clear(); pads.clear(); wheelRemainders.clear();
             touch.removeCallbacks(tick);
             ticking = false;
         }
@@ -1450,6 +1560,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             for (long id : new HashSet<>(held.keySet())) if ((int)(id >> 32) == device)
                 hold(device, (int)id, 0, false);
             pads.remove(device);
+            wheelRemainders.remove(device);
         }
 
         boolean key(KeyEvent event) {
@@ -1540,14 +1651,22 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             boolean relative = event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE);
             if (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE
                     || action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP
-                    || action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE)
+                    || action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE
+                    || action == MotionEvent.ACTION_SCROLL)
                 nativePointer(event.getX() / touch.getWidth(), event.getY() / touch.getHeight(), relative);
             int buttons = event.getButtonState();
             for (int i = 0; i < 5; ++i)
                 hold(event.getDeviceId(), 2000 + i, 256 + i, (buttons & (1 << i)) != 0);
             if (action == MotionEvent.ACTION_SCROLL) {
                 float scroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
-                if (Float.isFinite(scroll)) nativeWheel(Math.round(Math.max(-100, Math.min(100, scroll)) * 120));
+                if (Float.isFinite(scroll)) {
+                    int device = event.getDeviceId();
+                    float total = Math.max(-100, Math.min(100, scroll)) * 120
+                            + wheelRemainders.getOrDefault(device, 0f);
+                    int delta = Math.round(total);
+                    wheelRemainders.put(device, total - delta);
+                    if (delta != 0) nativeWheel(delta);
+                }
             }
             return true;
         }
@@ -1790,7 +1909,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             float scale = gameWidth > 0 && gameHeight > 0 ? Math.min(w / gameWidth, h / gameHeight) : 1;
             float vw = gameWidth > 0 ? gameWidth * scale : w, vh = gameHeight > 0 ? gameHeight * scale : h;
             float ox = (w - vw) * .5f, oy = (h - vh) * .5f;
-            boolean ru = "ru".equals(language == null ? Locale.getDefault().getLanguage() : language);
+            boolean ru = russianWords();
             if (showHint) {
                 String first = ru ? "Не отпуская отряд, зажмите свободную клетку другим пальцем."
                                   : "Keep holding the stack; hold a free slot with another finger.";

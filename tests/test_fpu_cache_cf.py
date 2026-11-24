@@ -226,7 +226,7 @@ class CFFPUCacheTest(unittest.TestCase):
         for mode in ("precise", "strict"):
             with self.subTest(fp=mode):
                 compile_probe("fpu_cache_cf_norm_" + mode, fixture, {},
-                              extra_flags=("/O2", "/fp:" + mode, "/clang:-ffp-contract=off", "/clang:-fno-strict-aliasing", "/clang:-fwrapv"),
+                              extra_flags=("/O2", "/fp:" + mode, "/clang:-Wno-microsoft-goto", "-Wno-overriding-option", "/clang:-ffp-contract=off", "/clang:-fno-strict-aliasing", "/clang:-fwrapv"),
                               compiler_override=COMPILER)
 
     def test_production_plane_full_state(self):
@@ -234,7 +234,7 @@ class CFFPUCacheTest(unittest.TestCase):
         for mode in ("precise", "strict"):
             with self.subTest(fp=mode):
                 compile_probe("fpu_cache_cf_plane_" + mode, fixture, {},
-                              extra_flags=("/O2", "/fp:" + mode, "/clang:-ffp-contract=off", "/clang:-fno-strict-aliasing", "/clang:-fwrapv"),
+                              extra_flags=("/O2", "/fp:" + mode, "/clang:-Wno-microsoft-goto", "-Wno-overriding-option", "/clang:-ffp-contract=off", "/clang:-fno-strict-aliasing", "/clang:-fwrapv"),
                               compiler_override=COMPILER)
 
 

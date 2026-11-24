@@ -874,6 +874,13 @@ void sub_00A46BC0(void)
     ui_quad_renderer = previous_renderer;
 }
 
+/* android/render: the native renderers draw the game's UI quads over a smaller scene the same way, with
+   the same UI filter for them. */
+int d3d_gl_ui_quads_drawing(void);
+int d3d_gl_ui_quads_drawing(void) { return ui_quad_depth != 0; }
+int d3d_gl_ui_filter_for_draw(void);
+int d3d_gl_ui_filter_for_draw(void) { return ui_filter_for_draw(); }
+
 static void ui_release(d3d_surface **surface)
 {
     if (*surface) d3d_gl_scratch_free(*surface);

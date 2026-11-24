@@ -75,7 +75,8 @@ int main(void) {
     b = setup(64, 80, 0, 1); d3d_buffer_flush(&b); flushed(&b, "BS");
     assert(uploaded == 16 && !memcmp(gpu + 64, GPTR(80), 16) && gpu[63] == 0xA5 && gpu[80] == 0xA5);
     b = setup(64, 80, 0, 0); d3d_buffer_flush(&b); flushed(&b, "BMU");
-    assert(map_flags == (GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT));
+    /* no GL_MAP_INVALIDATE_RANGE_BIT since 2026-11-22: Qualcomm's driver garbled bytes outside the range */
+    assert(map_flags == (GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT));
     assert(!memcmp(gpu + 64, GPTR(80), 16) && gpu[63] == 0xA5 && gpu[80] == 0xA5);
     b = setup(64, 80, 0, 0); map_fails = 1; d3d_buffer_flush(&b); flushed(&b, "BMS"); assert(uploaded == 16);
     d3d_buffer_flush(&b); assert(!strcmp(operations, "BMS")); /* A second draw does not upload again. */

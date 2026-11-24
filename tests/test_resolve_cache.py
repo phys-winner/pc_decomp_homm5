@@ -41,6 +41,7 @@ static void_fn trace_wrap(uint32_t va,void_fn fn) {
     return trace_n && va==trace_target ? traced : fn;
 }
 void void_dispatch_add(uint32_t va,void_fn fn);
+static void recomp_pruned_dispatch(void) { void_lift_trap(0, "pruned guest address dispatched"); }
 #include "dispatch.h"
 #include "resolve.h"
 int main(void) {

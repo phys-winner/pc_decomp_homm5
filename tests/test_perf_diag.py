@@ -202,7 +202,8 @@ class PerfDiagTest(unittest.TestCase):
                 "android/host/port_settings.c", "android/host/d3d9_thread.c", "android/host/android_main.c",
                 "android/host/perf_diag.c")), name)
         activity = (ROOT / "android/app/src/org/homm5/port/GameActivity.java").read_text(encoding="utf8").replace("\r\n", "\n")
-        self.assertIn('\n        perf = PerfMonitor.start(this, base, gameDir, renderer,', activity)
+        # The renderer's label names the native renderers too (GameActivity.rendererLabel, 2026-11-20).
+        self.assertIn('\n        perf = PerfMonitor.start(this, base, gameDir, rendererLabel(),', activity)
         self.assertNotIn('if ("toe".equals(gameEdition())) {\n            perf = PerfMonitor.start(', activity)
         self.assertEqual(activity.count("PerfMonitor.start("), 1)
 
@@ -215,7 +216,10 @@ class PerfDiagTest(unittest.TestCase):
             self.assertIn("Java_org_homm5_port_PerfMonitor_" + name + "(", native)
         header = (ROOT / "android/host/perf_diag.h").read_text(encoding="utf8")
         bits = re.findall(r"(OPT_\w+) = 1(?: << (\d+))?[,;]", java)
-        self.assertEqual(len(bits), 10)
+        # 2026-11-20: the ADPF hint session and its adpf/no-adpf flags (bits 5 and 6) were removed.
+        self.assertEqual(len(bits), 8)
+        self.assertNotIn("OPT_ADPF", java)
+        self.assertNotIn("APerformanceHint_createSession", native)
         for bit, shift in bits:
             self.assertRegex(header, r"PERF_%s = 1u << %d," % (bit, int(shift or 0)))
 

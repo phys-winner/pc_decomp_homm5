@@ -42,10 +42,22 @@ uint32_t void_com_wrap(void_com_object *object, void_com_class *cls, uint32_t ex
 
 void *void_com_host(uint32_t guest)
 {
+    /* The last objects looked up, by guest address (a frame's COM calls name a few hundred objects; the
+     * readability check and the guest's index cost 1.35 % of the game's thread on the map, the test tablet
+     * 2026-11-21; every edition since 2026-11-22). A hit is still checked against the object table, which a
+     * release clears. */
+    static struct { uint32_t guest, index; } com_cache[1024];
+    uint32_t slot = (guest >> 3) & 1023u;
+    if (guest && com_cache[slot].guest == guest) {
+        void *hit = objects[com_cache[slot].index];
+        if (hit && ((void_com_object *)hit)->guest == guest) return hit;
+    }
     if (!guest || !void_vm_readable(guest, 8)) void_lift_trap(g_cur_func, "COM call on an invalid object");
     uint32_t index = MEM32(guest + 4);
     void *object = index && index < MAX_OBJECTS ? objects[index] : NULL;
     if (!object || ((void_com_object *)object)->guest != guest) void_lift_trap(g_cur_func, "COM call on a released object");
+    com_cache[slot].guest = guest;
+    com_cache[slot].index = index;
     return object;
 }
 

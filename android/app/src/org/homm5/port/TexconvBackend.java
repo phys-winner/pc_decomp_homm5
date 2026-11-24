@@ -1,6 +1,9 @@
 package org.homm5.port;
 
+import android.content.Context;
 import java.io.File;
+import java.util.Collections;
+import java.util.List;
 import org.homm5.port.launcher.TextureBackend;
 
 /** The launcher base's texture card (port.json "textures.backend") over the port's converter
@@ -17,6 +20,7 @@ public final class TexconvBackend implements TextureBackend {
         Textures.Status status = Textures.scan(game);
         Scan scan = new Scan();
         scan.failure = status.failure;
+        scan.unreadableArchive = Textures.unreadableArchive(scan.failure);
         if (status.failure != null) return scan;
         scan.textures = status.textures;
         scan.bytes = status.bytes;
@@ -38,14 +42,33 @@ public final class TexconvBackend implements TextureBackend {
 
     @Override public int removeOriginals(File game) { return run(game, Textures.REMOVE_ORIGINALS, 0); }
 
+    @Override public List<Mod> pendingMods(Context context, String distribution, File game) {
+        return Games.valid(distribution) ? Textures.pendingMods(context, distribution, game) : Collections.emptyList();
+    }
+
+    @Override public void markMods(Context context, List<Mod> mods, boolean ignore) {
+        Textures.markMods(context, mods, ignore);
+    }
+
+    @Override public int convertMods(Context context, List<Mod> mods) {
+        return run(new Textures.Job(Textures.modCache(context), mods));
+    }
+
+    @Override public String currentMod() { return job != null ? job.currentMod : ""; }
+
+    @Override public boolean unreadableArchive() { return Textures.unreadableArchive(message); }
+
     /** Blocking, on the base's work thread: 0 done, 1 failed (message() says why), 2 stopped. */
     private int run(File game, int kind, int format) {
+        return run(new Textures.Job(game, kind, format));
+    }
+
+    private int run(Textures.Job running) {
         message = "";
         if (!Textures.available()) {
             message = "libtexconv.so";
             return 1;
         }
-        Textures.Job running = new Textures.Job(game, kind, format);
         job = running;
         Textures.current = running;
         running.run();

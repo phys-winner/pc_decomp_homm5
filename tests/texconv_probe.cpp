@@ -94,6 +94,27 @@ int main(int argc, char **argv)
 {
     if (argc < 3) { fprintf(stderr, "usage: see the source\n"); return 1; }
     std::string command = argv[1];
+    if (command == "mod-key") {
+        char key[TEXCONV_MOD_KEY_SIZE];
+        if (texconv_mod_key(argv[2], argc > 3, key)) return 2;
+        puts(key);
+        return 0;
+    }
+    if (command == "convert-mod" && argc == 5) {
+        texconv_mod_begin();
+        return report(texconv_convert_mod(argv[2], argv[3], argv[4]));
+    }
+    if (command == "read-mod" && argc == 6) {
+        void *cache = texconv_mod_open(argv[2]);
+        uint8_t *dds = texconv_mod_read(cache, static_cast<uint32_t>(strtoul(argv[3], nullptr, 10)),
+                                       static_cast<uint32_t>(strtoul(argv[4], nullptr, 10)),
+                                       static_cast<uint32_t>(strtoul(argv[5], nullptr, 10)));
+        int result = dds ? 0 : 2;
+        if (dds) printf("%.4s\n", reinterpret_cast<const char *>(dds + 84));
+        texconv_free(dds);
+        texconv_mod_close(cache);
+        return result;
+    }
     if (command == "scan" || (command == "scan-bank" && argc >= 4)) {
         texconv_status s;
         int result = command == "scan" ? texconv_scan(argv[2], &s) : texconv_scan_bank(argv[2], argv[3], &s);

@@ -34,6 +34,7 @@ static void glGetProgramInfoLog(GLuint p,int n,void *len,char *text){(void)p;(vo
 static void glDeleteProgram(GLuint p){assert(p==10);}
 static void glDeleteShader(GLuint s){assert(s);}
 /* ACTUAL_LINK */
+/* NATIVE_UI */
 int main(void){
  for(capture_kind=0;capture_kind<3;++capture_kind)assert(filter_link(capture_kind)&&!filter_failed[capture_kind]);
  const char *pixel="#version 310 es\nprecision highp float;uniform sampler2D image;layout(location=0)out vec4 color;void main(){color=texture(image,gl_FragCoord.xy/vec2(8.0));}";
@@ -44,14 +45,24 @@ int main(void){
  "void main(){color=texture2D(image,gl_FragCoord.xy/vec2(8.0));}";
  ui=d3d_ui_filter_source(mojo);assert(ui&&strstr(ui,"color=vpTexture(image,"));
  assert(strstr(ui,"#define texture2DLod textureLod"));
- f=fopen(OUT "/ui-mojo.frag","wb");assert(f);fputs(ui,f);fclose(f);free(ui);return 0;
+ f=fopen(OUT "/ui-mojo.frag","wb");assert(f);fputs(ui,f);fclose(f);free(ui);
+ f=fopen(OUT "/native-ui.frag","wb");assert(f);
+ fputs("#version 310 es\nprecision highp float;uniform int vpUiFilter;\n"
+       "#define VULKAN 1\n#define H5R_UI_FILTER vpUiFilter\n"
+       "uniform highp vec4 port_ui_blur,port_ui_rect;\n",f);
+ fputs(h5r_ui_filter_glsl(),f);
+ fputs("uniform sampler2D image;layout(location=0)out vec4 color;"
+       "void main(){color=h5r_tex(image,gl_FragCoord.xy/vec2(8.0));}",f);
+ fclose(f);return 0;
 }
 '''.replace('/* ACTUAL_LINK */', function(source, 'static GLuint filter_link('))
+        harness = harness.replace('/* NATIVE_UI */', function(
+            (ROOT / "android/render/h5r_translate.c").read_text(), 'const char *h5r_ui_filter_glsl('))
         harness = '#define OUT ' + json.dumps(cls.out.as_posix()) + '\n' + harness
         compile_probe("spatial_filter_sources", harness, {name: (ROOT / "android/host" / name).read_text()
                                                           for name in ("d3d9_filter.h", "fsr1.h")})
 
-    def render(self, angle, fragment, pixels, ui=-1):
+    def render(self, angle, fragment, pixels, ui=-1, wrap=0x812F):
         gl = angle.gl
         vs = angle.compile((self.out / "0.vert").read_bytes(), 0x8B31)
         ps = angle.compile(fragment)
@@ -69,7 +80,7 @@ int main(void){
         gl.glUniform1f(gl.glGetUniformLocation(program, b"sharp"), 0.5)
         tex = C.c_uint(); gl.glGenTextures(1, C.byref(tex)); gl.glActiveTexture(0x84C0); gl.glBindTexture(0x0DE1, tex)
         for parameter in (0x2800, 0x2801): gl.glTexParameteri(0x0DE1, parameter, 0x2601)
-        for parameter in (0x2802, 0x2803): gl.glTexParameteri(0x0DE1, parameter, 0x812F)
+        for parameter in (0x2802, 0x2803): gl.glTexParameteri(0x0DE1, parameter, wrap)
         data = (C.c_ubyte * 16)(*pixels)
         gl.glTexImage2D(0x0DE1, 0, 0x8058, 2, 2, 0, 0x1908, 0x1401, data)
         gl.glViewport(0, 0, 8, 8); gl.glDrawArrays(5, 0, 4)
@@ -105,6 +116,34 @@ int main(void){
         for left in range(4):
             for right in range(left + 1, 4):
                 self.assertNotEqual(images[left], images[right], (left, right))
+
+    def test_native_premultiplied_ui_keeps_colors_and_discards_transparent_rgb(self):
+        angle = Angle()
+        fragment = (self.out / "native-ui.frag").read_bytes()
+        for mode in range(4):
+            with self.subTest(mode=mode):
+                flat = self.render(angle, fragment, [32, 64, 96, 128] * 4, mode | 8)
+                self.assertTrue(all(all(abs(a - b) <= 1 for a, b in zip(p, (32, 64, 96, 128))) for p in flat))
+                transparent = self.render(angle, fragment, [255, 17, 241, 0] * 4, mode | 8)
+                self.assertTrue(all(p == (0, 0, 0, 0) for p in transparent))
+                edges = self.render(angle, fragment, [32, 64, 96, 128, 255, 17, 241, 0] * 2, mode | 8)
+                self.assertTrue(all(max(p[:3]) <= p[3] for p in edges))
+        # The scene and straight-alpha UI still keep RGB independent of alpha.
+        flat = self.render(angle, fragment, [64, 128, 192, 0] * 4, 0)
+        self.assertTrue(all(p == (64, 128, 192, 0) for p in flat))
+        for mode in (2, 3):
+            flat = self.render(angle, fragment, [64, 128, 192, 128] * 4, mode)
+            self.assertTrue(all(all(abs(a - b) <= 1 for a, b in zip(p, (64, 128, 192, 128))) for p in flat))
+
+    def test_native_ui_kernels_do_not_wrap_the_opposite_sprite_edge(self):
+        angle = Angle()
+        fragment = (self.out / "native-ui.frag").read_bytes()
+        pixels = [255, 0, 0, 255, 0, 0, 0, 0] * 2
+        for mode in (2, 3):
+            with self.subTest(mode=mode):
+                clamped = self.render(angle, fragment, pixels, mode | 8)
+                repeated = self.render(angle, fragment, pixels, mode | 8, wrap=0x2901)
+                self.assertEqual(clamped, repeated)
 
     def test_legacy_editions_filter_the_texture2d_alias_too(self):
         # 1.6/2.1 compile the shared header with HOMM5_LEGACY_UI (their edition.h): the alias

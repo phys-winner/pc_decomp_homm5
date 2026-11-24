@@ -1,6 +1,7 @@
 /* Register file, dispatch, CPUID, x87 helpers and fatal diagnostics. */
 #define _GNU_SOURCE
 #include "host.h"
+#include "audio_native.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <signal.h>
@@ -213,6 +214,11 @@ static int in_image(uint32_t va)
     return 0;
 }
 
+void void_granny_native_init(void);
+void void_particle_native_init(void);
+void void_worldpose_native_init(void);
+void void_particle_spawn_native_init(void);
+
 void void_dispatch_init(void)
 {
     for (uint32_t i = 0; i < recomp_dispatch_count; ++i) {
@@ -222,6 +228,11 @@ void void_dispatch_init(void)
     }
     void_log("[void] dispatch: %u lifted entries", recomp_dispatch_count);
     void_zlib_init();
+    void_fmod_output_init();        /* FMOD's own output driver on AAudio (fmod_output.c) */
+    void_granny_native_init();      /* granny2's animation sampling (granny_native.c) */
+    void_particle_native_init();    /* the particle geometry builder (particle_native.c) */
+    void_worldpose_native_init();   /* GrannyBuildWorldPose 0x5004B630/0x5003ECC0 (worldpose_native.c) */
+    void_particle_spawn_native_init(); /* ToE: the particle spawn update 0x00B10030 (particle_spawn_native.c) */
 }
 
 /* Synthetic VAs. Each thunk owns 16 bytes of a reserved, inaccessible range,
@@ -394,6 +405,15 @@ static void_fn trace_wrap(uint32_t va, void_fn fn)
     return fn;
 }
 
+/* Guest addresses removed from libhomm5_common.so. The engine dispatch table
+ * still names them: the slow path logs the VA and exits, and a direct call of
+ * this pointer does the same. The fast path never caches it. */
+_Noreturn void recomp_pruned_dispatch(void)
+{
+    void_lift_trap(0, "pruned guest address dispatched");
+    __builtin_unreachable();
+}
+
 static __attribute__((noinline)) recomp_func_t resolve_slow(uint32_t va)
 {
     if (__builtin_expect(count_thunks != 0, 0)) {
@@ -408,6 +428,8 @@ static __attribute__((noinline)) recomp_func_t resolve_slow(uint32_t va)
     uint32_t slot = resolve_slot(va);
     if (__builtin_expect(resolve_cache[slot].va == va && va, 1)) return (recomp_func_t)resolve_cache[slot].fn;
     void_fn fn = void_dispatch_find(va);
+    if (__builtin_expect(fn == (void_fn)recomp_pruned_dispatch, 0))
+        void_lift_trap(va, "pruned guest address dispatched");
     if (__builtin_expect(fn != NULL, 1)) {
         if (__builtin_expect(trace_n != 0, 0)) fn = trace_wrap(va, fn);
         resolve_cache[slot].fn = fn;
@@ -629,8 +651,14 @@ static void log_host_backtrace(const void *context)
 /* The handlers before ours (debuggerd's in an app): they still get the signal afterwards. */
 static struct sigaction previous_actions[SIGSYS + 1];
 
+/* The launcher's crash journal of this edition's process (android/render/h5r_journal.c, the APK
+ * engines; the shell builds have none): one pwrite of the signal and the process id. */
+extern void void_crash_journal_open(void) __attribute__((weak));
+extern void void_crash_journal_signal(int signo) __attribute__((weak));
+
 static void on_signal(int signo, siginfo_t *info, void *context)
 {
+    if (void_crash_journal_signal) void_crash_journal_signal(signo);
     uintptr_t fault = (uintptr_t)info->si_addr;
     char where[96] = "";
     if (fault >= VOID_GUEST_BASE && fault < VOID_GUEST_BASE + VOID_GUEST_SPAN)
@@ -672,6 +700,7 @@ void void_install_fault_handlers(void)
     int signals[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
     for (size_t i = 0; i < sizeof signals / sizeof signals[0]; ++i)
         sigaction(signals[i], &sa, &previous_actions[signals[i]]);
+    if (void_crash_journal_open) void_crash_journal_open();
 }
 
 #ifdef __ANDROID__

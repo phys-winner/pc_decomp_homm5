@@ -78,8 +78,9 @@ static ssize_t pread(int fd,void *out,size_t size,off_t offset) { assert(offset>
 static unsigned dup_calls,close_calls;
 static int dup(int fd) { assert(fd==9&&!released);++dup_calls;return 9; }
 static int close(int fd) { assert(fd==9&&!released);++close_calls;return 0; }
+static int expect_write_release;
 static ssize_t write(int fd,const void *in,size_t size) {
-    assert(fd==9&&in);attributes.st_mtim=(struct timespec){888,456};return (ssize_t)size;
+    assert(fd==9&&in&&released==expect_write_release);attributes.st_mtim=(struct timespec){888,456};return (ssize_t)size;
 }
 static ssize_t pwrite(int fd,const void *in,size_t size,off_t offset) { assert(offset>=0);return write(fd,in,size); }
 static off_t lseek(int fd,off_t offset,int whence) { assert(fd==9&&offset==0&&whence==SEEK_CUR);return 3; }
@@ -160,7 +161,18 @@ int main(void) {
     expect_blocking=0;args[0]=0;assert(ReadFile_impl()==0&&last_error==6&&perf_calls==calls+1);
     args[0]=0x6000;args[1]=sizeof memory-16000;
     assert(ReadFile_impl()==0&&last_error==998&&perf_calls==calls+1&&blocking_sections==4);
-    puts("PASS actual Set/GetFileTime: 100ns precision, pre-Unix/2038+/maximum positive times, unchanged creation, NULL/zero/-1, per-handle freeze over Read/Write/truncate, writable-attributes access, memory bounds, atomic rejects, EINTR and futimens errors; ReadFile timed as read, >=16KiB reads (sync/overlapped/failed) with the machine released");
+    /* ToE: 16 KiB and larger writes (a save's chunks on FUSE storage) run with the machine
+       released on their own descriptor; smaller ones keep it. */
+    args[0]=0x6000;args[1]=0x1000;args[3]=0x300;args[4]=0;
+    unsigned dups=dup_calls,closes=close_calls,sections=blocking_sections;
+    args[2]=16383;assert(WriteFile_impl()==1&&MEM32(0x300)==16383&&blocking_sections==sections&&dup_calls==dups);
+    expect_write_release=1;args[2]=16384;
+    assert(WriteFile_impl()==1&&MEM32(0x300)==16384&&!released&&blocking_sections==sections+1);
+    assert(dup_calls==dups+1&&close_calls==closes+1);
+    MEM32(0x400)=MEM32(0x404)=0;MEM32(0x408)=32;MEM32(0x40C)=0;args[4]=0x400;args[2]=20000;
+    assert(WriteFile_impl()==1&&MEM32(0x300)==20000&&!released&&blocking_sections==sections+2);
+    expect_write_release=0;args[4]=0;
+    puts("PASS actual Set/GetFileTime: 100ns precision, pre-Unix/2038+/maximum positive times, unchanged creation, NULL/zero/-1, per-handle freeze over Read/Write/truncate, writable-attributes access, memory bounds, atomic rejects, EINTR and futimens errors; ReadFile timed as read, >=16KiB reads (sync/overlapped/failed) and writes with the machine released");
     return 0;
 }
 '''

@@ -17,6 +17,7 @@ import math
 from contextlib import ExitStack
 from pathlib import Path
 import re
+import struct
 import zipfile
 import xml.etree.ElementTree as ET
 
@@ -39,6 +40,12 @@ OPTIONS = (
        "уменьшаются до размера экрана. Катсцены, ролики и загрузочные экраны используют исходный масштаб; после них "
        "настройка восстанавливается.",
      "50%", "200%", (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0), 2),
+    ("port_cutout_margin", "port_cutout_margin", "port_ui_scale",
+     "Отступ от выреза",
+     "Отступ интерфейса от края экрана с вырезом камеры. «Экраны описаний» — только экран героя и обмена, "
+     "таверна, найм и описание существ, рынок, гильдия магов и сведения о городе: их страница стоит у края "
+     "экрана. «Всегда» — весь интерфейс, включая карту, город, бой, меню и диалоги.",
+     "Нет", "Всегда", (0.0, 1.0, 2.0), 1),
     ("port_fps_limit", "port_fps_limit", "port_ui_scale",
      "Частота кадров",
      "Частота экрана, её половина или треть. Меньшее значение снижает нагрузку и расход батареи. "
@@ -159,7 +166,7 @@ OPTIONS = (
 # everything a player may change during a battle sits on page one of its category.
 GRAPHICS_PICTURE = ("port_render_scale", "port_fps_limit", "port_world_filter", "port_sharpness", "port_ui_filter")
 GRAPHICS_EFFECTS = ("port_lod_fix", "port_fog", "port_battle_blur", "port_shadow_fix")
-INTERFACE = ("port_ui_scale", "port_lan_vpn", "port_console", "port_army_actions")
+INTERFACE = ("port_ui_scale", "port_cutout_margin", "port_lan_vpn", "port_console", "port_army_actions")
 
 # Native numeric comboboxes store an item index; fractional scales need scrollers.
 # The frame rate uses the original resolution widget's string-value path.
@@ -169,7 +176,7 @@ KINDS = {"port_fps_limit": "rates",
          "port_combat_confirm": "check", "port_attack_hints": "check", "port_combat_route": "check",
          "port_lod_fix": "check", "port_fog": "check", "port_battle_blur": "check", "port_fast_ai": "check",
          "port_shadow_fix": "check",
-         "port_world_filter": "combo", "port_ui_filter": "combo"}
+         "port_world_filter": "combo", "port_ui_filter": "combo", "port_cutout_margin": "combo"}
 COMBO_TEMPLATE = "UI/GameOptions/Templates/ComboBox/Combo.(WindowComboBox).xdb"
 # The interface scale is a list in every edition. The combobox stores the item index in
 # port_ui_scale_item; port_settings.c keeps port_ui_scale (the value, which old profiles hold)
@@ -338,6 +345,9 @@ def texts(edition="toe"):
                 label = ("Билинейный", "Бикубический", "FSR 1 (EASU + RCAS)")[index]
             elif identifier == "port_ui_filter":
                 label = ("Чёткие пиксели", "Билинейный", "Бикубический", "FSR 1 (EASU)")[index]
+            elif identifier == "port_cutout_margin":
+                # "Только экраны описаний" wraps in the native 201-wide combobox and shows "Только экраны".
+                label = ("Нет", "Экраны описаний", "Всегда")[index]
             else:
                 label = percent(value)
             out[f"{folder}/Item{index:02d}.txt"] = utf16(label)
@@ -363,14 +373,49 @@ def source_resource(game_dir, name, edition="toe"):
     raise FileNotFoundError(f"{edition}: {name} not found in {game_dir}")
 
 
+def hof_loading_crest(game_dir, folder):
+    """Extract premultiplied crest colors from HoF's gradient-composited DDS."""
+    texture_name = "FrontA1.(Texture)"
+    original = source_resource(game_dir, folder + texture_name + ".dds", "hof")[0]
+    gradient = source_resource(game_dir, folder + "Back.(Texture).dds", "hof")[0]
+    for data, width in ((original, 1024), (gradient, 2)):
+        if (data[:4] != b"DDS " or struct.unpack_from("<II", data, 12) != (1024, width)
+                or struct.unpack_from("<7I", data, 76) != (32, 65, 0, 32, 0xFF0000, 0xFF00, 0xFF)
+                or struct.unpack_from("<I", data, 104)[0] != 0xFF000000
+                or len(data) != 128 + width * 1024 * 4):
+            raise ValueError("unexpected HoF loading DDS layout")
+    crest = bytearray(len(original))
+    crest[:128] = original[:128]
+    for y in range(768):
+        bg = gradient[128 + 8 * y:131 + 8 * y]
+        start = 128 + y * 4096
+        for offset in range(start, start + 4096, 4):
+            rgb = original[offset:offset + 3]
+            diff = max(abs(c - b) for c, b in zip(rgb, bg))
+            if diff <= 3:  # The matte differs from the separate gradient by a few quantization steps.
+                continue
+            alpha = min(255, 4 * diff)
+            for i, (c, b) in enumerate(zip(rgb, bg)):
+                crest[offset + i] = max(0, min(alpha, c - (b * (255 - alpha) + 127) // 255))
+            crest[offset + 3] = alpha
+    name = "PortCrest.(Texture)"
+    texture = ET.fromstring(source_resource(game_dir, folder + texture_name + ".xdb", "hof")[0])
+    texture.find("DestName").set("href", name + ".dds")
+    texture.find("IsDXT").text = "false"
+    return {folder + name + ".xdb": ET.tostring(texture, encoding="utf-8", xml_declaration=True),
+            folder + name + ".dds": bytes(crest)}
+
+
 def loading_logo(game_dir, edition="toe"):
     """Keep the original art, scaled above the map description instead of behind it."""
+    # Vanilla's 400x600 gryphon occupies only part of its 512x1024 texture.
+    art_width, art_height = (400, 600) if edition == "vanilla" else (1024, 768)
     folder = "UI/pwlscreen/"
     name = folder + "Logo.(WindowSimple).xdb"
     original, _ = source_resource(game_dir, name, edition)
     window = ET.fromstring(original)
     for key, value in {"Position/First/x": "0", "Position/First/y": "-144",
-                       "Size/First/x": "640", "Size/First/y": "480"}.items():
+                       "Size/First/x": str(art_width * 480 // art_height), "Size/First/y": "480"}.items():
         element = window.find("Placement/" + key)
         if element is None:
             raise ValueError(f"loading logo lacks {key}")
@@ -379,18 +424,20 @@ def loading_logo(game_dir, edition="toe"):
     original, _ = source_resource(game_dir, shared_name, edition)
     shared = ET.fromstring(original)
     shared.find("Background").set("href", "PortLogo.(BackgroundSimpleScallingTexture).xdb#xpointer(/BackgroundSimpleScallingTexture)")
-    background = b'''<?xml version="1.0" encoding="UTF-8"?>
+    background = f'''<?xml version="1.0" encoding="UTF-8"?>
 <BackgroundSimpleScallingTexture>
   <ClassTypeID>285694784</ClassTypeID>
   <Texture href="FrontA2.(Texture).xdb#xpointer(/Texture)"/>
-  <Color>-1</Color><Size><x>1024</x><y>768</y></Size>
-</BackgroundSimpleScallingTexture>'''
-    background = background.replace(b"FrontA2", {"toe": b"FrontA2", "vanilla": b"Front", "hof": b"FrontA1"}[edition])
+  <Color>-1</Color><Size><x>{art_width}</x><y>{art_height}</y></Size>
+</BackgroundSimpleScallingTexture>'''.encode("utf-8")
+    background = background.replace(b"FrontA2", {"toe": b"FrontA2", "vanilla": b"Front", "hof": b"PortCrest"}[edition])
     members = {shared_name: ET.tostring(shared, encoding="utf-8", xml_declaration=True),
                folder + "PortLogo.(BackgroundSimpleScallingTexture).xdb": background}
+    if edition == "hof":
+        members.update(hof_loading_crest(game_dir, folder))
     if edition != "toe":
         # Older screens have no ALIGN_SCREEN field. Span the root, then center
-        # its original 4:3 content frame; the artwork keeps the ToE thumbnail size.
+        # its original 4:3 content frame; the artwork fits above the captions.
         for axis in ("HorAllign", "VerAllign"):
             window.find("Placement/" + axis + "/First").text = "ERA_CENTER"
             window.find("Placement/" + axis + "/Second").text = "true"

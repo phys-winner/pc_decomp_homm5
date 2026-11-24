@@ -34,6 +34,7 @@
   "distributions": [
     {
       "id": "toe",
+      "textureFormats": ["DXT1", "DXT3", "DXT4", "DXT5"],
       "theme": {
         "primaryFill": "#3C2118",
         "accentDark": "#B8733E",
@@ -44,7 +45,7 @@
       "title": {"en": "Tribes of the East", "ru": "Повелители Орды"},
       "version": "3.1",
       "activity": "org.homm5.port.GameActivity",
-      "renderers": ["gles", "turnip", "dxvk"],
+      "renderers": ["vulkan", "vulkan-turnip", "vulkan-panvk", "gles"],
       "intro": {"default": true},
       "parts": [
         {
@@ -62,6 +63,7 @@
     },
     {
       "id": "hof",
+      "textureFormats": ["DXT1", "DXT3", "DXT4"],
       "theme": {
         "primaryFill": "#163044",
         "accentDark": "#6AADD0",
@@ -72,7 +74,7 @@
       "title": {"en": "Hammers of Fate", "ru": "Владыки Севера"},
       "version": "2.1",
       "activity": "org.homm5.port.HofGameActivity",
-      "renderers": ["gles", "turnip", "dxvk"],
+      "renderers": ["vulkan", "vulkan-turnip", "vulkan-panvk", "gles"],
       "intro": {"default": true},
       "parts": [
         {
@@ -91,6 +93,7 @@
     },
     {
       "id": "vanilla",
+      "textureFormats": ["DXT1", "DXT3", "DXT4"],
       "theme": {
         "primaryFill": "#18382F",
         "accentDark": "#AF954E",
@@ -101,7 +104,7 @@
       "title": "Heroes of Might and Magic V",
       "version": "1.6",
       "activity": "org.homm5.port.VanillaGameActivity",
-      "renderers": ["gles", "turnip", "dxvk"],
+      "renderers": ["vulkan", "vulkan-turnip", "vulkan-panvk", "gles"],
       "intro": {"default": true},
       "parts": [
         {
@@ -123,22 +126,71 @@
   "renderers": {
     "default": "gles",
     "modes": [
-      {"id": "gles", "kind": "gles", "title": "OpenGL ES",
-       "description": {"en": "The port's own Direct3D 9 on OpenGL ES 3.2: works everywhere.",
-                       "ru": "Собственный рендерер порта: Direct3D 9 на OpenGL ES 3.2, работает везде."}},
-      {"id": "turnip", "kind": "turnip", "title": "DXVK (Turnip)", "vulkan": "1.3", "needsBC": true, "minSdk": 30,
-       "adreno": [600, 799], "driver": "libh5turnip.so",
-       "libraries": ["libh5dxvk.so", "libdxvk_d3d9.so", "libc++_shared.so", "libadrenotools.so", "libh5turnip.so",
-                     "libhook_impl.so", "libmain_hook.so", "libfile_redirect_hook.so", "libgsl_alloc_hook.so"],
-       "description": {"en": "DXVK on the Mesa Turnip driver shipped with the port: Vulkan 1.3 on Adreno 6xx/7xx, the game's DXT textures without conversion.",
-                       "ru": "DXVK на драйвере Mesa Turnip из порта: Vulkan 1.3 на Adreno 6xx/7xx, текстуры DXT игры без конвертации."}},
-      {"id": "dxvk", "kind": "vulkan", "title": "DXVK (Vulkan)", "vulkan": "1.3", "needsBC": true, "minSdk": 30,
-       "libraries": ["libh5dxvk.so", "libdxvk_d3d9.so", "libc++_shared.so"],
-       "description": {"en": "DXVK on the GPU's system Vulkan driver. Needs Vulkan 1.3 and DXT (BC) textures in the driver.",
-                       "ru": "DXVK на системном драйвере Vulkan. Нужны Vulkan 1.3 и поддержка текстур DXT (BC) в драйвере."}}
+      {"id": "gles", "kind": "gles", "gles": "3.2", "title": "OpenGL ES",
+       "textureCache": "read",
+       "description": {"en": "OpenGL ES 3.2, works everywhere: the port's native renderer draws Direct3D 9 directly on OpenGL ES with the shaders translated when the port was built. DXT textures go to the driver as they are when it has S3TC; otherwise the converted textures are read, or DXT is decoded on the CPU.",
+                       "ru": "OpenGL ES 3.2, работает везде: нативный рендерер порта рисует Direct3D 9 напрямую на OpenGL ES, шейдеры переведены при сборке порта. DXT-текстуры передаются драйверу как есть, если он умеет S3TC; иначе читаются сконвертированные текстуры либо DXT декодируется на процессоре."}},
+      {"id": "vulkan", "kind": "vulkan", "title": "Vulkan", "vulkan": "1.1", "probe": "version", "textureCache": "read",
+       "vulkanRequires": ["androidSurface", "swapchain", "graphicsQueue"],
+       "description": {"en": "The port's native Vulkan renderer on the system driver: Direct3D 9 drawn directly on Vulkan 1.1 or newer with the shaders translated when the port was built. DXT textures go to the driver as they are when it has BC1-3; otherwise the converted textures are read, or DXT is decoded on the CPU. If Vulkan cannot start, the game stops and the launcher offers another renderer.",
+                       "ru": "Нативный Vulkan-рендерер порта на системном драйвере: Direct3D 9 рисуется напрямую на Vulkan 1.1 и новее, шейдеры переведены при сборке порта. DXT-текстуры передаются драйверу как есть, если он умеет BC1–3; иначе читаются сконвертированные текстуры либо DXT декодируется на процессоре. Если Vulkan не запустится, игра остановится, и лаунчер предложит другой рендерер."}},
+      {"id": "vulkan-turnip", "kind": "turnip", "title": "Vulkan (Turnip)", "vulkan": "1.0", "probe": "version", "textureCache": "read",
+       "vulkanRequires": ["androidSurface", "swapchain", "graphicsQueue"],
+       "minSdk": 30, "adreno": [600, 799], "driver": "libh5turnip.so",
+       "libraries": ["libadrenotools.so", "libh5turnip.so", "libhook_impl.so", "libmain_hook.so", "libfile_redirect_hook.so", "libgsl_alloc_hook.so"],
+       "description": {"en": "The same native Vulkan renderer on the Mesa Turnip driver for Adreno 6xx/7xx, carried by the port; a driver you import takes its place. Turnip samples DXT (BC1-3) directly, so no texture conversion is needed. The system driver's Vulkan version does not matter here.",
+                       "ru": "Тот же нативный Vulkan-рендерер на драйвере Mesa Turnip для Adreno 6xx/7xx, встроенном в порт; импортированный вами драйвер используется вместо него. Turnip читает DXT (BC1–3) напрямую, конвертация текстур не нужна. Версия Vulkan системного драйвера здесь не важна."}},
+      {"id": "vulkan-panvk", "kind": "panvk", "title": "Vulkan (PanVK)", "vulkan": "1.0", "probe": "version", "textureCache": "read",
+       "vulkanRequires": ["androidSurface", "swapchain", "graphicsQueue"],
+       "minSdk": 30, "driver": "libvulkan_panfrost.so",
+       "libraries": ["libadrenotools.so", "libvulkan_panfrost.so"],
+       "description": {"en": "The same native Vulkan renderer on the Mesa PanVK driver for Mali, carried by the port; a driver you import takes its place. Formats the driver lacks are read from the converted textures or decoded on the CPU. The system driver's Vulkan version does not matter here.",
+                       "ru": "Тот же нативный Vulkan-рендерер на драйвере Mesa PanVK для Mali, встроенном в порт; импортированный вами драйвер используется вместо него. Форматы, которых нет в драйвере, читаются из сконвертированных текстур либо декодируются на процессоре. Версия Vulkan системного драйвера здесь не важна."}}
     ]
   },
   "options": [
+    {
+      "key": "adpf",
+      "type": "bool",
+      "default": "1",
+      "title": {
+        "en": "Performance hints (ADPF)",
+        "ru": "Подсказки производительности (ADPF)",
+        "de": "Leistungshinweise (ADPF)",
+        "pl": "Wskazówki wydajności (ADPF)"
+      },
+      "hint": {
+        "en": "Reports frame work to Android performance hints on supported devices. Turn off if the device overheats or frame times become unstable. Applies at the next game start.",
+        "ru": "Передаёт Android время работы кадра через ADPF на поддерживаемых устройствах. Выключите при перегреве или нестабильном времени кадров. Применяется при следующем запуске игры.",
+        "de": "Meldet die Bildarbeitszeit an Android auf unterstützten Geräten. Bei Überhitzung oder unruhigen Bildzeiten ausschalten. Gilt ab dem nächsten Spielstart.",
+        "pl": "Przekazuje Androidowi czas pracy klatki na obsługiwanych urządzeniach. Wyłącz przy przegrzewaniu lub niestabilnym czasie klatek. Działa od następnego uruchomienia gry."
+      }
+    },
+    {
+      "key": "gles_submit_thread",
+      "type": "bool",
+      "default": "1",
+      "title": {
+        "en": "OpenGL ES render thread",
+        "ru": "Поток отрисовки OpenGL ES",
+        "de": "OpenGL-ES-Renderthread",
+        "pl": "Wątek renderowania OpenGL ES",
+        "fr": "Fil de rendu OpenGL ES",
+        "it": "Thread di rendering OpenGL ES",
+        "es": "Hilo de renderizado OpenGL ES",
+        "cs": "Vlákno vykreslování OpenGL ES"
+      },
+      "hint": {
+        "en": "Sends OpenGL ES commands from a separate thread so the game and the driver work in parallel (faster on most devices). Turn off if the picture stutters or the game becomes unstable. Applies at the next game start.",
+        "ru": "Отправляет команды OpenGL ES из отдельного потока, чтобы игра и драйвер работали параллельно (быстрее на большинстве устройств). Выключите, если изображение подёргивается или игра становится нестабильной. Применяется при следующем запуске игры.",
+        "de": "Sendet OpenGL-ES-Befehle aus einem eigenen Thread, damit Spiel und Treiber parallel arbeiten (auf den meisten Geräten schneller). Ausschalten, wenn das Bild ruckelt oder das Spiel instabil wird. Gilt ab dem nächsten Spielstart.",
+        "pl": "Wysyła polecenia OpenGL ES z osobnego wątku, aby gra i sterownik działały równolegle (szybciej na większości urządzeń). Wyłącz, jeśli obraz zacina się albo gra staje się niestabilna. Działa od następnego uruchomienia gry.",
+        "fr": "Envoie les commandes OpenGL ES depuis un fil séparé pour que le jeu et le pilote travaillent en parallèle (plus rapide sur la plupart des appareils). Désactivez si l'image saccade ou si le jeu devient instable. S'applique au prochain démarrage du jeu.",
+        "it": "Invia i comandi OpenGL ES da un thread separato così il gioco e il driver lavorano in parallelo (più veloce sulla maggior parte dei dispositivi). Disattiva se l'immagine scatta o il gioco diventa instabile. Si applica al prossimo avvio del gioco.",
+        "es": "Envía los comandos OpenGL ES desde un hilo aparte para que el juego y el controlador trabajen en paralelo (más rápido en la mayoría de los dispositivos). Desactívalo si la imagen se entrecorta o el juego se vuelve inestable. Se aplica en el siguiente inicio del juego.",
+        "cs": "Posílá příkazy OpenGL ES ze samostatného vlákna, aby hra a ovladač pracovaly souběžně (rychlejší na většině zařízení). Vypněte, pokud se obraz seká nebo se hra stane nestabilní. Platí od příštího spuštění hry."
+      }
+    },
     {"key": "main_menu_3d", "type": "bool", "default": "1",
      "title": {"en": "3D main menu", "ru": "Трёхмерное главное меню"},
      "hint": {"en": "Show the animated 3D background in the main menu. Takes effect the next time the game opens.",
@@ -172,7 +224,13 @@
        "globs": ["goggame-*", "webcache.zip", "*.exe", "*.dll", "*.ico", "*.url", "*.lnk", "*.info", "*.hashdb", "*.dat", "*.msg", "*.vdf"]}
     ]
   },
-  "textures": {"backend": "org.homm5.port.TexconvBackend"},
+  "textures": {
+    "backend": "org.homm5.port.TexconvBackend",
+    "etc2Formats": ["ETC2_RGB", "ETC2_RGBA"],
+    "astcFormats": ["ASTC_4x4", "ASTC_5x5", "ASTC_6x6"],
+    "hint": {"en": "ETC2 works on every device of this port and takes the least space for opaque textures. ASTC keeps more detail at the same size and offers 5×5 and 6×6 blocks that are smaller still, but needs a GPU with ASTC. Either removes the DXT decoding on the processor on GPUs without DXT; the converted copy is a cache you can delete, the originals stay.",
+             "ru": "ETC2 работает на любом устройстве порта и занимает меньше всего места для непрозрачных текстур. ASTC лучше сохраняет детали при том же размере и предлагает ещё более компактные блоки 5×5 и 6×6, но требует GPU с поддержкой ASTC. Оба формата убирают декодирование DXT на процессоре там, где GPU не умеет DXT; сконвертированная копия — кэш, который можно удалить, оригиналы остаются."}
+  },
   "hints": {
     "gameFiles": {"en": "GOG editions only. There are two game folders: Heroes V 1.6 + Hammers of Fate 2.1 together, and Tribes of the East 3.1 separately. Choose an installed GOG folder, its ZIP, or an offline setup EXE with all adjacent BIN files.",
                   "ru": "Поддерживаются издания GOG. У игры только две папки: общая для Героев V 1.6 + Владык Севера 2.1 и отдельная для Повелителей Орды 3.1. Выберите установленную папку GOG, её ZIP или EXE офлайн-установщика со всеми соседними BIN."},

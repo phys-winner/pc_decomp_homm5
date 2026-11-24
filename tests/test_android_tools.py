@@ -28,8 +28,8 @@ class AndroidTools(unittest.TestCase):
             tools = runpy.run_path(str(TOOLS))
         sdk = Path("test-account/AppData/Local/Android/Sdk")
         self.assertEqual(tools["SDK"], sdk)
-        self.assertEqual(tools["NDK"], sdk / "ndk/27.2.12479018")
-        self.assertEqual(tools["ANDROID_JAR"], sdk / "platforms/android-36/android.jar")
+        self.assertEqual(tools["NDK"], sdk / "ndk/30.0.16248370")
+        self.assertEqual(tools["ANDROID_JAR"], sdk / "platforms/android-37.2/android.jar")
 
 
 if __name__ == "__main__":

@@ -1344,6 +1344,17 @@ WINAPI_EXPORT(D3DX, D3DXCheckTextureRequirements, 7) { return check_requirements
 /* D3DXCheckCubeTextureRequirements(device, size*, levels*, usage, format*, pool) */
 WINAPI_EXPORT(D3DX, D3DXCheckCubeTextureRequirements, 6) { return check_requirements(ARG(1), 0, ARG(2), ARG(4), 1); }
 
+#ifndef HOMM5_LEGACY_UI
+/* android/render/h5r_device.c: a native renderer's surface; -1 when `surface` is none (and in the
+ * shell build, which has no renderer). */
+__attribute__((weak)) int h5r_d3dx_load_surface(uint32_t surface, const uint32_t *rect, const float *rgba, uint32_t *w,
+    uint32_t *h, uint32_t *format)
+{
+    (void)surface; (void)rect; (void)rgba; (void)w; (void)h; (void)format;
+    return -1;
+}
+#endif
+
 /* Heroes calls this with A8R8G8B8, width*4 pitch, no palettes/key and FILTER_NONE. */
 WINAPI_EXPORT(D3DX, D3DXLoadSurfaceFromMemory, 10)
 {
@@ -1355,7 +1366,13 @@ WINAPI_EXPORT(D3DX, D3DXLoadSurfaceFromMemory, 10)
     /* A DXVK surface (d3d9_dxvk.c): the same conversion, written through the surface itself. */
     void *dxvk = void_dxvk_native(ARG(0));
     uint32_t desc[5];
-    if (dxvk) {
+    int native = 0;
+#ifndef HOMM5_LEGACY_UI
+    /* A native renderer's surface (android/render): the same conversion, written by the renderer. */
+    native = !dxvk && h5r_d3dx_load_surface(ARG(0), NULL, NULL, &dst_w, &dst_h, &dst_format) == 0;
+#endif
+    if (native) {
+    } else if (dxvk) {
         if (void_dxvk_surface_desc(dxvk, desc)) return D3DERR_INVALIDCALL;
         dst_w = desc[0]; dst_h = desc[1]; dst_format = desc[2];
     } else
@@ -1430,6 +1447,9 @@ WINAPI_EXPORT(D3DX, D3DXLoadSurfaceFromMemory, 10)
         pixels = scaled;
     }
     int ok;
+#ifndef HOMM5_LEGACY_UI
+    if (native) ok = h5r_d3dx_load_surface(ARG(0), dr, pixels, &dst_w, &dst_h, &dst_format) == 1; else
+#endif
     if (dxvk) ok = dxvk_write_rgba(dxvk, dst_fmt, dr, pixels); else
     ok = d3d_surface_write_rgba(dst, dr, pixels);
     free(pixels);

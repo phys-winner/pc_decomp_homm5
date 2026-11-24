@@ -1,8 +1,19 @@
 package org.homm5.port;
 
+import android.content.Context;
 import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
+import org.homm5.port.launcher.TextureBackend.Mod;
 
 /** The texture conversion (android/texconv, libtexconv.so): the game's DXT
  *  textures, which some GPUs cannot sample, re-encoded once into ETC2 or ASTC
@@ -26,6 +37,9 @@ final class Textures {
     private static native void nativeCancel();
     private static native long[] nativeProgress();
     private static native String nativeMessage();
+    private static native String nativeModKey(String source, boolean extraDataPak);
+    private static native void nativeModBegin();
+    private static native int nativeConvertMod(String source, String cache, String key);
 
     private static Boolean loaded;
     private static final Object nativeOperation = new Object();
@@ -59,6 +73,78 @@ final class Textures {
     /** Blocking: reads the archives' directories and the textures' headers. */
     static Status scan(File game) {
         synchronized (nativeOperation) { return scanLocked(game); }
+    }
+
+    static boolean unreadableArchive(String message) {
+        return message != null && (message.contains("Cannot read the archive ") ||
+            message.contains("Cannot list the texture archive folder") || message.contains("Cannot read the game folder"));
+    }
+
+    static File modCache(Context context) {
+        return new File(new File(context.getCacheDir(), Games.cache("toe")), "mod-textures");
+    }
+
+    private static File modMarker(Context context, File archive, String key) {
+        String id = key != null ? key + ".offered"
+            : UUID.nameUUIDFromBytes(archive.getAbsolutePath().getBytes(StandardCharsets.UTF_8)) + ".ignore";
+        return new File(new File(context.getFilesDir(), "mod-texture-offers"), id);
+    }
+
+    static List<Mod> pendingMods(Context context, String edition, File game) {
+        File[] folders = game != null ? game.listFiles() : null;
+        if (folders == null || !available()) return Collections.emptyList();
+        File cache = modCache(context);
+        boolean toe = "toe".equals(edition);
+        boolean hof = "hof".equals(edition);
+        List<Mod> pending = new ArrayList<>();
+        for (File directory : folders) {
+            String name = directory.getName().toLowerCase(Locale.ROOT);
+            String extension;
+            switch (name) {
+                case "data": extension = ".pak"; break;
+                case "usermods":
+                    if (!toe && !hof) continue;
+                    extension = ".h5u";
+                    break;
+                case "maps": extension = ".h5m"; break;
+                case "usercampaigns":
+                    if (!toe) continue;
+                    extension = ".h5c";
+                    break;
+                case "duelpresets":
+                    if (!toe) continue;
+                    extension = ".h5p";
+                    break;
+                default: continue;
+            }
+            if (hof && name.equals("usermods") && !Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS)) continue;
+            File[] files = directory.listFiles();
+            if (files == null) continue;
+            for (File file : files) {
+                String lower = file.getName().toLowerCase(Locale.ROOT);
+                if (!lower.endsWith(extension) && !(toe && name.equals("usermods") && lower.endsWith(".zip"))) continue;
+                if (hof && name.equals("usermods") &&
+                    (!Arrays.asList(Games.HOF_USER_MODS).contains(lower.substring(0, lower.length() - 4)) ||
+                     !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS))) continue;
+                String key = nativeModKey(file.getAbsolutePath(), name.equals("data"));
+                if (key == null || new File(cache, key + ".h5tc").isFile() || modMarker(context, file, null).isFile()) continue;
+                pending.add(new Mod(file, key, file.length(), modMarker(context, file, key).isFile()));
+            }
+        }
+        pending.sort(Comparator.comparing(mod -> mod.archive.getAbsolutePath(), String.CASE_INSENSITIVE_ORDER));
+        return pending;
+    }
+
+    static void markMods(Context context, List<Mod> mods, boolean ignore) {
+        for (Mod mod : mods) {
+            File marker = modMarker(context, mod.archive, ignore ? null : mod.key);
+            try {
+                marker.getParentFile().mkdirs();
+                marker.createNewFile();
+            } catch (IOException e) {
+                android.util.Log.w("HeroesV", "texture offer: " + e);
+            }
+        }
     }
 
     /** Installed archives stay in their own engine bank, including case. */
@@ -118,29 +204,57 @@ final class Textures {
     static final class Job implements Runnable {
         final File game;
         final int kind, format;
+        final List<Mod> mods;
         final long started = System.currentTimeMillis();
         volatile boolean finished, cancelled;
         volatile String failure;        /* null: done or stopped (see cancelled) */
         volatile long[] last = new long[5];
         volatile int bankDone, bankTotal;
         volatile boolean bankActive;
+        volatile String currentMod = "";
         volatile int phase = SCANNING;
 
         Job(File game, int kind, int format) {
             this.game = game;
             this.kind = kind;
             this.format = format;
+            mods = null;
+        }
+
+        Job(File cache, List<Mod> mods) {
+            game = cache;
+            kind = CONVERT;
+            format = ETC2;
+            this.mods = mods;
         }
 
         @Override public void run() {
             try {
-                synchronized (nativeOperation) { runBanks(); }
+                synchronized (nativeOperation) {
+                    if (mods == null) runBanks();
+                    else runMods();
+                }
             } catch (Throwable e) {
                 failure = e.toString();
                 last = new long[] {FAILED, bankDone, bankTotal, bankDone * 1000L, bankTotal * 1000L};
             } finally {
                 finished = true;
             }
+        }
+
+        private void runMods() throws IOException {
+            if (!game.isDirectory() && !game.mkdirs() && !game.isDirectory())
+                throw new IOException("Cannot create the mod texture cache");
+            nativeModBegin();
+            for (Mod mod : mods) {
+                if (cancelled) { finishCancelled(); return; }
+                if (new File(game, mod.key + ".h5tc").isFile()) continue;
+                currentMod = mod.archive.getName();
+                int result = nativeConvertMod(mod.archive.getAbsolutePath(), game.getAbsolutePath(), mod.key);
+                if (cancelled) { finishCancelled(); return; }
+                if (result != 0 && failure == null) failure = nativeMessage();
+            }
+            last = nativeProgress();
         }
 
         private void runBanks() {

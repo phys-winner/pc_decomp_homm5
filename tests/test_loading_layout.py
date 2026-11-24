@@ -58,7 +58,14 @@ class LoadingLayoutTest(unittest.TestCase):
                 self.assertEqual([row[0] for row in rows], [3, 1, 1])
                 self.assertEqual(rows[2][1], 1)
                 self.assertEqual(rows[1][4:6], [1024, 768])
-                self.assertEqual(rows[2][4:6], [640, 480])
+                art = [400, 600] if edition == "vanilla" else [1024, 768]
+                background = read("UI/pwlscreen/PortLogo.(BackgroundSimpleScallingTexture).xdb")
+                self.assertEqual([int(background.findtext("Size/" + axis)) for axis in ("x", "y")], art)
+                self.assertEqual(rows[2][4:6], [320, 480] if edition == "vanilla" else [640, 480])
+                if edition == "vanilla":
+                    original_logo = ET.fromstring(resource(game, names[2], edition)[0])
+                    self.assertEqual([int(original_logo.findtext("Placement/Size/First/" + axis))
+                                      for axis in ("x", "y")], art)
                 for name in names[:2]:
                     before = ET.fromstring(resource(game, name, edition)[0])
                     after = read(name)
@@ -83,16 +90,17 @@ int main(void) {
    origin=positions[i];span=sizes[i];
   }
   assert(positions[0]==0&&sizes[0]==widths[n]);
-  assert(sizes[1]==1024&&sizes[2]==640&&fabsf((positions[1]+512)-widths[n]*.5f)<=1);
-  assert(fabsf((positions[2]+320)-widths[n]*.5f)<=1&&positions[2]>=0&&positions[2]+640<=widths[n]);
+  float logo_width=(float)windows[2][4];
+  assert(sizes[1]==1024&&sizes[2]==logo_width&&fabsf((positions[1]+512)-widths[n]*.5f)<=1);
+  assert(fabsf((positions[2]+logo_width*.5f)-widths[n]*.5f)<=1&&positions[2]>=0&&positions[2]+logo_width<=widths[n]);
   assert(positions[1]+25>=0&&positions[1]+25+971<=widths[n]);
  }
  const double *logo=windows[2];float height=scale_size((uint32_t)logo[1],768,(float)logo[5],(float)logo[7],(float)logo[9]);
  float y=scale_native_position((uint32_t)logo[1],0,768,(float)logo[3],(float)logo[7],height);
- assert(height==480&&y==0&&y+height<=490&&windows[2][4]/height==4.0/3.0);
- puts("PASS original legacy loading schemas and actual native placement: full-width root, centered1024 content, preserved640x480 art above captions, centered progress frame, 4:3 and wide1707 canvas without stretching");
+ assert(height==480&&y==0&&y+height<=490&&windows[2][4]/height==/* ART_ASPECT */);
+ puts("PASS original legacy loading schemas and actual native placement: full-width root, centered1024 content, correctly cropped and centered art above captions, centered progress frame, 4:3 and wide1707 canvas without stretching");
 }
-'''.replace("/* HELPERS */", helpers).replace("/* ROWS */", rows)
+'''.replace("/* HELPERS */", helpers).replace("/* ROWS */", rows).replace("/* ART_ASPECT */", f"{art[0]}.0/{art[1]}.0")
                 compile_probe("loading_layout_" + edition, harness, {})
 
 

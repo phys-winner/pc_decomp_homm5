@@ -57,6 +57,11 @@ static uint64_t mock_now_ns = 1000000000ull;
 static int physical_seen;
 static uint32_t physical_x=500, physical_y=250;
 static uint64_t physical_moved_ns;
+static int physical_buttons, physical_wheel;
+void void_input_cursor(uint32_t *x,uint32_t *y) {*x=physical_x;*y=physical_y;}
+void void_input_mouse_move(int dx,int dy) {physical_x=(uint32_t)((int)physical_x+dx);physical_y=(uint32_t)((int)physical_y+dy);physical_seen=1;physical_moved_ns=mock_now_ns;}
+void void_input_mouse_button(int button,int down) {if(down)physical_buttons|=1<<button;else physical_buttons&=~(1<<button);}
+void void_input_mouse_wheel(int delta) {physical_wheel+=delta;}
 int void_input_pointer(uint32_t *x,uint32_t *y,uint64_t *moved) {
     *x=physical_x;*y=physical_y;*moved=physical_moved_ns;return physical_seen;
 }
@@ -87,7 +92,7 @@ static uint64_t void_perf_now_ns(void) { return mock_now_ns; }
 static uint64_t void_perf_calls(int kind) { (void)kind; return 0; }
 static void void_log(const char *format, ...) { (void)format; }
 static int lifted_tracker_calls, lifted_timeout_calls, camera_pose_gets, camera_pose_sets, tilts;
-static float last_pose_pitch, last_pose[10];
+static float last_pose_pitch, last_pose[10], last_camera_scale;
 static int last_pose_kind;
 void sub_008863A0_lifted(void) { ++lifted_tracker_calls; g_esp += 16; }
 void sub_006B92E0_lifted(void) { ++lifted_timeout_calls; g_eax = 250; g_esp += 4; }
@@ -432,7 +437,7 @@ int void_touch_camera_tilt(uint32_t screen, int kind, float dy) {
     assert(screen == 0x4000 && (kind == 0 || kind == 1 || kind == 2) && isfinite(dy)); ++tilts; return 1;
 }
 int void_touch_camera(uint32_t screen, int combat, float x, float y, float dx, float dy, float scale, float rotation) {
-    assert(screen == 0x4000 && (combat==0 || combat==1 || combat==2)); assert(isfinite(x+y+dx+dy+scale+rotation)); last_camera_kind=combat; ++cameras; return 1;
+    assert(screen == 0x4000 && (combat==0 || combat==1 || combat==2)); assert(isfinite(x+y+dx+dy+scale+rotation)); last_camera_kind=combat; last_camera_scale=scale; ++cameras; return 1;
 }
 int void_touch_town_interrupt(uint32_t screen) {assert(screen==0x4000);return 0;}
 int void_touch_town_camera_home(uint32_t screen) {assert(screen==0x4000);++camera_pose_sets;last_pose_kind=2;return 1;}

@@ -147,6 +147,157 @@ BACKEDGE_HOT_FUNCTIONS = (b"sub_008800B0", b"sub_00C362E0")
 PGO_RETRAIN = (b"sub_009F0DF0", b"sub_00D3E3F6", b"sub_006AFFFE", b"sub_006B0000",
                b"sub_00BD55F0", b"sub_00BD56B0")
 PGO_USE = False
+# Functions dedup_transform rewrote in this process, and the per-edition counters
+# behind the [dedup] build line. Profile pruning drops REWRITTEN, which main()
+# narrows to the functions this link actually compiles.
+REWRITTEN = set()
+DEDUP_NAMES = {}
+DEDUP_BY_MODULE = {}
+DEDUP_FILES = {}
+DEDUP_EDITION_STATS = {}
+_DEDUP_EXCLUDE = {}
+
+
+_CONSTANT_INDEX = None
+
+
+def reset_dedup_state():
+    global _CONSTANT_INDEX
+    REWRITTEN.clear()
+    DEDUP_NAMES.clear()
+    DEDUP_BY_MODULE.clear()
+    DEDUP_FILES.clear()
+    DEDUP_EDITION_STATS.clear()
+    _DEDUP_EXCLUDE.clear()
+    _CONSTANT_INDEX = None
+    from dedup_transform import clear_additions
+    clear_additions()
+
+
+def _constant_index():
+    """Edition profile records, loaded on the first hot constant-dedup group."""
+    global _CONSTANT_INDEX
+    if _CONSTANT_INDEX is None:
+        from dedup_transform import ProfileIndex, profile_path
+        _CONSTANT_INDEX = ProfileIndex(profile_path(ROOT, EDITION))
+    return _CONSTANT_INDEX
+
+
+def _dedup_exclude():
+    """Names whose bodies must stay on the existing hook path: native overrides,
+    patched generated seams, and the localized hot functions."""
+    key = (EDITION, tuple(ACTIVE_NATIVE_OVERRIDES or ()))
+    cached = _DEDUP_EXCLUDE.get(key)
+    if cached is not None:
+        return cached
+    names = set(ACTIVE_NATIVE_OVERRIDES or ())
+    names.add("sub_00C362E0")
+    names.update(item.decode() for item in BACKEDGE_HOT_FUNCTIONS)
+    names.update(item.decode() for item in GUEST_STATE_HOT_FUNCTIONS)
+    names.update(item.decode() for item in PGO_RETRAIN)
+    for value in (LEGACY_OPTIMIZATIONS or {}).values():
+        if isinstance(value, str):
+            names.add(value)
+        elif isinstance(value, dict) and value.get("function"):
+            names.add(value["function"])
+        elif isinstance(value, (list, tuple)):
+            names.update(item for item in value if isinstance(item, str))
+    from port_patches import load_contract
+    contract = load_contract(EDITION)
+    # The spawn kernel admits these callees by their complete production body,
+    # not just their entry ABI. Keep that seam explicit, as for native overrides.
+    addresses = contract.get("addresses", {})
+    for address in ("00B10030", "00B0FF00", "00B0FEA0", "004B7AA0",
+                    "00C7E2F0", "004201A0", "00B10630", "00585490"):
+        names.add("sub_" + addresses.get(address, address))
+    for patch in contract.get("generated_patches", ()):
+        names.add(patch["function"])
+    _DEDUP_EXCLUDE[key] = names
+    return names
+
+
+def note_dedup(module, info, filename):
+    from common_lib import CANDIDATE_MODULES
+    kind = "common" if module in CANDIDATE_MODULES else "engine"
+    names = info["rewritten"]
+    REWRITTEN.update(names)
+    DEDUP_NAMES.setdefault(EDITION, set()).update(names)
+    DEDUP_BY_MODULE.setdefault(EDITION, {}).setdefault(module, set()).update(names)
+    DEDUP_FILES.setdefault((EDITION, module + "-x86/" + filename), set()).update(names)
+    bucket = DEDUP_EDITION_STATS.setdefault(EDITION, {})
+    for key, value in info["counts"].items():
+        bucket[key] = bucket.get(key, 0) + value
+        bucket[kind + "_" + key] = bucket.get(kind + "_" + key, 0) + value
+
+
+def print_dedup_stats(label):
+    printed = False
+    for edition, counts in DEDUP_EDITION_STATS.items():
+        for kind in ("engine", "common"):
+            if (not counts.get(kind + "_groups") and not counts.get(kind + "_candidate_groups")
+                    and not counts.get(kind + "_cd_groups") and not counts.get(kind + "_cd_candidates")):
+                continue
+            before = counts.get(kind + "_bytes_before", 0)
+            after = counts.get(kind + "_bytes_after", 0)
+            print("[dedup] %s/%s %s: groups=%s functions=%s source %s -> %s (%s bytes); "
+                  "candidates=%s skipped hot=%s small=%s eh=%s static=%s grew=%s exclude=%s kept_out=%s"
+                  % (label, edition, kind, counts.get(kind + "_groups", 0),
+                     counts.get(kind + "_functions", 0), before, after, before - after,
+                     counts.get(kind + "_candidate_groups", 0), counts.get(kind + "_skipped_hot", 0),
+                     counts.get(kind + "_skipped_small", 0), counts.get(kind + "_skipped_eh", 0),
+                     counts.get(kind + "_skipped_static", 0), counts.get(kind + "_skipped_grew", 0),
+                     counts.get(kind + "_skipped_exclude", 0), counts.get(kind + "_kept_out", 0)),
+                  flush=True)
+            if counts.get(kind + "_cd_groups") or counts.get(kind + "_cd_candidates"):
+                cd_before = counts.get(kind + "_cd_bytes_before", 0)
+                cd_after = counts.get(kind + "_cd_bytes_after", 0)
+                print("[dedup] %s/%s %s constants: groups=%s functions=%s hot=%s cold=%s "
+                      "source %s -> %s (%s bytes); candidates=%s skipped small=%s grew=%s "
+                      "eh=%s static=%s exclude=%s shape=%s const=%s hash=%s record=%s values=%s"
+                      % (label, edition, kind, counts.get(kind + "_cd_groups", 0),
+                         counts.get(kind + "_cd_functions", 0), counts.get(kind + "_cd_hot_groups", 0),
+                         counts.get(kind + "_cd_cold_groups", 0), cd_before, cd_after, cd_before - cd_after,
+                         counts.get(kind + "_cd_candidates", 0), counts.get(kind + "_cd_skipped_small", 0),
+                         counts.get(kind + "_cd_skipped_grew", 0), counts.get(kind + "_cd_skipped_eh", 0),
+                         counts.get(kind + "_cd_skipped_static", 0), counts.get(kind + "_cd_skipped_exclude", 0),
+                         counts.get(kind + "_cd_skipped_shape", 0), counts.get(kind + "_cd_skipped_const", 0),
+                         counts.get(kind + "_cd_skipped_hash", 0), counts.get(kind + "_cd_skipped_record", 0),
+                         counts.get(kind + "_cd_skipped_values", 0)),
+                      flush=True)
+            printed = True
+    if not printed:
+        print("[dedup] %s: no multi-entry groups" % label, flush=True)
+
+
+def select_compiled_rewritten(prepared):
+    """Keep REWRITTEN to functions whose translation units this link compiles."""
+    names = set()
+    for original, _source, _extra in prepared:
+        names.update(DEDUP_FILES.get((EDITION, original.parent.name + "/" + original.name), ()))
+    REWRITTEN.clear()
+    REWRITTEN.update(names)
+
+
+def retarget_pgo_flags():
+    """Point -fprofile-instr-use at a copy of the profile without REWRITTEN."""
+    global GENERATED_FLAGS
+    if not REWRITTEN or not PGO_USE:
+        return
+    use = next((flag for flag in GENERATED_FLAGS if flag.startswith("-fprofile-instr-use=")), None)
+    if use is None or "/pgo-dedup/use-" in use.replace("\\", "/"):
+        return
+    from dedup_transform import pruned_profile
+    destination = pruned_profile(Path(use.split("=", 1)[1]), set(REWRITTEN), ROOT)
+    digest = sha_file(destination)[:16]
+    updated = []
+    for flag in GENERATED_FLAGS:
+        if flag.startswith("-fprofile-instr-use="):
+            updated.append("-fprofile-instr-use=" + destination.resolve().as_posix())
+        elif flag.startswith("-DVOID_PGO_PROFILE_"):
+            updated.append("-DVOID_PGO_PROFILE_" + digest)
+        else:
+            updated.append(flag)
+    GENERATED_FLAGS = updated
 
 
 def skip_stale_profile(text):
@@ -543,8 +694,32 @@ def transform_source(source, local_xmm):
     # Keep canonical trained bodies for original fallback/PGO. Change only late
     # generated call targets and the merged dispatch row; host calls stay direct.
     from native_routes import apply_native_routes, NATIVE_GROUPS
-    text, _, _ = apply_native_routes(text, EDITION, module=source.parent.name[:-len("-x86")],
+    module = source.parent.name[:-len("-x86")]
+    text, _, _ = apply_native_routes(text, EDITION, module=module,
                                      dispatch=source.name == "recomp_dispatch.c", groups=NATIVE_GROUPS)
+    # Delete common-DLL functions nothing can call, before dedup, so a dead body
+    # is removed instead of wrapped. Live bodies stay byte-identical. The dead
+    # set does not depend on the edition. Dispatch rows for those guest
+    # addresses point at recomp_pruned_dispatch.
+    from reach_prune import prune_generated, rewrite_generated_dispatch
+    if source.name == "recomp_dispatch.c":
+        text = rewrite_generated_dispatch(text)
+    else:
+        text = prune_generated(text, module)
+    # After every other rewrite, so identical labeled bodies are still identical
+    # and a per-function protocol or x87 edit has already split the group.
+    from dedup_transform import cold_set, dedup_source, dedup_constants
+    from common_lib import CANDIDATE_MODULES
+    cold = cold_set(ROOT, EDITION, module)
+    text, info = dedup_source(text, cold, _dedup_exclude())
+    note_dedup(module, info, source.name)
+    # Engine modules only; common modules retain the labeled-body pass.
+    # Granny's native seams extract the explicit guest-call closure, including
+    # labeled-body helpers. Constant-group helpers add unrelated guest edges
+    # and break that closure; retain the established labeled-body pass there.
+    if module not in CANDIDATE_MODULES and module != "granny2" and source.name != "recomp_dispatch.c":
+        text, info = dedup_constants(text, cold, _constant_index(), _dedup_exclude(), source.name)
+        note_dedup(module, info, source.name)
     return original, text
 
 
@@ -595,8 +770,49 @@ def module_compile_flags(module):
     return [f"-DRECOMP_YIELD_EVERY={edges}u"] if edges else []
 
 
-def host_sources():
-    return sorted((ROOT / "android/host").glob("*.c"))
+# The Direct3D 9 layer on OpenGL ES, the DXVK bridge and the D3DX built on that layer. The APK engines
+# have only the native renderers (android/render; h5r_host.c gives the rest of the host what it took from
+# these files): they are not compiled into them (Tribes of the East since 2026-11-21, Heroes V 1.6 and
+# Hammers of Fate 2.1 since 2026-11-22). The command-line builds keep them.
+OLD_RENDERER = ("d3d9_device.c", "d3d9_gl.c", "d3d9_resource.c", "d3d9_shader.c", "d3d9_ff.c", "d3d9_thread.c",
+                "d3d9_filter.c", "d3d9_dxvk.c", "d3dx9.c")
+
+
+def host_sources(shared=False):
+    sources = sorted((ROOT / "android/host").glob("*.c"))
+    if render_sources(shared):
+        sources = [source for source in sources if source.name not in OLD_RENDERER]
+    return sources
+
+
+def launcher_native():
+    """The shared launcher base's native headers (replacements/vulkan_driver.h, panvk_identity.h): the
+    Vulkan renderer opens its driver with the function the launcher's probe uses. PORT_LAUNCHER, else
+    the android/launcher submodule, else ../launcher (tools/build_game_apk.py launcher_base)."""
+    candidates = [Path(os.environ["PORT_LAUNCHER"])] if os.environ.get("PORT_LAUNCHER") else []
+    candidates += [ROOT / "android/launcher", ROOT.parent / "launcher"]
+    base = next((path for path in candidates if (path / "native/replacements/vulkan_driver.h").is_file()), None)
+    if base is None:
+        raise SystemExit("the launcher base is missing (native/replacements/vulkan_driver.h): set PORT_LAUNCHER, "
+                         "add it as android/launcher or check it out beside the project")
+    return base / "native"
+
+
+# The Direct3D 9 bytecode translator of the renderer (h5r_translate.c on MojoShader) belongs to the PC
+# side (tools/build_shaderlib.py). An APK engine has it only with --shader-mods (H5R_DEVICE_TRANSLATOR).
+DEVICE_TRANSLATOR = ("h5r_translate.c",)
+SHADER_MODS = False
+
+
+def render_sources(shared):
+    """The native renderers (android/render: Direct3D 9 on OpenGL ES or Vulkan, chosen in the
+    launcher): every APK engine, and its only renderers; a legacy engine compiles the copies
+    tools/port_patches.adapt_host_source makes with its addresses (the contract's reference_addresses).
+    The shell build keeps the Direct3D 9 layer and the weak stubs of d3d9_device.c and d3dx9.c."""
+    if not shared:
+        return []
+    return [source for source in sorted((ROOT / "android/render").glob("*.c"))
+            if SHADER_MODS or source.name not in DEVICE_TRANSLATOR]
 
 
 def included_digest(source):
@@ -691,6 +907,8 @@ def main():
     parser.add_argument("--pgo-use", metavar="PROFDATA", default=None,
                         help="Optimise the generated code with a merged profile (llvm-profdata merge); "
                              "default build/pgo/homm5.profdata when it exists")
+    parser.add_argument("--pgo-allow-mismatch", action="store_true",
+                        help="Keep outdated profile warnings nonfatal (explicit opt-in)")
     parser.add_argument("--no-pgo", action="store_true", help="Build without the profile")
     parser.add_argument("--thinlto", action="store_true",
                         help="Compile all sources as ThinLTO bitcode in a separate output directory")
@@ -699,6 +917,10 @@ def main():
     parser.add_argument("--protocol-check", action="store_true",
                         help="Validation build (build/arm64-check): full state at every transfer, callee-saved "
                              "and x87 window checks logged as [protocol] / [x87]")
+    parser.add_argument("--shader-mods", action="store_true",
+                        help="Separate profile for shader mods: link MojoShader and translate Direct3D shader "
+                             "bytecode the library lacks on the device (OpenGL ES). The normal APK engine has "
+                             "no bytecode translator")
     parser.add_argument("--common", action="store_true",
                         help="Build libhomm5_common.so (build/arm64-common*, tools/common_lib.py): the lifted DLL "
                              "code identical in all three engines, with the engines' profiles merged; needs --shared")
@@ -724,12 +946,13 @@ def main():
     if args.common and args.pgo_use:
         parser.error("--common merges the engines' default profiles; --pgo-use names one engine's")
     configure_edition(args.edition)
+    reset_dedup_state()
     if args.global_regs:
         parser.error("Hand-written native kernels require the tested local-register ABI")
     if args.thinlto_jobs is not None and (not args.thinlto or args.thinlto_jobs < 1):
         parser.error("--thinlto-jobs must be positive and requires --thinlto")
     if not CLANG.is_file():
-        parser.error("NDK clang is missing; install NDK 27.2.12479018 or set ANDROID_NDK")
+        parser.error("NDK clang is missing; install NDK 30.0.16248370 or set ANDROID_NDK")
     missing = sorted(set(MODULES) - set(available_modules()))
     if missing:
         parser.error("Static generation is incomplete: " + ", ".join(missing))
@@ -753,13 +976,15 @@ def main():
     # memory plainly (first location on the Redmi Note 8 Pro: 37-43 fps against
     # 33-39 with both off). The upstream modes build in their own directories
     # (build/arm64-globalregs, build/arm64-volatilemem, ...) for A/B runs.
-    global OUT, GENERATED_FLAGS, ACTIVE_NATIVE_OVERRIDES, PGO_USE
+    global OUT, GENERATED_FLAGS, ACTIVE_NATIVE_OVERRIDES, PGO_USE, SHADER_MODS
     PGO_USE = bool(args.pgo_use)
+    SHADER_MODS = bool(args.shader_mods)
     GENERATED_FLAGS = (GENERATED_FLAGS + ([] if args.global_regs else ["-DRECOMP_LOCAL_REGS"]) +
                        ([] if args.volatile_memory else ["-DRECOMP_PLAIN_MEMORY"]))
     upstream = [name for name, on in (("globalregs", args.global_regs), ("volatilemem", args.volatile_memory),
                                       ("pgogen", args.pgo_generate), ("thinlto", args.thinlto),
-                                      ("check", args.protocol_check), ("function-coverage", args.function_coverage)) if on]
+                                      ("check", args.protocol_check), ("function-coverage", args.function_coverage),
+                                      ("shadermods", args.shader_mods)) if on]
     if args.protocol_check:
         GENERATED_FLAGS = GENERATED_FLAGS + ["-DRECOMP_PROTOCOL_CHECK"]
     OUT = build_root(EDITION, upstream, root=ROOT)
@@ -770,7 +995,8 @@ def main():
         # The profile's digest joins the flags, so objects follow a new profile.
         # -w suppresses even fatal frontend profile diagnostics.
         GENERATED_FLAGS = [flag for flag in GENERATED_FLAGS if flag != "-w"] + [
-            "-Werror=profile-instr-out-of-date", "-Werror=profile-instr-unprofiled",
+            ("-Wno-error=profile-instr-out-of-date" if args.pgo_allow_mismatch else
+             "-Werror=profile-instr-out-of-date"), "-Werror=profile-instr-unprofiled",
             "-fprofile-instr-use=" + profile.as_posix(), "-DVOID_PGO_PROFILE_" + sha_file(profile)[:16]]
     lto_compile_flags = ["-flto=thin"] if args.thinlto else []
     GENERATED_FLAGS = GENERATED_FLAGS + lto_compile_flags
@@ -805,7 +1031,7 @@ def main():
     # build copies. Normal source/object locations and receipts are untouched.
     prepared_generated = [(source, *override_source(source, local_xmm=not args.global_regs))
                           for source in generated_sources()]
-    prepared_host = [(source, *adapt_host_source(source, OUT, EDITION)) for source in host_sources()]
+    prepared_host = [(source, *adapt_host_source(source, OUT, EDITION)) for source in host_sources(args.shared)]
     common = None
     if args.common_lib:
         # The DLL code this engine transforms exactly as libhomm5_common.so holds it.
@@ -829,6 +1055,9 @@ def main():
         gen_digest = hashlib.sha256((gen_digest + coverage_digest).encode()).hexdigest()
         module_digest = {name:hashlib.sha256((value + coverage_digest).encode()).hexdigest()
                          for name,value in module_digest.items()}
+    select_compiled_rewritten(prepared_generated)
+    print_dedup_stats(EDITION)
+    retarget_pgo_flags()
     jobs, generated_objects = [], []
     for original, source, extra in prepared_generated:
         module = original.parent.name
@@ -850,7 +1079,8 @@ def main():
             generated_objects.append(obj)
         else:
             jobs.append((source, obj, flags, fp))
-    for name in MOJO_SOURCES:
+    # MojoShader: the shell build's Direct3D 9 layer, or an APK engine with the device-side translator.
+    for name in (MOJO_SOURCES if SHADER_MODS or not args.shared else []):
         source = ROOT / MOJO_DIR / name
         obj = OUT / "obj/mojoshader" / (source.stem + ".o")
         fp = hashlib.sha256(json.dumps([sha_file(source), header_digest(sorted((ROOT / MOJO_DIR).glob("*.h"))),
@@ -875,6 +1105,35 @@ def main():
             flags += ["-DVOID_RT_CHECK"]
         fp = hashlib.sha256(json.dumps([sha_file(source), host_digest, include_digest, compiler_sha, flags]).encode()).hexdigest()
         jobs.append((source, obj, flags, fp))
+    # A legacy engine's renderer names its own guest addresses, as its host files do (ToE: the sources).
+    render = [(source, *adapt_host_source(source, OUT, EDITION)) for source in render_sources(args.shared)]
+    if render:
+        # The renderer sees the host's headers, the launcher base's Vulkan driver loader and, with
+        # --shader-mods, MojoShader (the device-side shader translator).
+        shared_native = launcher_native()
+        render_digest = hashlib.sha256((host_digest + header_digest(
+            sorted((ROOT / "android/render").glob("*.h")) + sorted((ROOT / MOJO_DIR).glob("*.h"))) +
+            "".join(sha_file(shared_native / name) for name in ("replacements/vulkan_driver.h", "panvk_identity.h",
+                                                                "replacements/crash_marker.h",
+                                                                "replacements/renderer_failure.h"))).encode()).hexdigest()
+        render_flags = host_flags + ["-Iandroid/render", "-I" + MOJO_DIR, "-I" + shared_native.as_posix()]
+        if SHADER_MODS:
+            render_flags.append("-DH5R_DEVICE_TRANSLATOR")
+        for original, source, extra in render:
+            obj = OUT / "obj/render" / (original.stem + ".o")
+            flags = render_flags + extra
+            fp = hashlib.sha256(json.dumps([sha_file(source), render_digest, compiler_sha, flags]).encode()).hexdigest()
+            jobs.append((source, obj, flags, fp))
+        # DXT without BC1-3 is stored as ETC2 (h5r_etc.cpp + etcpak). C++ units stay out of
+        # adapt_host_source. -std=c++17 is after HOST_FLAGS so -std=gnu11 does not win.
+        etc_flags = render_flags + ["-std=c++17", "-fno-exceptions", "-fno-rtti", "-w",
+                                    "-DBCDEC_STATIC", "-DBCDEC_IMPLEMENTATION", "-Ireference/etcpak"]
+        for name in ("android/render/h5r_etc.cpp", "reference/etcpak/ProcessRGB.cpp",
+                     "reference/etcpak/Tables.cpp", "reference/etcpak/Dither.cpp"):
+            source = ROOT / name
+            obj = OUT / "obj/render" / (source.stem + ".o")
+            fp = hashlib.sha256(json.dumps([sha_file(source), render_digest, compiler_sha, etc_flags]).encode()).hexdigest()
+            jobs.append((source, obj, etc_flags, fp))
     if coverage:
         source = ROOT / "tools/function_coverage_runtime.c"
         obj = OUT / host_dir / "function_coverage_runtime.o"
@@ -917,9 +1176,12 @@ def main():
         output, common_inputs = common_lib.engine_link(_ThisModule(), common, output)
     response = output.parent / "link.rsp"
     response.write_text("\n".join(o.replace("\\", "/") for o in objects))
-    link = [str(CLANG), "--target=" + TARGET, "-fuse-ld=lld", "-Wl,--no-undefined", "-Wl,--gc-sections", "-Wl,-z,nostart-stop-gc", "-Wl,-z,max-page-size=16384",
+    import common_lib
+    link = [str(CLANG), "--target=" + TARGET, "-fuse-ld=lld", "-Wl,--no-undefined", "-Wl,--gc-sections",
+            *common_lib.SIZE_LINK_FLAGS, "-Wl,-z,nostart-stop-gc", "-Wl,-z,max-page-size=16384",
             "-Wl,--build-id=sha1", "@" + str(response), *common_inputs, "-o", str(output), "-lm", "-llog", "-ldl", "-lEGL", "-lGLESv3", "-lz"]
     link += ["-shared", "-landroid", "-lOpenSLES", "-laaudio"] if args.shared else ["-pie"]
+    # No -lvulkan: the Vulkan renderer resolves every function from the driver it opens (h5r_vk_loader.c).
     if args.pgo_generate:
         link.append("-fprofile-instr-generate")
     if args.thinlto:
@@ -932,6 +1194,7 @@ def main():
     if result.returncode:
         print(result.stderr[-6000:])
         sys.exit(1)
+    common_lib.assert_android_packed_relocs(output)
     finalize_native_receipt(EDITION, output)
     if common:
         common_lib.engine_record(_ThisModule(), common, output)

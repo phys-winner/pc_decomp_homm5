@@ -28,7 +28,7 @@ from editions import EDITION_IDS, INSTALLED_IMAGES, edition_spec, generated_root
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build/android-game"
 # Target SDK 37 (the launcher base): aapt2 links and javac compiles against this platform.
-ANDROID_JAR = SDK / "platforms/android-37.0/android.jar"
+ANDROID_JAR = SDK / "platforms/android-37.2/android.jar"
 
 
 def launcher_base(root=None):
@@ -104,6 +104,38 @@ def dxvk_runtime():
     return files[0], files[1]
 
 
+# The DXVK bridge and DXVK itself (a Direct3D 9 shader bytecode compiler) belong to the shell builds:
+# no APK engine has the bridge (android/host/d3d9_dxvk.c), and the normal APK carries no bytecode
+# compiler. What the native Vulkan renderer takes from that stage is Mesa Turnip with adrenotools.
+DXVK_ONLY = {"libdxvk_d3d9.so", "libh5dxvk.so", "dxvk.txt", "mingw-w64-directx-headers.txt"}
+
+
+def vulkan_drivers():
+    """The Mesa drivers of the native Vulkan renderer's modes "vulkan-turnip" and "vulkan-panvk"
+    (android/port.json), packed XZ in assets/native like the engines (VulkanDrivers.java installs a set
+    on the first start that chooses it): Turnip, adrenotools and its hooks from the stage of
+    tools/build_dxvk.py, PanVK from the stage of tools/build_panvk_runtime.py, each checked against its
+    receipt, with their licenses."""
+    libraries, licenses = dxvk_runtime()
+    libraries = [path for path in libraries if path.name not in DXVK_ONLY]
+    licenses = [path for path in licenses if path.name not in DXVK_ONLY]
+    stage = ROOT / "build/panvk-runtime"
+    receipt_path = stage / "build-receipt.json"
+    if not receipt_path.is_file():
+        raise SystemExit("The PanVK driver is not staged: run tools/build_panvk_runtime.py (or use --no-vulkan-drivers)")
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    pins = json.loads((ROOT / "dependencies-panvk.json").read_text(encoding="utf-8"))
+    if receipt.get("manifest_sha256") != hashlib.sha256((ROOT / "dependencies-panvk.json").read_bytes()).hexdigest():
+        raise SystemExit("The staged PanVK driver is older than dependencies-panvk.json: run tools/build_panvk_runtime.py")
+    for row in receipt["outputs"]:
+        path = ROOT / row["path"]
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != row["sha256"] or \
+                row["sha256"] not in {spec["sha256"] for spec in pins["files"].values()}:
+            raise SystemExit("The staged PanVK driver changed after tools/build_panvk_runtime.py: " + row["path"])
+        (libraries if path.suffix == ".so" else licenses).append(path)
+    return libraries, licenses
+
+
 def xz_tool():
     for candidate in (os.environ.get("XZ"), shutil.which("xz"), r"C:\Program Files\Git\mingw64\bin\xz.exe"):
         if candidate and Path(candidate).is_file():
@@ -113,19 +145,39 @@ def xz_tool():
     raise SystemExit("XZ Utils 5.4+ is required (ARM64 filter); set XZ or install Git for Windows")
 
 
+def packaged_image(data):
+    """Bytes the device writes and maps.
+
+    Non-allocated sections (.symtab, .strtab, .comment) are not part of any
+    PT_LOAD. Dropping them keeps every loaded byte and the GNU build-id, so a
+    crash offset still symbolizes against the unstripped library the build
+    kept. A payload that is not an ELF (tests, already-foreign bytes) is stored
+    unchanged."""
+    if data[:4] != b"\x7fELF":
+        return data
+    from build_dxvk import strip_keep_layout
+    return strip_keep_layout(data)
+
+
 def compress_library(library):
-    """Independent XZ streams: ARM64 BCJ and word-aligned LZMA literals."""
-    data = library.read_bytes()
+    """Independent XZ streams: ARM64 BCJ and LZMA2 lc=2, lp=2, pb=2.
+
+    Preset 9e and a 128 MiB dictionary already cover every payload. On the
+    shipped bytes that pair is smaller than lc=0 (common -7,160, ToE -41,244)
+    and smaller than lc=1. The cache name includes the literal parameters so
+    an older stream is not reused. The device decoder accepts any legal lc.
+    """
+    data = packaged_image(library.read_bytes())
     digest = hashlib.sha256(data).hexdigest()
     cache = ROOT / "build/native-xz"
     cache.mkdir(parents=True, exist_ok=True)
-    packed = cache / f"{library.name}.{digest}.{CHUNK >> 20}m-lp2.xz"
+    packed = cache / f"{library.name}.{digest}.{CHUNK >> 20}m-lc2lp2pb2.xz"
     table = packed.with_suffix(".sizes")
     if not (packed.is_file() and table.is_file()):
         tool = xz_tool()
 
         def pack(at):
-            return subprocess.run([tool, "--stdout", "--arm64", f"--lzma2=preset=9e,dict={CHUNK},lc=0,lp=2,pb=2",
+            return subprocess.run([tool, "--stdout", "--arm64", f"--lzma2=preset=9e,dict={CHUNK},lc=2,lp=2,pb=2",
                                    "--check=crc32", "--threads=1"], input=data[at:at + CHUNK],
                                   capture_output=True, check=True).stdout
 
@@ -163,6 +215,87 @@ def write_index(folder, files):
         data = (folder / relative).read_bytes()
         lines.append(f"{relative} {len(data)} {hashlib.sha256(data).hexdigest()}")
     (folder / "index.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def share_identical_assets(assets_root, folder_names):
+    """Drop a later edition's file when an earlier edition has the same bytes.
+
+    The kept file stays at its asset path. The later index line gains a fourth
+    field, that path. Assets.java writes the same relative path and the same
+    bytes on device. index.txt itself is not one of the copied files.
+    """
+    seen = {}
+    shared = 0
+    saved = 0
+    root = Path(assets_root)
+    for folder_name in folder_names:
+        folder = root / folder_name
+        index_path = folder / "index.txt"
+        if not index_path.is_file():
+            continue
+        lines = []
+        for line in index_path.read_text(encoding="utf-8").splitlines():
+            parts = line.split(" ")
+            if len(parts) < 3 or not parts[0] or ".." in parts[0]:
+                lines.append(line)
+                continue
+            rel, size_s, digest = parts[0], parts[1], parts[2]
+            path = folder / rel
+            asset = folder_name + "/" + rel.replace("\\", "/")
+            if not path.is_file():
+                if len(parts) >= 4:
+                    lines.append(line)
+                    continue
+                raise ValueError("indexed asset is missing: " + asset)
+            data = path.read_bytes()
+            actual = hashlib.sha256(data).hexdigest()
+            if actual != digest or str(len(data)) != size_s:
+                raise ValueError("index does not match bytes: " + asset)
+            previous = seen.get(actual)
+            if previous is not None and previous != asset:
+                path.unlink()
+                lines.append("%s %s %s %s" % (rel, size_s, digest, previous))
+                shared += 1
+                saved += len(data)
+            else:
+                seen.setdefault(actual, asset)
+                lines.append("%s %s %s" % (rel, size_s, digest))
+        index_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return {"shared": shared, "saved_bytes": saved}
+
+
+def shader_library_name(edition="toe"):
+    """An engine's shader library, as its loader names it (android/render/h5r_shaderlib.c LIB_FILE,
+    tools/build_shaderlib.py library_name): each exe has its own shader bytecode."""
+    return "h5r_shaderlib.bin" if edition == "toe" else "h5r_shaderlib-" + edition + ".bin"
+
+
+SHADER_LIBRARY_NAME = shader_library_name()
+
+
+def shader_library(edition="toe"):
+    """generated[/<edition>]/shaders/<its name> of this tree (ROOT at call time)."""
+    return generated_root(edition, ROOT) / "shaders" / shader_library_name(edition)
+
+
+def needs_shaders(library, edition="toe"):
+    """Whether an engine carries the native renderers (android/render): their shader-library loader
+    names its edition's file, so only such an engine asks for its assets/shaders folder."""
+    return shader_library_name(edition).encode() in Path(library).read_bytes()
+
+
+def stage_shaders(folder, editions=("toe",)):
+    """assets/shaders<suffix> of each edition: the shader library of its native renderers, which
+    tools/build_shaderlib.py --edition translated from its pinned H5_Game.exe; Assets.shaders copies
+    the engine's own folder by its index once per APK."""
+    for edition in editions:
+        library = shader_library(edition)
+        if not library.is_file():
+            raise SystemExit(f"{library} is missing: run tools/build_shaderlib.py --edition {edition}")
+        shaders = folder / ("shaders" + edition_spec(edition, ROOT)["assets_suffix"])
+        shaders.mkdir()
+        shutil.copy2(library, shaders / library.name)
+        write_index(shaders, [library.name])
 
 
 def stage_assets(folder):
@@ -215,6 +348,10 @@ def stage_assets(folder):
         intro = folder / ("overlay-intro" + suffix)
         intro.mkdir()
         shutil.copy2(ROOT / "config/video/intro_a1.xml", intro / ("intro.xml" if edition == "vanilla" else "intro_a1.xml"))
+    lifted_dirs = ["lifted" + edition_spec(edition, ROOT)["assets_suffix"] for edition in EDITION_IDS]
+    overlay_dirs = ["overlay" + edition_spec(edition, ROOT)["assets_suffix"] for edition in EDITION_IDS]
+    print("shared edition assets", share_identical_assets(folder, lifted_dirs),
+          share_identical_assets(folder, overlay_dirs))
     return receipts
 
 
@@ -233,6 +370,8 @@ def main():
     parser.add_argument("--skip-native", action="store_true")
     parser.add_argument("--global-regs", action="store_true", help="build_android.py upstream mode (see there)")
     parser.add_argument("--volatile-memory", action="store_true", help="build_android.py upstream mode (see there)")
+    parser.add_argument("--pgo-allow-mismatch", action="store_true",
+                        help="Allow outdated profile warnings in native builds")
     pgo = parser.add_mutually_exclusive_group()
     pgo.add_argument("--pgo-generate", action="store_true", help="package the instrumented arm64-pgogen library")
     pgo.add_argument("--pgo-use", metavar="PROFDATA", help="use this ToE profile; other engines use their own default profiles")
@@ -243,7 +382,8 @@ def main():
     parser.add_argument("--rt-check", action="store_true", help="Validate GLES render-thread ownership")
     parser.add_argument("--protocol-check", action="store_true", help="build_android.py validation build (see there)")
     parser.add_argument("--dxvk", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--no-dxvk", action="store_true", help="omit the optional DXVK/Turnip runtime")
+    parser.add_argument("--no-dxvk", "--no-vulkan-drivers", dest="no_dxvk", action="store_true",
+                        help="omit the Mesa Turnip and PanVK drivers of the Vulkan (Turnip) and Vulkan (PanVK) modes")
     parser.add_argument("--common-lib", dest="common_lib", action="store_true", default=None,
                         help="package the engines linked against libhomm5_common.so (build_android.py --common-lib)")
     parser.add_argument("--monolithic", dest="common_lib", action="store_false",
@@ -260,7 +400,7 @@ def main():
     for tool in (TOOLS / "aapt2.exe", TOOLS / "d8.bat", TOOLS / "zipalign.exe",
                  TOOLS / "apksigner.bat", ANDROID_JAR, JAVA_HOME / "bin/javac.exe"):
         if not tool.is_file():
-            parser.error(f"missing build tool: {tool}; check ANDROID_HOME and JAVA_HOME (the platform android-37.0 is needed)")
+            parser.error(f"missing build tool: {tool}; check ANDROID_HOME and JAVA_HOME (the platform android-37.2 is needed)")
     # Players update over this key's signature: it is never generated anew.
     keystore = ROOT / "build/android/debug.keystore"
     if not keystore.is_file():
@@ -290,17 +430,18 @@ def main():
                                                  ("--thinlto", "thinlto", args.thinlto),
                                                  ("--protocol-check", "check", args.protocol_check)) if on]
     pgo_flags = ["--pgo-use", args.pgo_use] if args.pgo_use is not None else ["--no-pgo"] if args.no_pgo else []
+    mismatch_flags = ["--pgo-allow-mismatch"] if args.pgo_allow_mismatch else []
     lto_flags = ["--thinlto-jobs", str(args.thinlto_jobs)] if args.thinlto_jobs is not None else []
     link_flags = ["--common-lib"] if args.common_lib else ["--monolithic"] if COMMON_LIB_DEFAULT else []
     if not args.skip_native:
         if args.common_lib:
             subprocess.run([sys.executable, str(ROOT / "tools/build_android.py"), "--common", "--shared", "--jobs", "12",
-                            *(flag for flag, _ in modes), *(["--no-pgo"] if args.no_pgo else []), *lto_flags], check=True)
+                            *(flag for flag, _ in modes), *(["--no-pgo"] if args.no_pgo else []), *lto_flags, *mismatch_flags], check=True)
         for edition in EDITION_IDS:
             edition_pgo_flags = pgo_flags if edition == "toe" or args.pgo_use is None else []
             subprocess.run([sys.executable, str(ROOT / "tools/build_android.py"), "--shared", "--jobs", "12", "--edition", edition,
                             *(flag for flag, _ in modes), *(["--rt-check"] if args.rt_check else []),
-                            *edition_pgo_flags, *lto_flags, *link_flags], check=True)
+                            *edition_pgo_flags, *lto_flags, *link_flags, *mismatch_flags], check=True)
     libraries, receipts = [], {}
     import common_lib
     for edition in EDITION_IDS:
@@ -322,13 +463,19 @@ def main():
             raise SystemExit(f"{common_lib.LIBRARY}: {failure}") from failure
         for edition in EDITION_IDS:
             receipts[edition]["common"] = {key: common[1][key] for key in ("library_sha256", "modules", "sources_sha256", "config_sha256")}
-    # The DXVK/Turnip runtime travels whenever android/port.json offers a Vulkan renderer; --no-dxvk
-    # leaves it out (the launcher then names the missing libraries of those modes).
-    vulkan_modes = any(mode.get("kind") in ("vulkan", "turnip") for mode in
+    # Mesa Turnip and PanVK travel whenever android/port.json offers their modes; --no-vulkan-drivers
+    # leaves them out (the launcher then names the missing libraries of those modes). DXVK is in no APK.
+    vulkan_modes = any(mode.get("kind") in ("turnip", "panvk") for mode in
                        (json.loads((ROOT / "android/port.json").read_text(encoding="utf-8")).get("renderers") or {}).get("modes", []))
-    dxvk_libraries, dxvk_licenses = dxvk_runtime() if (args.dxvk or vulkan_modes) and not args.no_dxvk else ([], [])
+    dxvk_libraries, dxvk_licenses = vulkan_drivers() if (args.dxvk or vulkan_modes) and not args.no_dxvk else ([], [])
     # The launcher's texture converter (android/texconv) is its own small library.
     subprocess.run([sys.executable, str(ROOT / "tools/build_texconv.py")], check=True)
+    # The native renderers' shaders of each engine with android/render (all three since 2026-11-22), from its
+    # own exe, translated again only when their inputs changed.
+    shaders = [edition for edition, library in zip(EDITION_IDS, libraries) if needs_shaders(library, edition)]
+    for edition in shaders:
+        subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "tools/build_shaderlib.py"), "--edition", edition],
+                       check=True)
     texconv = ROOT / "build/arm64-texconv/libtexconv.so"
     unpacker = build_unpacker()
     payloads = [compress_library(library) for library in libraries]
@@ -336,8 +483,8 @@ def main():
         # An engine row's sixth field: the libraries NativeLibrary.java installs beside it.
         payloads = [(packed, row.rstrip("\n") + " " + common_lib.LIBRARY + "\n") for packed, row in payloads]
         payloads.append(compress_library(common[0]))
-    # The DXVK/Turnip runtime: rows without dependencies, installed together by DxvkRuntime.java
-    # (files/dxvk) and, for the launcher's Turnip check, into the cache (LauncherHooks.checkLibraries).
+    # The Mesa drivers: rows without dependencies, installed as a set by VulkanDrivers.java
+    # (files/vulkan-drivers) and, for the launcher's driver check, into the cache (LauncherHooks.checkLibraries).
     payloads += [compress_library(library) for library in dxvk_libraries]
     OUT.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="apk-assets-", dir=OUT.parent) as temporary:
@@ -348,6 +495,8 @@ def main():
             raise SystemExit(f"Mandatory resource patches are incomplete: {failure}") from failure
         for edition, overlay in overlays.items():
             receipts[edition]["overlay"] = overlay
+        if shaders:
+            stage_shaders(staged, shaders)
         for license_file in dxvk_licenses:
             shutil.copy2(license_file, staged / "licenses" / license_file.name)
         (staged / "edition-patches.json").write_text(json.dumps(receipts, indent=2) + "\n", encoding="utf-8")
@@ -378,7 +527,7 @@ def main():
         "-A", assets, *compiled_resources, "-o", OUT / "base.apk")
     # Probe Vulkan support in the launcher's separate process before loading the game; with the
     # project's NDK (CLANG's), not whatever ANDROID_NDK_HOME names.
-    probe = port_launcher.build_probe(OUT / "probe", prepared["package"], ndk=CLANG.parents[5]) if prepared["probe"] else None
+    probe = port_launcher.build_probe(OUT / "probe", prepared["package"], ndk=CLANG.parents[5], api=26) if prepared["probe"] else None
     sources = sorted((ROOT / "android/app/src").rglob("*.java")) + [Path(p) for p in prepared["sources"]]
     run(JAVA_HOME / "bin/javac.exe", "--release", "8", "-encoding", "UTF-8", "-cp", ANDROID_JAR, "-d", OUT / "classes", *sources)
     classes = sorted((OUT / "classes").rglob("*.class"))

@@ -26,6 +26,9 @@
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#endif
 
 #define WIN_MAX_PATH 260
 
@@ -252,6 +255,39 @@ static char cache_root[1024];
 void void_files_set_cache(const char *dir) { snprintf(cache_root, sizeof cache_root, "%s", dir ? dir : ""); }
 const char *void_cache_dir(void) { return cache_root[0] ? cache_root : NULL; }
 
+#if defined(__ANDROID__)
+static void *(*mod_cache_attach)(int);
+static void (*mod_cache_close)(void *);
+static uint8_t *(*mod_cache_read)(void *, uint32_t, uint32_t, uint32_t);
+
+static int mod_cache_source(const char *path)
+{
+    size_t n = strlen(path);
+    if (n < 4 || !cacheable(path)) return 0;
+    const char *ext = path + n - 4;
+    return !strcasecmp(ext, ".pak") || !strcasecmp(ext, ".zip") || !strcasecmp(ext, ".h5u") ||
+           !strcasecmp(ext, ".h5m") || !strcasecmp(ext, ".h5c") || !strcasecmp(ext, ".h5p");
+}
+
+static void mod_cache_init(void)
+{
+    const char *path = getenv("HOMM5_MOD_CACHE_DIR");
+    if (!path || access(path, F_OK)) return;
+    void *library = dlopen("libtexconv.so", RTLD_NOW | RTLD_LOCAL);
+    if (!library) return;
+    int (*snapshot)(const char *, int64_t) = dlsym(library, "texconv_mod_snapshot");
+    mod_cache_attach = dlsym(library, "texconv_mod_attach");
+    mod_cache_close = dlsym(library, "texconv_mod_close");
+    mod_cache_read = dlsym(library, "texconv_mod_read");
+    const char *cutoff = getenv("HOMM5_MOD_CACHE_CUTOFF_MS");
+    if (!snapshot || !mod_cache_attach || !mod_cache_close || !mod_cache_read ||
+        !snapshot(path, cutoff ? strtoll(cutoff, NULL, 10) : 0)) {
+        mod_cache_attach = NULL;
+        dlclose(library);
+    }
+}
+#endif
+
 /* "[files] ..." counters for the hitch log. */
 void void_files_stats(uint64_t *hits, uint64_t *loads)
 {
@@ -306,6 +342,9 @@ int void_files_init(const char *game, const char *data)
         void_log("[void] game root %s is missing", game_root);
         return 0;
     }
+#if defined(__ANDROID__)
+    mod_cache_init();
+#endif
     return 1;
 }
 
@@ -837,6 +876,9 @@ typedef struct {
     size_t line_len;
     unsigned keep_times;
     struct timespec kept_times[2]; /* SetFileTime(-1) suppresses this handle's updates */
+#if defined(__ANDROID__)
+    void *mod_cache;
+#endif
 } file_t;
 
 static int file_restore_kept_times(file_t *f)
@@ -854,6 +896,9 @@ static void listing_forget_parent(const char *path, int subtree);
 static void file_destroy(void_object *o)
 {
     file_t *f = (file_t *)o->data;
+#if defined(__ANDROID__)
+    if (f->mod_cache) mod_cache_close(f->mod_cache);
+#endif
     if (f->fd >= 0 && !f->std_stream) {
         file_restore_kept_times(f);
         if (!(f->parkable && parked_put(f->host_path, f->fd))) close(f->fd);
@@ -882,6 +927,21 @@ static file_t *file_get(uint32_t h)
     void_object *o = void_handle_get(h, VOID_OBJ_FILE);
     return o ? (file_t *)o->data : NULL;
 }
+
+#if defined(__ANDROID__)
+int void_file_has_mod_textures(uint32_t handle)
+{
+    if (!mod_cache_attach) return 0;
+    file_t *f = file_get(handle);
+    return f && f->mod_cache;
+}
+
+uint8_t *void_file_mod_texture(uint32_t handle, uint32_t offset, uint32_t crc, uint32_t bytes)
+{
+    file_t *f = file_get(handle);
+    return f && f->mod_cache ? mod_cache_read(f->mod_cache, offset, crc, bytes) : NULL;
+}
+#endif
 
 int void_file_host_fd(uint32_t h)
 {
@@ -1001,6 +1061,9 @@ static uint32_t create_file(const char *path, uint32_t access, uint32_t disposit
     f->granted_access = access;
     f->is_dir = is_dir;
     f->parkable = user_read && !is_dir;
+#if defined(__ANDROID__)
+    if (mod_cache_attach && !write && !is_dir && mod_cache_source(host)) f->mod_cache = mod_cache_attach(fd);
+#endif
     if (flags & FILE_FLAG_DELETE_ON_CLOSE_) f->delete_on_close = 1;
     VLOG("[void] CreateFile(%s) -> %s handle %08X", path, host, h);
     free(host);
@@ -1072,6 +1135,12 @@ WINAPI_EXPORT(K32, ReadFile, 5)
        read uses its own descriptor (sharing the file position), so a CloseHandle
        from another thread meanwhile cannot free or reuse what it reads from. */
     int fd = f->fd, blocking = size >= 16384;
+#ifdef __ANDROID__
+    /* Archive lookups can block in shared storage even for a small header read. */
+    blocking |= size != 0 && f->mod_cache != NULL;
+#endif
+    void *dst = GPTR(buffer);
+    off_t offset = overlapped ? (off_t)MEM32(overlapped + 8) | ((off_t)MEM32(overlapped + 12) << 32) : 0;
     if (blocking) {
         fd = dup(f->fd);
         if (fd < 0) { fd = f->fd; blocking = 0; }
@@ -1079,13 +1148,12 @@ WINAPI_EXPORT(K32, ReadFile, 5)
     uint64_t start = void_perf_now_ns();
     if (blocking) void_blocking_begin();
     if (overlapped) {
-        off_t offset = (off_t)MEM32(overlapped + 8) | ((off_t)MEM32(overlapped + 12) << 32);
-        got = pread(fd, GPTR(buffer), size, offset);
+        got = pread(fd, dst, size, offset);
     } else {
         size_t total = 0;
         got = 0;
         while (total < size) {
-            ssize_t r = read(fd, (uint8_t *)GPTR(buffer) + total, size - total);
+            ssize_t r = read(fd, (uint8_t *)dst + total, size - total);
             if (r < 0) { if (errno == EINTR) continue; got = -1; break; }
             if (r == 0) break;
             total += (size_t)r;
@@ -1118,14 +1186,30 @@ WINAPI_EXPORT(K32, WriteFile, 5)
         return 1;
     }
     ssize_t put;
+    int fd = f->fd, blocking = 0;
+    /* As ReadFile: shared storage takes each write through FUSE, and a new day's 5 MB
+       autosave kept the machine (and FMOD's producer behind it) for tens of ms. A big
+       write lets the other threads run, on its own descriptor sharing the file position,
+       so a CloseHandle meanwhile cannot free or reuse what it writes to. */
+    blocking = size >= 16384;
+    if (blocking) {
+        fd = dup(f->fd);
+        if (fd < 0) { fd = f->fd; blocking = 0; }
+    }
+    if (blocking) void_blocking_begin();
     if (overlapped) {
         off_t offset = (off_t)MEM32(overlapped + 8) | ((off_t)MEM32(overlapped + 12) << 32);
-        put = pwrite(f->fd, GPTR(buffer), size, offset);
+        put = pwrite(fd, GPTR(buffer), size, offset);
     } else {
-        put = write(f->fd, GPTR(buffer), size);
+        put = write(fd, GPTR(buffer), size);
     }
     int e = errno;
-    if (file_restore_kept_times(f) && put >= 0) { put = -1; e = errno; }
+    if (blocking) {
+        void_blocking_end();
+        close(fd);
+        f = file_get(h);              /* closed meanwhile: the write itself still happened */
+    }
+    if (f && file_restore_kept_times(f) && put >= 0) { put = -1; e = errno; }
     if (put < 0) { void_set_last_error(void_errno_to_win32(e)); return 0; }
     if (written_out) MEM32(written_out) = (uint32_t)put;
     return 1;
@@ -2068,8 +2152,17 @@ WINAPI_EXPORT(K32, MapViewOfFile, 5)
     if (!va) va = void_vm_map_file(read_fd >= 0 ? read_fd : m->fd, offset, (uint32_t)size, writable, shared);
     if (read_fd >= 0) close(read_fd);
     void_perf_add(VOID_PERF_FILE_MAP, void_perf_now_ns() - start, size);
-    VLOG("[void] MapViewOfFile(%08X, off %llX, %llX) = %08X", ARG(0), (unsigned long long)offset,
-        (unsigned long long)size, va);
+    /* A verbose map load emits thousands of these lines. The log lives on
+     * shared storage too: writing it (or waiting for a diagnostic writer's
+     * log lock) can outlast the audio FIFO even though pread released the
+     * machine above. Snapshot the last guest argument before that wait. */
+    if (void_verbose) {
+        uint32_t handle = ARG(0);
+        void_blocking_begin();
+        void_log("[void] MapViewOfFile(%08X, off %llX, %llX) = %08X", handle, (unsigned long long)offset,
+            (unsigned long long)size, va);
+        void_blocking_end();
+    }
     return va;
 }
 

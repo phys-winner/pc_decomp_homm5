@@ -18,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "../../reference/astcenc/astcenc.h"
@@ -82,6 +83,35 @@ void set_totals(int64_t total, int64_t bytes)
 
 /* ----------------------------------------------------------------- files */
 
+unsigned file_error()
+{
+#ifdef _WIN32
+    return GetLastError();
+#else
+    return errno;
+#endif
+}
+
+#ifndef _WIN32
+std::string mod_stat_key(const struct stat &st)
+{
+    if (!S_ISREG(st.st_mode)) return {};
+    char key[TEXCONV_MOD_KEY_SIZE];
+    // Android FUSE can disagree on ctime nanoseconds across opens; each DDS still matches its ZIP CRC.
+    snprintf(key, sizeof key, "%u-%llx-%llx-%llx-%llx-%lx-%llx", TEXCONV_VERSION,
+             static_cast<unsigned long long>(st.st_dev), static_cast<unsigned long long>(st.st_ino),
+             static_cast<unsigned long long>(st.st_size), static_cast<unsigned long long>(st.st_mtim.tv_sec),
+             static_cast<unsigned long>(st.st_mtim.tv_nsec), static_cast<unsigned long long>(st.st_ctim.tv_sec));
+    return key;
+}
+
+std::string mod_fd_key(int fd)
+{
+    struct stat st;
+    return fstat(fd, &st) ? std::string() : mod_stat_key(st);
+}
+#endif
+
 struct File {
 #ifdef _WIN32
     HANDLE handle = INVALID_HANDLE_VALUE;
@@ -126,10 +156,12 @@ struct File {
             at.Offset = static_cast<DWORD>(offset);
             at.OffsetHigh = static_cast<DWORD>(offset >> 32);
             DWORD got = 0, want = size > 0x40000000u ? 0x40000000u : static_cast<DWORD>(size);
-            if (!ReadFile(handle, out, want, &got, &at) || !got) return false;
+            if (!ReadFile(handle, out, want, &got, &at)) return false;
+            if (!got) { SetLastError(ERROR_HANDLE_EOF); return false; }
 #else
             ssize_t got = ::pread(fd, out, size > 0x40000000u ? 0x40000000u : size, static_cast<off_t>(offset));
             if (got < 0 && errno == EINTR) continue;
+            if (!got) errno = 0;
             if (got <= 0) return false;
 #endif
             out += got;
@@ -157,15 +189,18 @@ struct File {
         return true;
     }
 
-    uint64_t size() const
+    bool length(uint64_t &size) const
     {
 #ifdef _WIN32
         LARGE_INTEGER value;
-        return GetFileSizeEx(handle, &value) ? static_cast<uint64_t>(value.QuadPart) : 0;
+        if (!GetFileSizeEx(handle, &value)) return false;
+        size = static_cast<uint64_t>(value.QuadPart);
 #else
         struct stat st;
-        return fstat(fd, &st) ? 0 : static_cast<uint64_t>(st.st_size);
+        if (fstat(fd, &st)) return false;
+        size = static_cast<uint64_t>(st.st_size);
 #endif
+        return true;
     }
 
     bool sync()
@@ -174,6 +209,24 @@ struct File {
         return FlushFileBuffers(handle) != 0;
 #else
         return fsync(fd) == 0;
+#endif
+    }
+
+    std::string mod_key() const
+    {
+#ifdef _WIN32
+        BY_HANDLE_FILE_INFORMATION st;
+        FILE_BASIC_INFO times;
+        if (!GetFileInformationByHandle(handle, &st) || (st.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            !GetFileInformationByHandleEx(handle, FileBasicInfo, &times, sizeof times)) return {};
+        char key[TEXCONV_MOD_KEY_SIZE];
+        snprintf(key, sizeof key, "%u-%lx-%08lx%08lx-%08lx%08lx-%llx-%llx", TEXCONV_VERSION, st.dwVolumeSerialNumber,
+                 st.nFileIndexHigh, st.nFileIndexLow, st.nFileSizeHigh, st.nFileSizeLow,
+                 static_cast<unsigned long long>(times.LastWriteTime.QuadPart),
+                 static_cast<unsigned long long>(times.ChangeTime.QuadPart));
+        return key;
+#else
+        return mod_fd_key(fd);
 #endif
     }
 
@@ -244,26 +297,32 @@ bool ends_with(const std::string &text, const char *suffix)
 
 /* *.pak in a directory, in name order (the order Win32 FindFirstFile lists an
  * NTFS directory, which breaks ties between equally dated entries). */
-std::vector<std::string> paks_in(const std::string &dir)
+bool paks_in(const std::string &dir, std::vector<std::string> &names)
 {
-    std::vector<std::string> names;
 #ifdef _WIN32
     WIN32_FIND_DATAA found;
     HANDLE find = FindFirstFileA((dir + "\\*.pak").c_str(), &found);
-    if (find != INVALID_HANDLE_VALUE) {
-        do if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(found.cFileName);
-        while (FindNextFileA(find, &found));
-        FindClose(find);
-    }
+    if (find == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    do if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(found.cFileName);
+    while (FindNextFileA(find, &found));
+    DWORD error = GetLastError();
+    FindClose(find);
+    if (error != ERROR_NO_MORE_FILES) { SetLastError(error); return false; }
 #else
-    if (DIR *d = opendir(dir.c_str())) {
-        while (struct dirent *e = readdir(d))
-            if (ends_with(e->d_name, ".pak")) names.push_back(e->d_name);
-        closedir(d);
+    DIR *d = opendir(dir.c_str());
+    if (!d) return false;
+    while (true) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) break;
+        if (e->d_type != DT_DIR && ends_with(e->d_name, ".pak")) names.push_back(e->d_name);
     }
+    int error = errno;
+    closedir(d);
+    if (error) { errno = error; return false; }
 #endif
     std::sort(names.begin(), names.end(), [](const std::string &a, const std::string &b) { return lower(a) < lower(b); });
-    return names;
+    return true;
 }
 
 uint16_t le16(const uint8_t *p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
@@ -286,44 +345,64 @@ struct ZipEntry {
 };
 
 struct Zip {
-    std::string path;
+    std::string path, error;
     File file;
     uint64_t size = 0, cd_offset = 0, cd_size = 0;
     std::vector<uint8_t> central;
     std::vector<ZipEntry> entries;
     int priority = 0;
+    bool game_archive = true;
+
+    bool invalid(const char *format, ...)
+    {
+        char detail[192];
+        va_list args;
+        va_start(args, format);
+        vsnprintf(detail, sizeof detail, format, args);
+        va_end(args);
+        error = detail;
+        return false;
+    }
 
     bool open(const std::string &where)
     {
         path = where;
-        if (!file.open_read(path)) return false;
-        size = file.size();
-        if (size < 22) return false;
+        if (!file.open_read(path)) return invalid("open failed (OS error %u)", file_error());
+        if (!file.length(size)) return invalid("cannot determine size (OS error %u)", file_error());
+        if (size < 22) return invalid("file is too short (%llu bytes)", static_cast<unsigned long long>(size));
         size_t tail = static_cast<size_t>(std::min<uint64_t>(size, 65557));
         std::vector<uint8_t> end(tail);
-        if (!file.read_at(end.data(), tail, size - tail)) return false;
+        if (!file.read_at(end.data(), tail, size - tail))
+            return invalid("cannot read ZIP trailer at %llu (OS error %u)", static_cast<unsigned long long>(size - tail), file_error());
         size_t at = tail - 22 + 1;
-        while (at-- > 0) if (le32(&end[at]) == 0x06054B50u) break;
-        if (at == SIZE_MAX) return false;
+        while (at-- > 0)
+            if (le32(&end[at]) == 0x06054B50u && at + 22 + le16(&end[at + 20]) == tail) break;
+        if (at == SIZE_MAX) return invalid("ZIP end record is missing (%llu bytes)", static_cast<unsigned long long>(size));
         cd_size = le32(&end[at + 12]);
         cd_offset = le32(&end[at + 16]);
-        uint32_t count16 = le16(&end[at + 10]);
+        uint64_t cd_end = size - tail + at;
         /* Zip64, if present; H5's own archives wrap the 16-bit count instead. */
         if (at >= 20 && le32(&end[at - 20]) == 0x07064B50u) {
             uint64_t record = le64(&end[at - 20 + 8]);
             uint8_t z[56];
-            if (file.read_at(z, sizeof z, record) && le32(z) == 0x06064B50u) {
-                cd_size = le64(z + 40);
-                cd_offset = le64(z + 48);
-            }
+            if (record > cd_end - 20 || cd_end - 20 - record < sizeof z ||
+                !file.read_at(z, sizeof z, record) || le32(z) != 0x06064B50u)
+                return invalid("invalid Zip64 end record at %llu", static_cast<unsigned long long>(record));
+            cd_size = le64(z + 40);
+            cd_offset = le64(z + 48);
+            cd_end = record;
         }
-        (void)count16;
-        if (cd_offset + cd_size > size || cd_size > (512u << 20)) return false;
+        if (cd_offset > cd_end || cd_size > cd_end - cd_offset || cd_size > (512u << 20))
+            return invalid("invalid ZIP directory (offset %llu, length %llu, file %llu bytes)",
+                           static_cast<unsigned long long>(cd_offset), static_cast<unsigned long long>(cd_size),
+                           static_cast<unsigned long long>(size));
         central.resize(static_cast<size_t>(cd_size));
-        if (cd_size && !file.read_at(central.data(), central.size(), cd_offset)) return false;
-        for (size_t p = 0; p + 46 <= central.size();) {
+        if (cd_size && !file.read_at(central.data(), central.size(), cd_offset))
+            return invalid("cannot read ZIP directory at %llu (OS error %u)", static_cast<unsigned long long>(cd_offset), file_error());
+        for (size_t p = 0; p < central.size();) {
             const uint8_t *r = &central[p];
-            if (le32(r) != 0x02014B50u) break;
+            if (central.size() - p < 46 || le32(r) != 0x02014B50u)
+                return invalid("invalid ZIP directory entry at %llu", static_cast<unsigned long long>(cd_offset + p));
             ZipEntry e;
             e.flags = le16(r + 8);
             e.method = le16(r + 10);
@@ -335,7 +414,8 @@ struct Zip {
             uint16_t name = le16(r + 28), extra = le16(r + 30), comment = le16(r + 32);
             e.lho = le32(r + 42);
             size_t record = 46u + name + extra + comment;
-            if (p + record > central.size()) return false;
+            if (record > central.size() - p)
+                return invalid("truncated ZIP directory entry at %llu", static_cast<unsigned long long>(cd_offset + p));
             e.name.assign(reinterpret_cast<const char *>(r + 46), name);
             const uint8_t *x = r + 46 + name, *xe = x + extra;
             while (x + 4 <= xe) {
@@ -361,22 +441,24 @@ struct Zip {
     bool data_offset(const ZipEntry &e, uint64_t &offset) const
     {
         uint8_t local[30];
-        if (!file.read_at(local, sizeof local, e.lho) || le32(local) != 0x04034B50u) return false;
+        if (e.lho > cd_offset || cd_offset - e.lho < sizeof local ||
+            !file.read_at(local, sizeof local, e.lho) || le32(local) != 0x04034B50u) return false;
         offset = e.lho + 30 + le16(local + 26) + le16(local + 28);
-        return offset + e.csize <= size;
+        return offset <= cd_offset && e.csize <= cd_offset - offset;
     }
 
     /* The entry's bytes, at most `limit` of them (inflating only that far). */
     bool read(const ZipEntry &e, std::vector<uint8_t> &out, uint64_t limit = UINT64_MAX) const
     {
         uint64_t offset;
-        if (!data_offset(e, offset)) return false;
+        if ((e.flags & 1u) || !data_offset(e, offset)) return false;
         uint64_t want = std::min(e.usize, limit);
         if (e.method == 0) {
+            if (e.csize != e.usize) return false;
             out.resize(static_cast<size_t>(want));
             return !want || file.read_at(out.data(), out.size(), offset);
         }
-        if (e.method != 8) return false;
+        if (e.method != 8 || want > UINT32_MAX) return false;
         out.resize(static_cast<size_t>(want));
         z_stream z{};
         if (inflateInit2(&z, -15) != Z_OK) return false;
@@ -774,7 +856,7 @@ const char *output_name(const std::string &directory)
 
 /* Native secondary-bank mount order and per-archive priority, from 1.6
  * AF03F0 and 2.1 7B09B0. Those banks do not enumerate arbitrary *.pak files. */
-std::vector<std::pair<std::string, int>> mounted_paks(const std::string &directory)
+std::vector<std::pair<std::string, int>> mounted_paks(const std::string &directory, const std::vector<std::string> &names)
 {
     static const std::pair<const char *, int> datals[] = {
         {"p5-texts.pak", -1}, {"p5-data.pak", 1}, {"p6-texts.pak", -1}, {"p6-data.pak", 2},
@@ -785,7 +867,6 @@ std::vector<std::pair<std::string, int>> mounted_paks(const std::string &directo
         {"a1-texts.pak", 2}, {"a1-sound.pak", 2}, {"a1-data.pak", 2}, {"a1p1-data.pak", 3},
         {"a1p1-texts.pak", -1}, {"a1p1-sound.pak", 3}};
     std::vector<std::pair<std::string, int>> result;
-    std::vector<std::string> names = paks_in(directory);
     std::string bank = bank_name(directory);
     if (bank == "data") {
         for (const std::string &name : names)
@@ -800,6 +881,16 @@ std::vector<std::pair<std::string, int>> mounted_paks(const std::string &directo
         else if (bank == "dataa1") append(dataa1);
     }
     return result;
+}
+
+/* Only the shipped archives in the common data bank may be rewritten. */
+bool game_data_pak(const std::string &name)
+{
+    static const char *const installed[] = {"data.pak", "sound.pak", "soundsfx.pak", "texts.pak", "gemaps.pak",
+        "a2p1-data.pak", "a2p1-texts.pak", "p0-data.pak", "p0-sound.pak", "p1-data.pak", "p2-data.pak",
+        "p3c-data.pak", "p3c-texts.pak"};
+    std::string key = lower(name);
+    return std::find(std::begin(installed), std::end(installed), key) != std::end(installed);
 }
 
 /* Native ZIP hash/equality use a shared byte-normalization table. */
@@ -818,12 +909,21 @@ std::string key_of(const std::string &name)
 bool take_inventory(const std::string &data_dir, Inventory &inv, bool sources)
 {
     inv.data_dir = data_dir;
+    std::vector<std::string> names;
+    if (!paks_in(data_dir, names)) { fail("Cannot list the texture archive folder (OS error %u)", file_error()); return false; }
+    const bool common = bank_name(data_dir) == "data";
+    const bool toe = common && std::any_of(names.begin(), names.end(), [](const std::string &name) {
+        return lower(name) == "a2p1-data.pak";
+    });
     struct Winner { size_t pak, entry; uint32_t time; int priority; };
     std::map<std::string, Winner> winners;
-    for (const auto &[name, priority] : mounted_paks(inv.data_dir)) {
+    for (const auto &[name, priority] : mounted_paks(inv.data_dir, names)) {
         auto zip = std::make_unique<Zip>();
-        if (!zip->open(join(inv.data_dir, name))) { fail("Cannot read the archive %s", name.c_str()); return false; }
+        if (!zip->open(join(inv.data_dir, name))) {
+            fail("Cannot read the archive %s: %s", name.c_str(), zip->error.c_str()); return false;
+        }
         zip->priority = priority;
+        zip->game_archive = !common || game_data_pak(name);
         size_t index = inv.paks.size();
         for (size_t i = 0; i < zip->entries.size(); ++i) {
             const ZipEntry &e = zip->entries[i];
@@ -844,6 +944,7 @@ bool take_inventory(const std::string &data_dir, Inventory &inv, bool sources)
         if (cancelled) return false;
         const Zip &zip = *inv.paks[w.pak];
         const ZipEntry &e = zip.entries[w.entry];
+        if (toe && !zip.game_archive) continue;  // ToE converts mod archives independently.
         if (e.usize < 128 || !zip.read(e, head, 128)) continue;
         Source s{w.pak, w.entry, {}, 0};
         if (!parse_dds(head.data(), head.size(), s.dds) || !is_dxt(s.dds.fourcc)) continue;
@@ -948,7 +1049,8 @@ bool read_manifest(const std::string &data_dir, Manifest &m)
 {
     File in;
     if (!in.open_read(join(data_dir, MANIFEST))) return false;
-    uint64_t size = in.size();
+    uint64_t size;
+    if (!in.length(size)) return false;
     if (!size || size > (64u << 20)) return false;
     std::string text(static_cast<size_t>(size), '\0');
     if (!in.read_at(&text[0], text.size(), 0)) return false;
@@ -1112,6 +1214,26 @@ bool write_central(File &out, uint64_t position, const std::vector<Written> &wri
     put16(end, 0);
     return out.write(central.data(), central.size()) && out.write(end.data(), end.size());
 }
+
+/* A stored ZIP indexed by the identity of the entry the engine already selected. */
+constexpr const char *MOD_SUFFIX = ".h5tc";
+
+std::string mod_entry(uint32_t offset, uint32_t crc, uint32_t bytes)
+{
+    char key[25];
+    snprintf(key, sizeof key, "%08x%08x%08x", offset, crc, bytes);
+    return key;
+}
+
+struct ModCache {
+    Zip zip;
+    std::map<std::string, size_t> entries;
+};
+
+#ifdef __ANDROID__
+std::string mod_cache_dir;
+std::unordered_set<std::string> mod_snapshot;
+#endif
 
 /* ------------------------------------------------------------ conversion */
 
@@ -1330,7 +1452,8 @@ int remove_originals(const std::string &data_dir)
     if (!read_manifest(inv.data_dir, manifest) || !exists(join(inv.data_dir, output_name(inv.data_dir))))
         return fail("There is no texture conversion to keep");
     Zip converted;
-    if (!converted.open(join(inv.data_dir, output_name(inv.data_dir)))) return fail("The converted archive cannot be read");
+    if (!converted.open(join(inv.data_dir, output_name(inv.data_dir))))
+        return fail("Cannot read the archive %s: %s", output_name(inv.data_dir), converted.error.c_str());
     if (!verify_conversion(converted, manifest, true)) {
         if (cancelled) { set_state(TEXCONV_CANCELLED); return -1; }
         return fail("The converted archive does not match its manifest or checksum");
@@ -1374,7 +1497,7 @@ int remove_originals(const std::string &data_dir)
     int64_t total = 0, freed = 0;
     for (auto &zip : inv.paks) {
         std::vector<bool> drop(zip->entries.size(), false);
-        for (size_t i = 0; i < zip->entries.size(); ++i) {
+        for (size_t i = 0; zip->game_archive && i < zip->entries.size(); ++i) {
             const ZipEntry &entry = zip->entries[i];
             std::string key = key_of(entry.name);
             auto found = replaced.find(key);
@@ -1402,6 +1525,7 @@ int remove_originals(const std::string &data_dir)
     for (size_t p = 0; p < inv.paks.size(); ++p)
         if (std::find(drops[p].begin(), drops[p].end(), true) != drops[p].end())
             largest = std::max<int64_t>(largest, static_cast<int64_t>(inv.paks[p]->size));
+    if (!freed) { set_state(TEXCONV_DONE); return 0; }
     if (space >= 0 && space < largest + (64 << 20))
         return fail("Not enough free space to rewrite the archives: %lld MB needed, %lld MB free",
                     static_cast<long long>((largest + (64 << 20)) >> 20), static_cast<long long>(space >> 20));
@@ -1426,7 +1550,6 @@ int remove_originals(const std::string &data_dir)
         }
         ++done_textures;
     }
-    (void)freed;
     set_state(TEXCONV_DONE);
     return 0;
 }
@@ -1455,7 +1578,8 @@ static int scan_bank(const std::string &data_dir, texconv_status *out)
         return fail("Incomplete texture conversion in %s", inv.data_dir.c_str());
     if (manifest && archive) {
         Zip converted;
-        if (!converted.open(output) || !verify_conversion(converted, m, false))
+        if (!converted.open(output)) return fail("Cannot read the archive %s: %s", output_name(data_dir), converted.error.c_str());
+        if (!verify_conversion(converted, m, false))
             return fail("The converted archive does not match its manifest");
         out->converted_format = m.format;
         out->converted_textures = m.textures;
@@ -1465,7 +1589,8 @@ static int scan_bank(const std::string &data_dir, texconv_status *out)
         for (const std::string &p : m.paths) names[key_of(p)] = true;
         for (const Source &s : inv.sources) {
             const ZipEntry &e = inv.paks[s.pak]->entries[s.entry];
-            if (names.count(key_of(e.name))) out->removable_bytes += static_cast<int64_t>(e.csize);
+            if (inv.paks[s.pak]->game_archive && names.count(key_of(e.name)))
+                out->removable_bytes += static_cast<int64_t>(e.csize);
         }
     }
     set_state(TEXCONV_DONE);
@@ -1536,6 +1661,156 @@ extern "C" int texconv_remove_converted_bank(const char *game_dir, const char *b
 }
 
 extern "C" void texconv_cancel(void) { cancelled = true; }
+
+extern "C" int texconv_mod_key(const char *source, int extra_data_pak, char key[TEXCONV_MOD_KEY_SIZE])
+{
+    if (extra_data_pak) {
+        std::string path = source;
+        std::string name = lower(path.substr(path.find_last_of("/\\") + 1));
+        if (game_data_pak(name) || name == OUTPUT || name == LEGACY_OUTPUT) return -1;
+    }
+    // Android's shared-storage path and its opened descriptor can report different metadata.
+    File file;
+    if (!file.open_read(source)) return -1;
+    std::string id = file.mod_key();
+    if (id.empty()) return -1;
+    memcpy(key, id.c_str(), id.size() + 1);
+    return 0;
+}
+
+extern "C" void texconv_mod_begin(void) { cancelled = false; }
+
+extern "C" int texconv_convert_mod(const char *source, const char *cache_dir, const char *key)
+{
+    begin(TEXCONV_SCANNING, 0, 0);
+    Zip zip;
+    std::string name = source;
+    name.erase(0, name.find_last_of("/\\") + 1);
+    if (!zip.open(source)) return fail("Cannot read the archive %s: %s", name.c_str(), zip.error.c_str());
+    std::string id = zip.file.mod_key();
+    if (id.empty() || id != key) return fail("The mod archive changed before conversion: %s", name.c_str());
+    std::vector<const ZipEntry *> candidates;
+    std::vector<uint8_t> header;
+    int64_t estimate = 0;
+    for (const ZipEntry &entry : zip.entries) {
+        if (cancelled) { set_state(TEXCONV_CANCELLED); return -1; }
+        if (entry.directory || entry.usize < 128 || !ends_with(entry.name, ".dds")) continue;
+        if (!zip.read(entry, header, 128))
+            return fail("Cannot read the archive %s: DDS entry at offset %llu", name.c_str(),
+                        static_cast<unsigned long long>(entry.lho));
+        Dds dds;
+        if (!parse_dds(header.data(), header.size(), dds) || !is_dxt(dds.fourcc)) continue;
+        uint64_t payload = dxt_payload(dds);
+        if (128 + payload > entry.usize)
+            return fail("Cannot read the archive %s: truncated DDS at offset %llu", name.c_str(),
+                        static_cast<unsigned long long>(entry.lho));
+        // shortcut: very large textures stay on the game's path until the encoder streams levels.
+        if (entry.lho > UINT32_MAX || entry.usize > (64u << 20) ||
+            static_cast<uint64_t>(dds.width) * dds.height * dds.faces * 4 > (128u << 20)) continue;
+        candidates.push_back(&entry);
+        estimate += static_cast<int64_t>(entry.usize);
+    }
+    std::string output = join(cache_dir, id + MOD_SUFFIX), temporary = output + ".tmp";
+    File out;
+    if (!out.create(temporary)) return fail("Cannot create the mod texture cache (OS error %u)", file_error());
+    set_totals(static_cast<int64_t>(candidates.size()), estimate);
+    set_state(TEXCONV_CONVERTING);
+    std::vector<Written> written;
+    std::vector<uint8_t> original, converted;
+    uint64_t position = 0;
+    int result = 0;
+    for (const ZipEntry *entry : candidates) {
+        if (cancelled) break;
+        if (!zip.read(*entry, original) || texture_crc(original) != entry->crc) {
+            result = fail("Cannot read the archive %s: DDS checksum at offset %llu", name.c_str(),
+                          static_cast<unsigned long long>(entry->lho));
+            break;
+        }
+        std::string why;
+        int encoded = convert_dds(original.data(), original.size(), TEXCONV_ETC2, converted, why);
+        if (encoded < 0) { result = fail("%s: %s", name.c_str(), why.c_str()); break; }
+        if (encoded > 0 && !cancelled) {
+            converted.insert(converted.end(), original.begin() + static_cast<ptrdiff_t>(converted.size()), original.end());
+            std::string entry_key = mod_entry(static_cast<uint32_t>(entry->lho), entry->crc, static_cast<uint32_t>(entry->usize));
+            if (!write_local(out, position, entry_key, entry->dostime, converted, written)) {
+                result = fail("Cannot write the mod texture cache (storage full or archive too large)");
+                break;
+            }
+        }
+        ++done_textures;
+        done_bytes += static_cast<int64_t>(entry->usize);
+    }
+    if (!result && !cancelled) {
+        set_state(TEXCONV_FINISHING);
+        if (!write_central(out, position, written) || !out.sync() || !out.close())
+            result = fail("Cannot finish the mod texture cache (storage full?)");
+        char current[TEXCONV_MOD_KEY_SIZE];
+        if (!result && (texconv_mod_key(source, 0, current) || id != current))
+            result = fail("The mod archive changed during conversion: %s", name.c_str());
+        if (!result && !cancelled && !replace_file(temporary, output))
+            result = fail("Cannot publish the mod texture cache (OS error %u)", file_error());
+    }
+    if (result || cancelled) {
+        out.close();
+        remove_file(temporary);
+        if (cancelled) set_state(TEXCONV_CANCELLED);
+        return -1;
+    }
+    set_state(TEXCONV_DONE);
+    return 0;
+}
+
+extern "C" void *texconv_mod_open(const char *path)
+{
+    auto cache = std::make_unique<ModCache>();
+    if (!cache->zip.open(path) || cache->zip.entries.empty()) return nullptr;
+    for (size_t i = 0; i < cache->zip.entries.size(); ++i)
+        cache->entries.emplace(cache->zip.entries[i].name, i);
+    return cache.release();
+}
+
+#ifdef __ANDROID__
+extern "C" int texconv_mod_snapshot(const char *cache_dir, int64_t cutoff_ms)
+{
+    DIR *dir = opendir(cache_dir);
+    if (!dir) return 0;
+    while (struct dirent *entry = readdir(dir)) {
+        if (!ends_with(entry->d_name, MOD_SUFFIX)) continue;
+        struct stat st;
+        if (!fstatat(dirfd(dir), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode) &&
+            (!cutoff_ms || st.st_ctim.tv_sec * 1000LL + st.st_ctim.tv_nsec / 1000000 < cutoff_ms))
+            mod_snapshot.insert(entry->d_name);
+    }
+    closedir(dir);
+    mod_cache_dir = cache_dir;
+    return !mod_snapshot.empty();
+}
+
+extern "C" void *texconv_mod_attach(int source_fd)
+{
+    std::string key = mod_fd_key(source_fd);
+    if (key.empty() || !mod_snapshot.count(key + MOD_SUFFIX)) return nullptr;
+    return texconv_mod_open(join(mod_cache_dir, key + MOD_SUFFIX).c_str());
+}
+#endif
+
+extern "C" void texconv_mod_close(void *cache) { delete static_cast<ModCache *>(cache); }
+
+extern "C" uint8_t *texconv_mod_read(void *opaque, uint32_t offset, uint32_t crc, uint32_t bytes)
+{
+    if (!opaque || bytes < 128 || bytes > (64u << 20)) return nullptr;
+    auto *cache = static_cast<ModCache *>(opaque);
+    auto found = cache->entries.find(mod_entry(offset, crc, bytes));
+    if (found == cache->entries.end()) return nullptr;
+    const ZipEntry &entry = cache->zip.entries[found->second];
+    uint64_t at;
+    if (entry.usize != bytes || entry.csize != bytes || entry.method || !cache->zip.data_offset(entry, at)) return nullptr;
+    auto *dds = static_cast<uint8_t *>(malloc(bytes));
+    if (dds && cache->zip.file.read_at(dds, bytes, at) && le32(dds + 36) == TEXCONV_MARKER &&
+        le32(dds + 40) == TEXCONV_VERSION && crc32(0L, dds, bytes) == entry.crc) return dds;
+    free(dds);
+    return nullptr;
+}
 
 extern "C" void texconv_get_progress(texconv_progress *out)
 {

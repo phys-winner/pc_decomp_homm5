@@ -962,8 +962,9 @@ void d3d_buffer_flush(d3d_buffer *b)
          * queued draws read, so write without waiting for the GPU. A plain
          * glBufferSubData into a buffer in flight makes Mali copy the whole
          * buffer or stall (map: CPU-skinned segments appended draw by draw). */
+        /* No GL_MAP_INVALIDATE_RANGE_BIT: with it Qualcomm's driver garbles bytes outside the range that queued draws still read (The Sims 2, Adreno 650/735, 2026-11-22; wiki note 23). */
         void *dst = glMapBufferRange(target, b->dirty_lo, length,
-            GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+            GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
         if (dst) {
             memcpy(dst, src, length);
             glUnmapBuffer(target);

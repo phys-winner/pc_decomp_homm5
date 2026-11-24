@@ -7,6 +7,9 @@
 #include "native_mode.h"
 #include "zlib_deflate_native.h"
 
+/* Native deflate calls with at least this much input run with the guest machine released (ToE). */
+#define DEFLATE_RELEASE_BYTES 32768u
+
 enum { BACK_INIT = 0x15004540u, BACK_RUN = 0x15004620u, BACK_END = 0x150054D0u,
        GUEST_ZALLOC = 0x150091C0u, GUEST_ZFREE = 0x150091E0u };
 typedef struct back_stream {
@@ -302,7 +305,15 @@ static void native_deflate_run(void)
             h5z_io io = {next_in ? (const uint8_t *)GPTR(next_in) : NULL, avail_in, in0,
                          next_out ? (uint8_t *)GPTR(next_out) : NULL, avail_out, out0,
                          MEM32(guest + 48), (int32_t)MEM32(guest + 44), -1};
+            /* A save's big chunks (1.5 MB in 14 calls, 56 ms, at a new day's autosave on the test tablet)
+             * held the machine and kept FMOD's producer out for 75 ms. The engine touches only
+             * this stream's state and the guest buffers checked above, so a big call runs with
+             * the machine released, as the lifted deflate offered it at its loops; the many tiny
+             * calls (about 180 bytes each) keep it, a hand-over would cost more than they do. */
+            const int release = avail_in >= DEFLATE_RELEASE_BYTES;
+            if (release) void_blocking_begin();
             result = h5z_deflate(s->native, &io, flush);
+            if (release) void_blocking_end();
             MEM32(guest) = io.next_in ? GVA(io.next_in) : 0;
             MEM32(guest + 4) = io.avail_in;
             MEM32(guest + 8) = io.total_in;

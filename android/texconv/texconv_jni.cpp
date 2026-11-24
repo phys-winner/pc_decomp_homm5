@@ -84,6 +84,21 @@ JNIEXPORT jint JNICALL Java_org_homm5_port_Textures_nativeRemoveConvertedBank(JN
 
 JNIEXPORT void JNICALL Java_org_homm5_port_Textures_nativeCancel(JNIEnv *, jclass) { texconv_cancel(); }
 
+JNIEXPORT jstring JNICALL Java_org_homm5_port_Textures_nativeModKey(JNIEnv *env, jclass, jstring source, jboolean extraPak)
+{
+    Utf path(env, source);
+    char key[TEXCONV_MOD_KEY_SIZE];
+    return path.chars && !texconv_mod_key(path.chars, extraPak, key) ? env->NewStringUTF(key) : nullptr;
+}
+
+JNIEXPORT void JNICALL Java_org_homm5_port_Textures_nativeModBegin(JNIEnv *, jclass) { texconv_mod_begin(); }
+
+JNIEXPORT jint JNICALL Java_org_homm5_port_Textures_nativeConvertMod(JNIEnv *env, jclass, jstring source, jstring cache, jstring key)
+{
+    Utf path(env, source), dir(env, cache), id(env, key);
+    return path.chars && dir.chars && id.chars ? texconv_convert_mod(path.chars, dir.chars, id.chars) : -1;
+}
+
 /* {state, done, total, bytesDone, bytesTotal} */
 JNIEXPORT jlongArray JNICALL Java_org_homm5_port_Textures_nativeProgress(JNIEnv *env, jclass)
 {
