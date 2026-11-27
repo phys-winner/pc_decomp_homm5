@@ -5,7 +5,8 @@
     "army": [
       "android/host/touch_engine.c",
       "android/app/src/org/homm5/port/GameActivity.java",
-      "android/app/src/org/homm5/port/ArmyActions.java"
+      "android/app/src/org/homm5/port/ArmyActions.java",
+      "android/app/src/org/homm5/port/StylusInput.java"
     ],
     "touch": [
       "android/host/touch_engine.c",
@@ -150,7 +151,7 @@
     ]
   },
   "sources": {
-    "android/app/src/org/homm5/port/GameActivity.java": "4116995a98c20dbf3dc0fecdd7622349e984df77aca58f386676d6505670a8f2",
+    "android/app/src/org/homm5/port/GameActivity.java": "ee590f933897c941b02e4132dbe05fd66b10cc865d5227268233e3c6aa3ee597",
     "android/app/src/org/homm5/port/Games.java": "674f3c52841ac69a4ac2a42144a9ddd7f7eeab81b8dacdba4f748143b3526fd8",
     "android/app/src/org/homm5/port/LauncherHooks.java": "28b9b5f2a6c4a9cb0c4009fad9f231863b92e649bdb1c32f2cc760be5b59f515",
     "android/app/src/org/homm5/port/Textures.java": "42f0f0e08a5e7e66295d2a4e26a16ed4b945d93d47b837e3ad5c7efb118b1130",
@@ -252,7 +253,8 @@
     "android/render/h5r_pool.c": "bf8b2996463a017ffebba857978fd4fa6ac24546a6ea8a7063aad2544f30aad5",
     "android/render/h5r_shaderlib.c": "242470a164a6921cd6d2eb57ec8235774176172ef7b37be0da43cbf7be06ee48",
     "android/host/port_adpf.h": "fdd6218fbba847046fbe6909adf2478e082d0fc48593784985dee7fd01945a69",
-    "android/host/audio_native.c": "af1a5a4c4ac82c7a07379a70e8926acb366c32e28b957a2da13eca66a176ca05"
+    "android/host/audio_native.c": "af1a5a4c4ac82c7a07379a70e8926acb366c32e28b957a2da13eca66a176ca05",
+    "android/app/src/org/homm5/port/StylusInput.java": "ba53f9930d33adb2d9378bd8107371b6b7cb17b48e6a1f34f540d13e9b528762"
   },
   "addresses": {
     "008790B0": "008790B0",

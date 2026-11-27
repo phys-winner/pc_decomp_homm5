@@ -109,6 +109,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private final Map<Integer, Runnable> keyReleases = new HashMap<>();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private TouchLayer touch;
+    private StylusInput stylus;
     private TroopZones troopZones;
     private CombatOverlay combatOverlay;
     private ArmyActions armyActions;
@@ -249,12 +250,12 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     finishLaunchDimming("warning");
-                    startupDialog = new android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                    showStartupDialog(new android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
                         .setMessage(String.format(text(T_UNSUPPORTED_ORIGINAL), e.path,
                             Games.title(gameEdition()), Games.version(gameEdition())))
                         .setPositiveButton(text(T_LAUNCH_ANYWAY), (dialog, which) -> startLibrary(true))
                         .setNegativeButton(text(T_CANCEL), (dialog, which) -> toLauncher())
-                        .setOnCancelListener(dialog -> toLauncher()).show();
+                        .setOnCancelListener(dialog -> toLauncher()));
                 });
             } catch (java.io.IOException | UnsatisfiedLinkError e) {
                 android.util.Log.e("HeroesV", "native library: " + e);
@@ -263,9 +264,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                     finishLaunchDimming("failure");
                     String reason = String.valueOf(e.getMessage() != null ? e.getMessage() : e);
                     if (launch != null) launch.failed(reason);
-                    startupDialog = new android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                    showStartupDialog(new android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
                         .setMessage(reason).setPositiveButton(android.R.string.ok, (dialog, which) -> toLauncher())
-                        .setOnCancelListener(dialog -> toLauncher()).show();
+                        .setOnCancelListener(dialog -> toLauncher()));
                 });
             }
         }, "native-library").start();
@@ -407,6 +408,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         surface.getHolder().addCallback(this);
         game.addView(surface, new FrameLayout.LayoutParams(-1, -1));
         touch = new TouchLayer(this);
+        stylus = StylusInput.attach(touch, new StylusBridge());
         // The transparent input view keeps keyboard focus without a framework border over the game.
         touch.setDefaultFocusHighlightEnabled(false);
         game.addView(touch, new FrameLayout.LayoutParams(-1, -1));
@@ -649,8 +651,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             activity.requestHighRefresh();
         });
         if (which == 0) activity.runOnUiThread(() -> {
-            if (currentActivity.get() == activity && activity.combatOverlay != null)
-                activity.combatOverlay.setUiScale(value);
+            if (currentActivity.get() != activity) return;
+            if (activity.combatOverlay != null) activity.combatOverlay.setUiScale(value);
         });
     }
 
@@ -1421,12 +1423,16 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        // Stylus hover is not a mouse. The view listener moves the cursor and the side button.
+        if (StylusInput.hasStylus(event)) return super.dispatchGenericMotionEvent(event);
         return hasWindowFocus() && hardware != null && hardware.motion(event) || super.dispatchGenericMotionEvent(event);
     }
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
         if (armyActions != null && armyActions.hit(event.getX(), event.getY())) return super.dispatchTouchEvent(event);
-        return hasWindowFocus() && hardware != null && hardware.mouse(event) || super.dispatchTouchEvent(event);
+        // A pen that also sets SOURCE_MOUSE stays on the stylus path. A real mouse does not.
+        if (hasWindowFocus() && hardware != null && !StylusInput.hasStylus(event) && hardware.mouse(event)) return true;
+        return super.dispatchTouchEvent(event);
     }
 
     private static void onArmyActions(int generation, float x, float y, int width, int height) {
@@ -1502,6 +1508,34 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         });
         gamepadHelp.setOnDismissListener(dialog -> { gamepadHelp = null; hideSystemUi(); touch.requestFocus(); });
         gamepadHelp.show();
+    }
+
+    /** Clears the startup dialog field when it closes, including Launch anyway. */
+    private void showStartupDialog(android.app.AlertDialog.Builder builder) {
+        android.app.AlertDialog dialog = builder.create();
+        dialog.setOnDismissListener(shown -> { if (startupDialog == shown) startupDialog = null; });
+        startupDialog = dialog;
+        dialog.show();
+    }
+
+    /** Stylus callbacks. A primary drag uses the finger gesture; native code classifies it. */
+    private final class StylusBridge implements StylusInput.Target {
+        private final StylusInput.CameraGesture camera = new StylusInput.CameraGesture(
+                (kind, x, y, dx, dy) -> nativeTouch(kind, x, y, dx, dy, 1, 0));
+
+        public int width() { return touch == null ? 0 : touch.getWidth(); }
+        public int height() { return touch == null ? 0 : touch.getHeight(); }
+        public float density() { return getResources().getDisplayMetrics().density; }
+        public boolean acceptsStylus() {
+            return hasWindowFocus() && touch != null && touch.getWidth() > 0 && touch.getHeight() > 0
+                    && gamepadHelp == null && gameSwitchDialog == null && cheatDialog == null && startupDialog == null;
+        }
+        public boolean fingerOwnsCursor() { return touch != null && touch.fingerOwnsCursor(); }
+        public void releaseFinger() { if (touch != null) touch.cancelGesture(); }
+        public void cursor(float x, float y) { nativePointer(x, y, false); }
+        public void button(int button, boolean down) { nativeMouseButton(button, down); }
+        public void cameraContact(boolean active) { camera.contact(active); }
+        public void cameraPan(float fromX, float fromY, float toX, float toY) { camera.pan(fromX, fromY, toX, toY); }
     }
 
     /** External devices feed the original DirectInput path; fingers keep their own gestures. */
@@ -1983,6 +2017,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         /* released: the first finger lifted past the resting second one (FIRST_END), whose own
            lift ends the gesture (SECOND_END). */
         private boolean released;
+
+        boolean fingerOwnsCursor() { return open; }
 
         TouchLayer(Context context) {
             super(context);
