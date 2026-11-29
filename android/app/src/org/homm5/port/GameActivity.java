@@ -110,6 +110,11 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private TouchLayer touch;
     private StylusInput stylus;
+    /** Bumped when input is released. A native screen change does not bump it. */
+    private int stylusContext;
+    /** Bumped when the port UI scale is applied. */
+    private long stylusLayoutEpoch;
+    private Runnable cancelStylus;
     private TroopZones troopZones;
     private CombatOverlay combatOverlay;
     private ArmyActions armyActions;
@@ -652,6 +657,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         });
         if (which == 0) activity.runOnUiThread(() -> {
             if (currentActivity.get() != activity) return;
+            activity.stylusLayoutEpoch++;
+            if (activity.cancelStylus != null) activity.cancelStylus.run();
             if (activity.combatOverlay != null) activity.combatOverlay.setUiScale(value);
         });
     }
@@ -1401,6 +1408,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void releaseAll() {
+        if (cancelStylus != null) cancelStylus.run();
+        stylusContext++;
         if (armyActions != null) armyActions.hide();
         if (troopZones != null) {
             troopZones.update(-1, 0, 0, 0);
@@ -1535,7 +1544,11 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         public void cursor(float x, float y) { nativePointer(x, y, false); }
         public void button(int button, boolean down) { nativeMouseButton(button, down); }
         public void cameraContact(boolean active) { camera.contact(active); }
+        public void cameraAbort() { camera.abort(); }
         public void cameraPan(float fromX, float fromY, float toX, float toY) { camera.pan(fromX, fromY, toX, toY); }
+        public int touchContext() { return stylusContext; }
+        public long layoutEpoch() { return stylusLayoutEpoch; }
+        public void bindCancel(Runnable cancel) { cancelStylus = cancel; }
     }
 
     /** External devices feed the original DirectInput path; fingers keep their own gestures. */
@@ -2398,7 +2411,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
         @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
             super.onSizeChanged(w, h, oldw, oldh);
-            if (w != oldw || h != oldh) cancelGesture();
+            if (w != oldw || h != oldh) {
+                if (cancelStylus != null) cancelStylus.run();
+                cancelGesture();
+            }
         }
     }
 }

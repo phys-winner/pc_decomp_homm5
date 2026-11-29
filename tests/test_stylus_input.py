@@ -77,7 +77,8 @@ import java.util.*;
 public class StylusCheck implements StylusInput.Target {
     final List<String> events = new ArrayList<>();
     boolean accepts = true, finger;
-    int width = 2000, height = 1000, releases;
+    int width = 2000, height = 1000, context, releases;
+    long epoch = 1;
     float density = 2;
     public int width(){ return width; } public int height(){ return height; } public float density(){ return density; }
     public boolean acceptsStylus(){ return accepts; } public boolean fingerOwnsCursor(){ return finger; }
@@ -85,7 +86,12 @@ public class StylusCheck implements StylusInput.Target {
     public void cursor(float x, float y){ events.add(String.format(Locale.ROOT, "move %.3f %.3f", x, y)); }
     public void button(int button, boolean down){ events.add((button == 0 ? "left " : button == 1 ? "right " : "button" + button + " ") + (down ? "down" : "up")); }
     public void cameraContact(boolean active){ events.add(active ? "camera on" : "camera off"); }
+    public void cameraAbort(){ events.add("camera abort"); }
     public void cameraPan(float x0, float y0, float x1, float y1){ events.add(String.format(Locale.ROOT, "pan %.3f %.3f %.3f %.3f", x0, y0, x1, y1)); }
+    public int touchContext(){ return context; }
+    public long layoutEpoch(){ return epoch; }
+    Runnable cancelHook;
+    public void bindCancel(Runnable cancel){ cancelHook = cancel; }
 
     static final int PEN = MotionEvent.TOOL_TYPE_STYLUS, FINGER = MotionEvent.TOOL_TYPE_FINGER, ERASER = MotionEvent.TOOL_TYPE_ERASER;
     static final int SIDE = MotionEvent.BUTTON_STYLUS_PRIMARY;
@@ -108,8 +114,8 @@ public class StylusCheck implements StylusInput.Target {
         stylus = StylusInput.attach(view, this);
         if (view.touchListener != stylus || view.hoverListener != stylus)
             throw new AssertionError("listeners");
-        events.clear(); accepts = true; finger = false;
-        width = 2000; height = 1000; releases = 0;
+        events.clear(); accepts = true; finger = false; context = 0;
+        width = 2000; height = 1000; releases = 0; epoch = 1;
     }
     void hoverOnlyMoves(){
         fresh();
@@ -191,8 +197,6 @@ public class StylusCheck implements StylusInput.Target {
     void blockedAndCancel(){
         fresh(); accepts = false;
         assert hover(MotionEvent.ACTION_HOVER_MOVE, PEN, 0, 500, 500);
-        expect(events, "move 0.250 0.500");
-        events.clear();
         assert touch(one(MotionEvent.ACTION_DOWN, PEN, 0, 500, 500));
         assert !touch(one(MotionEvent.ACTION_UP, PEN, 0, 500, 500));
         Handler.advance(500); expect(events);
@@ -249,19 +253,19 @@ public class StylusCheck implements StylusInput.Target {
         Handler.advance(89); expect(buttons(), "left down");
         Handler.advance(1); expect(buttons(), "left down", "left up");
     }
-    void cameraCancelEnds(){
+    void cameraStopsOnContext(){
         fresh();
         touch(one(MotionEvent.ACTION_DOWN, PEN, 0, 400, 400));
         touch(one(MotionEvent.ACTION_MOVE, PEN, 0, 500, 400));
-        accepts = false;
+        context = 2;
         touch(one(MotionEvent.ACTION_MOVE, PEN, 0, 600, 400));
         touch(one(MotionEvent.ACTION_UP, PEN, 0, 600, 400)); Handler.advance(500);
-        expect(events, "move 0.200 0.400", "camera on", "pan 0.200 0.400 0.250 0.400", "camera off");
+        expect(events, "move 0.200 0.400", "camera on", "pan 0.200 0.400 0.250 0.400", "camera abort");
         fresh();
         touch(one(MotionEvent.ACTION_DOWN, PEN, 0, 400, 400));
         touch(one(MotionEvent.ACTION_MOVE, PEN, 0, 500, 400));
         touch(one(MotionEvent.ACTION_CANCEL, PEN, 0, 500, 400)); Handler.advance(500);
-        expect(events, "move 0.200 0.400", "camera on", "pan 0.200 0.400 0.250 0.400", "camera off");
+        expect(events, "move 0.200 0.400", "camera on", "pan 0.200 0.400 0.250 0.400", "camera abort");
         fresh();
         hover(MotionEvent.ACTION_HOVER_MOVE, PEN, 0, 400, 400); Handler.advance(100); events.clear();
         touch(one(MotionEvent.ACTION_DOWN, PEN, SIDE, 400, 400));
@@ -269,16 +273,59 @@ public class StylusCheck implements StylusInput.Target {
         Handler.advance(100); touch(one(MotionEvent.ACTION_UP, PEN, SIDE, 500, 400)); Handler.advance(500);
         expect(events, "move 0.200 0.400", "right down", "move 0.250 0.400", "move 0.250 0.400", "right up");
     }
-    void fingerLeavesHoverGrace(){
+    void fingerTakesHoverPress(){
         fresh();
         hover(MotionEvent.ACTION_HOVER_ENTER, PEN, 0, 400, 400);
         hover(MotionEvent.ACTION_HOVER_MOVE, PEN, SIDE, 400, 400);
         hover(MotionEvent.ACTION_HOVER_EXIT, PEN, SIDE, 400, 400);
         assert !touch(one(MotionEvent.ACTION_DOWN, FINGER, 0, 800, 600));
-        expect(buttons(), "right down");
+        expect(buttons(), "right down", "right up");
         assert releases == 0;
-        Handler.advance(119); expect(buttons(), "right down");
-        Handler.advance(1); expect(buttons(), "right down", "right up");
+        Handler.advance(120); expect(buttons(), "right down", "right up");
+    }
+    void lifecycleCancellation(){
+        fresh();
+        hover(MotionEvent.ACTION_HOVER_MOVE, PEN, 0, 400, 400); Handler.advance(100); events.clear();
+        touch(one(MotionEvent.ACTION_DOWN, PEN, SIDE, 400, 400));
+        accepts = false; cancelHook.run(); Handler.advance(1000);
+        expect(buttons(), "right down", "right up");
+        fresh();
+        touch(one(MotionEvent.ACTION_DOWN, PEN, 0, 400, 400));
+        touch(one(MotionEvent.ACTION_MOVE, PEN, 0, 500, 400));
+        accepts = false; cancelHook.run(); Handler.advance(1000);
+        expect(buttons(), "camera on", "pan 0.200 0.400 0.250 0.400", "camera abort");
+        fresh();
+        touch(one(MotionEvent.ACTION_DOWN, PEN, 0, 400, 400));
+        accepts = false; cancelHook.run(); accepts = true; Handler.advance(1000); expect(buttons());
+        fresh();
+        touch(one(MotionEvent.ACTION_DOWN, PEN, 0, 400, 400));
+        touch(one(MotionEvent.ACTION_UP, PEN, 0, 400, 400));
+        cancelHook.run(); Handler.advance(1000); expect(buttons());
+        fresh();
+        hover(MotionEvent.ACTION_HOVER_ENTER, PEN, 0, 400, 400);
+        hover(MotionEvent.ACTION_HOVER_MOVE, PEN, SIDE, 400, 400);
+        accepts = false; hover(MotionEvent.ACTION_HOVER_EXIT, PEN, SIDE, 400, 400);
+        expect(buttons(), "right down", "right up");
+        Handler.advance(1000); expect(buttons(), "right down", "right up");
+        fresh();
+        hover(MotionEvent.ACTION_HOVER_MOVE, PEN, 0, 400, 400); Handler.advance(100); events.clear();
+        touch(one(MotionEvent.ACTION_DOWN, PEN, SIDE, 400, 400));
+        accepts = false; hover(MotionEvent.ACTION_HOVER_MOVE, PEN, SIDE, 400, 400); Handler.advance(1000);
+        expect(buttons(), "right down", "right up");
+    }
+    void cameraTapInvalidation(){
+        for (int afterLift = 0; afterLift < 2; afterLift++) for (int change = 0; change < 4; change++) {
+            fresh();
+            touch(one(MotionEvent.ACTION_DOWN, PEN, 0, 400, 400));
+            if (afterLift == 0) Handler.advance(100);
+            else { Handler.advance(10); touch(one(MotionEvent.ACTION_UP, PEN, 0, 400, 400)); }
+            if (change == 0) context = 3;
+            if (change == 1) epoch++;
+            if (change == 2) width++;
+            if (change == 3) height++;
+            if (afterLift == 0) touch(one(MotionEvent.ACTION_UP, PEN, 0, 400, 400));
+            Handler.advance(1000); expect(buttons());
+        }
     }
     void cameraKinds(){
         List<String> got = new ArrayList<>();
@@ -288,18 +335,24 @@ public class StylusCheck implements StylusInput.Target {
         camera.pan(0.200f, 0.200f, 0.250f, 0.200f);
         camera.pan(0.250f, 0.200f, 0.300f, 0.250f);
         camera.contact(false);
+        camera.pan(0.1f, 0.1f, 0.2f, 0.1f);
+        camera.abort();
         expect(got,
             "0 0.200 0.200 0.000 0.000",
             "3 0.250 0.200 0.050 0.000",
             "3 0.300 0.250 0.050 0.050",
-            "7 0.300 0.250 0.000 0.000");
+            "7 0.300 0.250 0.000 0.000",
+            "0 0.100 0.100 0.000 0.000",
+            "3 0.200 0.100 0.100 0.000",
+            "10 0.200 0.100 0.000 0.000");
     }
     public static void main(String[] args){
         StylusCheck c = new StylusCheck();
         c.hoverOnlyMoves(); c.steadyHoverTap(); c.tapWithoutHoverSettles();
         c.fingersStayFingers(); c.sideButton(); c.hoverSideCarries(); c.blockedAndCancel();
         c.penJoinsFinger(); c.cameraDrag(); c.cameraTapClicks();
-        c.cameraCancelEnds(); c.fingerLeavesHoverGrace(); c.cameraKinds();
+        c.cameraStopsOnContext(); c.fingerTakesHoverPress(); c.lifecycleCancellation();
+        c.cameraTapInvalidation(); c.cameraKinds();
         System.out.println("Stylus PASS");
     }
 }
@@ -327,8 +380,7 @@ class StylusInputTest(unittest.TestCase):
         self.assertIn("BEGIN = 0, TAP = 1, DOUBLE_TAP = 2, PAN = 3", layer)
         self.assertIn("TWO_FINGER_CANCEL = 9, ABORT = 10", layer)
         stylus = (ROOT / "android/app/src/org/homm5/port/StylusInput.java").read_text(encoding="utf-8")
-        self.assertIn("static final int BEGIN = 0, PAN = 3, END = 7;", stylus)
-        self.assertNotIn("ABORT = 10", stylus)
+        self.assertIn("static final int BEGIN = 0, PAN = 3, END = 7, ABORT = 10;", stylus)
         queue = (ROOT / "android/host/touch_queue.c").read_text(encoding="utf-8")
         self.assertIn('#include "touch.h"', queue)
         self.assertNotIn("#define TOUCH_BEGIN", queue)

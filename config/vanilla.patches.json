@@ -151,7 +151,7 @@
     ]
   },
   "sources": {
-    "android/app/src/org/homm5/port/GameActivity.java": "ee590f933897c941b02e4132dbe05fd66b10cc865d5227268233e3c6aa3ee597",
+    "android/app/src/org/homm5/port/GameActivity.java": "9e0e9470364e923adab15406b2721c0fc53c37f735e1493f1c1713de50c16dcd",
     "android/app/src/org/homm5/port/Games.java": "674f3c52841ac69a4ac2a42144a9ddd7f7eeab81b8dacdba4f748143b3526fd8",
     "android/app/src/org/homm5/port/LauncherHooks.java": "28b9b5f2a6c4a9cb0c4009fad9f231863b92e649bdb1c32f2cc760be5b59f515",
     "android/app/src/org/homm5/port/Textures.java": "42f0f0e08a5e7e66295d2a4e26a16ed4b945d93d47b837e3ad5c7efb118b1130",
@@ -254,7 +254,7 @@
     "android/host/particle_spawn_native.c": "0677d31e7e29c513935263a81ac9ab5a4d49ce8c52ee78fc679d459e33f7bb49",
     "android/host/port_adpf.h": "fdd6218fbba847046fbe6909adf2478e082d0fc48593784985dee7fd01945a69",
     "android/host/audio_native.c": "af1a5a4c4ac82c7a07379a70e8926acb366c32e28b957a2da13eca66a176ca05",
-    "android/app/src/org/homm5/port/StylusInput.java": "ba53f9930d33adb2d9378bd8107371b6b7cb17b48e6a1f34f540d13e9b528762"
+    "android/app/src/org/homm5/port/StylusInput.java": "ca533ffa24887986365dc5842bfb743da95014c9ea198805694f7ff97424bcfb"
   },
   "addresses": {
     "00CF8D80": "00BE3F50",

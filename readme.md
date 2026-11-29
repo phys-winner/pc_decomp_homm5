@@ -709,6 +709,8 @@ automatically publish it or create a Git tag.
 
 - Add S Pen and other active stylus support in all three editions: hover moves the cursor, a tip tap clicks precisely, the side button right-clicks, and dragging uses the existing camera and touch gestures. Adapted from [jpmorpixels](https://github.com/jpmorpixels)'s The Sims 2 changes ([hover](https://github.com/phys-winner/pc_decomp_ts2/commit/c38a5fdb979d795841eefdb85d7b883156fcbe7b), [camera drag](https://github.com/phys-winner/pc_decomp_ts2/commit/5bf6d1fefca1058295fb1b0b56af3e29a0c347f8)); the adapted commit retains the original author.
 
+- Release stylus buttons and cancel pending taps or camera gestures on pause, focus loss, resize and UI-scale changes; safely hand input back to fingers. Adapted from [Eugene](https://github.com/phys-winner)'s [stylus lifecycle fixes](https://github.com/phys-winner/pc_decomp_ts2/commit/4fe7bad890405c8ced5410cb01997df24c5bc0c9), retaining the original author.
+
 ## Changes in 0.9.1-dev
 
 - Fix undersized map resource numbers and clipped mission journals at enlarged
