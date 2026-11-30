@@ -84,6 +84,25 @@ int main(void){
     /* HoF ChangeProfile's bottom inset, with far-edge artwork overdraw retained. */
     assert(84+scale_anchor_shift(2,84,464,0,768,76800.0f/165)==0);
     assert(scale_anchor_shift(2,774,256,0,1024,985)==-39);
+    /* Full-screen modal wrappers inherit their fit from their fixed pages.
+       Exercise the same nesting as MissionObjectives, also for other panels. */
+    MEM32(0x4094)=MEM32(0x409C)=3;MEMF(0x408C)=0;
+    MEM32(0xB000)=0x6000;MEM32(0xB140)=0xC000;MEM32(0xB028)=0x3000;
+    MEM32(0x30A4)=0xD000;MEM32(0x30A8)=0xD004;MEM32(0xD000)=0xB000;
+    MEM8(0xC070)=1;MEM32(0xC094)=MEM32(0xC09C)=1;
+    for(unsigned aspect=0;aspect<sizeof widths/sizeof *widths;++aspect)
+        for(unsigned panel=0;panel<sizeof panels/sizeof *panels;++panel)
+            for(int request=100;request<=200;request+=25){
+                MEMF(0x20A4)=MEMF(0x40A4)=widths[aspect];MEMF(0x40A8)=768;
+                MEMF(0xC0A4)=panels[panel][0];MEMF(0xC0A8)=panels[panel][1];
+                int result=scale_fits(0x1000,0,widths[aspect]*100/request,76800.0f/request,widths[aspect],768,request);
+                assert(result<=request&&result>=100);
+                assert(panels[panel][0]<=widths[aspect]*100/result&&panels[panel][1]<=76800.0f/result);
+                for(unsigned frame=0;frame<120;++frame)
+                    assert(scale_fits(0x1000,0,widths[aspect]*100/result,76800.0f/result,widths[aspect],768,request)==result);
+            }
+    MEM8(0xC070)=0;
+    assert(scale_fits(0x1000,0,862,384,1724,768,200)==200);
     puts("PASS actual edition modal fit: stable 165 across 120 frames, native modal-head layout, close restores 200, profile visible and HUD overdraw retained");
     return 0;
 }

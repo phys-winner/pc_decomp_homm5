@@ -39,8 +39,12 @@ static void h5q_publish(void)
     h5q_unpublished = 0;
     h5q_wake(&h5q_sleeping, &h5q_to_worker);
 }
-static cpu_set_t h5q_worker_cpus;
+static cpu_set_t h5q_worker_cpus; /* requested target, immutable while the worker runs */
 static _Atomic int h5q_worker_cpus_ready;
+static uint64_t h5q_worker_pin_epoch, h5q_worker_pin_next;
+static unsigned h5q_worker_pin_failures;
+static uint64_t h5q_yield_cached_at;
+static int h5q_yield_cached;
 static uint64_t h5q_stat_replies, h5q_stat_reply_ns, h5q_stat_present_ns;
 static _Atomic uint64_t h5q_stat_busy_ns;
 static uint64_t h5q_swap_ticket;
@@ -48,6 +52,40 @@ static int h5q_swap_open;
 static _Atomic int h5q_swap_error;
 static int h5q_retired_flag;
 static EGLint h5q_retired_error;
+static void h5q_affinity_reset(void)
+{
+    atomic_store_explicit(&h5q_worker_cpus_ready, 0, memory_order_release);
+    CPU_ZERO(&h5q_worker_cpus);
+    h5q_worker_pin_epoch = UINT64_MAX;
+    h5q_worker_pin_next = 0;
+    h5q_worker_pin_failures = 0;
+    h5q_yield_cached_at = 0;
+    h5q_yield_cached = 0;
+}
+/* Android can widen affinity across Home/resume. Check once per frame or idle
+ * wake, renewing on lifecycle changes and once a second, never per GL command. */
+static void h5q_reassert_worker(void)
+{
+    uint64_t epoch = void_audio_pause_state() >> 1;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    if (epoch == h5q_worker_pin_epoch && now < h5q_worker_pin_next) return;
+    h5q_worker_pin_epoch = epoch;
+    h5q_worker_pin_next = now + 1000000000ull;
+    atomic_store_explicit(&h5q_worker_cpus_ready, 0, memory_order_release);
+    if (!CPU_COUNT(&h5q_worker_cpus)) return;
+    int set_error = sched_setaffinity(0, sizeof h5q_worker_cpus, &h5q_worker_cpus) ? errno : 0;
+    cpu_set_t actual;
+    CPU_ZERO(&actual);
+    int get_error = sched_getaffinity(0, sizeof actual, &actual) ? errno : 0;
+    int known = !set_error && !get_error && CPU_COUNT(&actual);
+    for (int i = 0; known && i < CPU_SETSIZE; ++i)
+        if (CPU_ISSET(i, &actual) && !CPU_ISSET(i, &h5q_worker_cpus)) known = 0;
+    atomic_store_explicit(&h5q_worker_cpus_ready, known, memory_order_release);
+    if (!known && h5q_worker_pin_failures++ < 8)
+        LOGGL("h5r-submit affinity renewal not verified (set %d, get %d)", set_error, get_error);
+}
 static uint64_t h5q_now_ns(void)
 {
     struct timespec ts;
@@ -71,20 +109,18 @@ static void h5q_reassert_game(int force)
  * catches a reply that is already running without a futex round trip. */
 static int h5q_yield_budget(void)
 {
-    static uint64_t cached_at;
-    static int cached = 200;
+    if (!atomic_load_explicit(&h5q_worker_cpus_ready, memory_order_acquire)) return 0;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
     uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-    if (cached_at == now) return cached;
-    cached_at = now;
-    cached = 200;
-    if (!atomic_load_explicit(&h5q_worker_cpus_ready, memory_order_acquire)) return cached;
+    if (h5q_yield_cached_at == now) return h5q_yield_cached;
+    h5q_yield_cached_at = now;
+    h5q_yield_cached = 200;
     cpu_set_t mine;
-    if (sched_getaffinity(0, sizeof mine, &mine)) { cached = 0; return cached; }
+    if (sched_getaffinity(0, sizeof mine, &mine)) { h5q_yield_cached = 0; return 0; }
     for (int i = 0; i < CPU_SETSIZE; ++i)
-        if (CPU_ISSET(i, &mine) && CPU_ISSET(i, &h5q_worker_cpus)) { cached = 0; break; }
-    return cached;
+        if (CPU_ISSET(i, &mine) && CPU_ISSET(i, &h5q_worker_cpus)) { h5q_yield_cached = 0; break; }
+    return h5q_yield_cached;
 }
 static void h5q_wait_for(uint64_t target, int present)
 {
@@ -118,18 +154,12 @@ static void h5q_wait_for(uint64_t target, int present)
 static void h5q_wait(uint64_t target) { h5q_wait_for(target, 0); }
 static void *h5q_worker(void *creator_mask)
 {
-    if (h5r_split_on) {
-        int rc = sched_setaffinity(0, sizeof h5r_split_worker, &h5r_split_worker);
-        int err = errno;
-        h5q_worker_cpus = h5r_split_worker;
-        atomic_store_explicit(&h5q_worker_cpus_ready, 1, memory_order_release);
-        if (rc) LOGGL("h5r-submit split worker affinity: %s", strerror(err));
-    } else
-    {
+    if (h5r_split_on) h5q_worker_cpus = h5r_split_worker;
+    else {
         gles_pin_submit(creator_mask);
-        if (!sched_getaffinity(0, sizeof h5q_worker_cpus, &h5q_worker_cpus))
-            atomic_store_explicit(&h5q_worker_cpus_ready, 1, memory_order_release);
+        if (sched_getaffinity(0, sizeof h5q_worker_cpus, &h5q_worker_cpus)) CPU_ZERO(&h5q_worker_cpus);
     }
+    h5q_reassert_worker();
     pthread_setname_np(pthread_self(), "h5r-submit");
     uint64_t done = 0;
     uint64_t busy = 0, slice = 0;
@@ -149,6 +179,7 @@ static void *h5q_worker(void *creator_mask)
             int quit = atomic_load(&h5q_quit);
             pthread_mutex_unlock(&h5q_lock);
             if (quit) break;
+            h5q_reassert_worker();
             continue;
         }
         if (!running) { slice = h5q_now_ns(); running = 1; }
@@ -190,6 +221,7 @@ static void h5q_end(void *payload, int reply)
 static int h5q_start(void)
 {
     if (h5q_active) return 1;
+    h5q_affinity_reset();
     h5q_ring = (uint8_t *)malloc(H5Q_BYTES);
     if (!h5q_ring) return 0;
     h5q_written = 0; h5q_unpublished = 0;
@@ -231,6 +263,7 @@ static void h5q_stop(void)
     atomic_store(&h5q_quit, 1);
     h5q_wake(&h5q_sleeping, &h5q_to_worker);
     pthread_join(h5q_thread, NULL);
+    h5q_affinity_reset();
     h5q_active = 0;
     free(h5q_ring); h5q_ring = NULL;
     /* Init starts the worker before the GPU is known and stops it on Mali.
@@ -385,6 +418,7 @@ typedef struct { EGLDisplay dpy; EGLSurface surface; EGLBoolean result; } h5q_ar
 static void h5q_run_eglSwapBuffers(void *data)
 {
     h5q_args_eglSwapBuffers *p = data;
+    h5q_reassert_worker();
     p->result = eglSwapBuffers(p->dpy, p->surface);
     /* Sequenced before the worker's release store of the tail, so the retire
      * that observes the tail also observes this error. */

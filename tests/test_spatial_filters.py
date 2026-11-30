@@ -117,23 +117,84 @@ int main(void){
             for right in range(left + 1, 4):
                 self.assertNotEqual(images[left], images[right], (left, right))
 
-    def test_native_premultiplied_ui_keeps_colors_and_discards_transparent_rgb(self):
+    def composite_one_inv_src_alpha(self, src, dst):
+        # D3DBLEND_ONE, D3DBLEND_INVSRCALPHA, D3DBLENDOP_ADD.
+        coverage = src[3] / 255.0
+        keep = 1.0 - coverage
+        return tuple(min(255, int(round(src[i] + dst[i] * keep))) for i in range(3)) + (
+            min(255, int(round(src[3] + dst[3] * keep))),)
+
+    def render_blended(self, angle, fragment, pixels, background, ui):
+        gl = angle.gl
+        angle.api(gl, "glEnable", None, C.c_uint)
+        angle.api(gl, "glDisable", None, C.c_uint)
+        angle.api(gl, "glBlendFunc", None, C.c_uint, C.c_uint)
+        angle.api(gl, "glClearColor", None, C.c_float, C.c_float, C.c_float, C.c_float)
+        angle.api(gl, "glClear", None, C.c_uint)
+        gl.glEnable(0x0BE2)  # GL_BLEND
+        gl.glBlendFunc(1, 0x0303)  # GL_ONE, GL_ONE_MINUS_SRC_ALPHA
+        try:
+            gl.glClearColor(*(C.c_float(channel / 255.0) for channel in background))
+            gl.glClear(0x4000)
+            return self.render(angle, fragment, pixels, ui)
+        finally:
+            gl.glDisable(0x0BE2)
+            gl.glBlendFunc(1, 0)
+            gl.glClearColor(0, 0, 0, 0)
+
+    def test_native_premultiplied_ui_keeps_emission_and_transparent_black(self):
+        # ONE/INVSRCALPHA stores premultiplied colour and may also store emission (rgb with a low
+        # or zero alpha). Filtering must return that RGBA. Transparent black is the non-emissive edge.
         angle = Angle()
         fragment = (self.out / "native-ui.frag").read_bytes()
+        background = (16, 32, 48, 255)
+        emissions = ((180, 24, 200, 0), (200, 100, 50, 0), (240, 40, 10, 32))
         for mode in range(4):
             with self.subTest(mode=mode):
                 flat = self.render(angle, fragment, [32, 64, 96, 128] * 4, mode | 8)
                 self.assertTrue(all(all(abs(a - b) <= 1 for a, b in zip(p, (32, 64, 96, 128))) for p in flat))
-                transparent = self.render(angle, fragment, [255, 17, 241, 0] * 4, mode | 8)
-                self.assertTrue(all(p == (0, 0, 0, 0) for p in transparent))
-                edges = self.render(angle, fragment, [32, 64, 96, 128, 255, 17, 241, 0] * 2, mode | 8)
-                self.assertTrue(all(max(p[:3]) <= p[3] for p in edges))
+                black = self.render(angle, fragment, [0, 0, 0, 0] * 4, mode | 8)
+                self.assertTrue(all(p == (0, 0, 0, 0) for p in black))
+                edges = self.render(angle, fragment, [32, 64, 96, 128, 0, 0, 0, 0] * 2, mode | 8)
+                # Transparent black has no emissive RGB to bleed. Cubic lobes may overshoot a little.
+                self.assertTrue(all(max(p) <= 160 for p in edges), max(edges))
+                self.assertTrue(all(max(p[:3]) <= p[3] + 1 for p in edges))
+                self.assertTrue(any(p[3] > 100 for p in edges) and any(p[3] < 40 for p in edges))
+                for rgba in emissions:
+                    sampled = self.render(angle, fragment, list(rgba) * 4, mode | 8)
+                    self.assertTrue(all(all(abs(a - b) <= 1 for a, b in zip(p, rgba)) for p in sampled), (mode, rgba, sampled[0]))
+                    highlight = self.render_blended(angle, fragment, list(rgba) * 4, background, mode | 8)
+                    expected = self.composite_one_inv_src_alpha(rgba, background)
+                    self.assertNotEqual(expected[:3], background[:3])
+                    self.assertTrue(all(all(abs(a - b) <= 1 for a, b in zip(p, expected)) for p in highlight),
+                                    (mode, rgba, highlight[0], expected))
         # The scene and straight-alpha UI still keep RGB independent of alpha.
         flat = self.render(angle, fragment, [64, 128, 192, 0] * 4, 0)
         self.assertTrue(all(p == (64, 128, 192, 0) for p in flat))
         for mode in (2, 3):
             flat = self.render(angle, fragment, [64, 128, 192, 128] * 4, mode)
             self.assertTrue(all(all(abs(a - b) <= 1 for a, b in zip(p, (64, 128, 192, 128))) for p in flat))
+
+    def test_native_ui_varied_emission_has_no_holes_when_sampled_or_blended(self):
+        # Flat inputs take EASU's early return and miss its main kernel's RGB/alpha clamp.
+        angle = Angle()
+        fragment = (self.out / "native-ui.frag").read_bytes()
+        colors = ((180, 24, 200), (90, 12, 100), (120, 16, 140), (40, 8, 50))
+        background = (16, 32, 48, 255)
+        for alpha in (0, 16):
+            pixels = [channel for rgb in colors for channel in (*rgb, alpha)]
+            for mode in range(4):
+                with self.subTest(alpha=alpha, mode=mode):
+                    sampled = self.render(angle, fragment, pixels, mode | 8)
+                    self.assertTrue(all(p[0] >= 24 and p[2] >= 32 for p in sampled), sampled)
+                    self.assertTrue(all(abs(p[3] - alpha) <= 1 for p in sampled))
+                    blended = self.render_blended(angle, fragment, pixels, background, mode | 8)
+                    self.assertTrue(all(p[0] >= background[0] + 20 and p[2] >= background[2] + 28
+                                        for p in blended), blended)
+                    for src, actual in zip(sampled, blended):
+                        expected = self.composite_one_inv_src_alpha(src, background)
+                        self.assertTrue(all(abs(a - b) <= 2 for a, b in zip(actual, expected)),
+                                        (src, actual, expected))
 
     def test_native_ui_kernels_do_not_wrap_the_opposite_sprite_edge(self):
         angle = Angle()

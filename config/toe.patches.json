@@ -175,9 +175,9 @@
     "android/host/touch_engine.c": "f0487fc92b1e537cb76fcc471475c5cec3a434fc7488a79c9ea3d1f308a3066f",
     "android/host/touch_queue.c": "f2c4a8bace873c00ebf31516f3fe6d89f90861b10783f17e8c51b173dfeeada0",
     "android/host/touch_render.c": "d4c03de35fe1d4846ca4bcca1f168a239812b3a22d5bb65b764eee371666012e",
-    "android/host/touch_scale.c": "744af1862c1e04fe0315bddbce50474c1190334cb3282ba6bc1af7adae61640d",
+    "android/host/touch_scale.c": "b53d90ff52eb9383ea32f8842df112932ed8daed7c764361a7fc09f3fecb9e96",
     "android/host/user32.c": "0c65db6ca7334687defee103f66a690dfadfc566298396f4aa1a3d9f872d35ec",
-    "android/port.json": "d93939902b887d101c7fd2408e362b648a8dfed78e785fda7b4d2ccb4fb493cc",
+    "android/port.json": "7a1726f21c6d3492a273b6a8c1cee5224c994a8f03a3d27a9b1334a33405134a",
     "android/runtime/recomp_types.h": "5dc55d24ea3d96c8b6514bca881f90e5953dce83257ee7dd986c73d413f41a05",
     "android/texconv/texconv.cpp": "451d3d385b509d4075e38ebf3aa8da20aacabfda36f7e34a6c7b6dff4464f081",
     "android/texconv/texconv.h": "1d31a5a68d03631e5ab5afbdea6c90836184c82c2748b9a93332bd7f0bf25ee4",
@@ -190,8 +190,8 @@
     "tools/port_patches.py": "584a86694cc1990013b71245b10552006b7c8a69cd3203f03c62df8f28232a37",
     "tools/port_ui.py": "3e98e71b2be354d241b291f428382ca1ad635955962bee7af3121a726601713e",
     "tools/profile_defaults.py": "f021a2960897b74b338fc294ca762b0c1c42e11b16e14196e203196076b206dc",
-    "android/host/fsr1.h": "1a31c2405f64040fa3818e0724bb458214ef764891ef377ddf21579227a7cfc5",
-    "android/host/d3d9_filter.h": "42214435c3b72ff7d937d85716bdc7ea88a60b195aa2c679bfa9bd6b24837828",
+    "android/host/fsr1.h": "e47b02b4f76f76eef38b0ba280ca35de005f3c2f90cb8c56d015ce45747f8d1d",
+    "android/host/d3d9_filter.h": "278f305e72c88a4765374b21e9cb05da59d8efccb2bd1b777a4d71322d70d23a",
     "android/host/d3d9_filter.c": "e1d08e8834670a86570f91515088d672d1f740a91b0318f83d2ae5240820ae5e",
     "android/host/d3d9_thread.c": "d9f459abec2b83d2b04d2a10ec8ad5cec95044ccfcbcf04e0f2f4bf184cc696b",
     "android/host/d3d9_thread.inc": "e8f3702d739a2d7b46edb96143ce8ddb896fa8c930c917fd4fbbb9f1a0ded673",
@@ -247,12 +247,12 @@
     "android/host/particle_leaves.inc": "51dc6007e8dede4e30f31f201ebd88cd5db8e40e084938720e100a5e7667ab95",
     "android/host/particle_spawn_native.c": "0677d31e7e29c513935263a81ac9ab5a4d49ce8c52ee78fc679d459e33f7bb49",
     "android/host/worldpose_native.c": "abca717354ba6c5370d3781a8bff74fa5eb7b1461e8a43f8ed5a9cde62f066fb",
-    "android/render/h5r_device.c": "e1613b9e0bde58e9fc45909f090258a4cd04160b868bfcb7dee58dfd4a90a188",
+    "android/render/h5r_device.c": "9a771ffe233f413ff38d3e2e70618827901cca757c293164dee6d18b5b24fcf8",
     "android/render/h5r_host.c": "0a3f68b65f85b5691be32ec68a4f98fe65ab9c9fcc3865fa8cf6fe2a70032d31",
     "android/render/h5r_pool.c": "bf8b2996463a017ffebba857978fd4fa6ac24546a6ea8a7063aad2544f30aad5",
     "android/render/h5r_shaderlib.c": "242470a164a6921cd6d2eb57ec8235774176172ef7b37be0da43cbf7be06ee48",
     "android/host/port_adpf.h": "fdd6218fbba847046fbe6909adf2478e082d0fc48593784985dee7fd01945a69",
-    "android/host/audio_native.c": "84e501afddeccd323fa852d4be2cce6c6e484f2c797398b3dbd92e6cfe2ce818"
+    "android/host/audio_native.c": "af1a5a4c4ac82c7a07379a70e8926acb366c32e28b957a2da13eca66a176ca05"
   },
   "addresses": {
     "008790B0": "008790B0",
@@ -1118,6 +1118,42 @@
       "function": "sub_00A87030",
       "old": "    RECOMP_ICALL(MEM32(edx)); /* 0x00A870C9: call dword ptr [edx] */",
       "new": "    { extern void void_menu_scene_attach(void); RECOMP_CALL(void_menu_scene_attach); } /* 0x00A870C9: call dword ptr [edx] */"
+    },
+    {
+      "module": "game",
+      "function": "sub_00B8F910",
+      "old": "    fp_push(*(float*)&MEM32(0xF74BF0)); /* 0x00B8F942: fld dword ptr [0xf74bf0] */",
+      "new": "    fp_push((float)(*(float*)&MEM32(0xF74BF0) / *(float*)&MEM32(0xF74BE0))); /* 0x00B8F942: fld dword ptr [0xf74bf0] */"
+    },
+    {
+      "module": "game",
+      "function": "sub_00B8F910",
+      "old": "    edx = MEM32(0xF74BF0); /* 0x00B8F966: mov edx, dword ptr [0xf74bf0] */",
+      "new": "    edx = sse_u32(*(float*)&MEM32(0xF74BF0) / *(float*)&MEM32(0xF74BE0)); /* 0x00B8F966: mov edx, dword ptr [0xf74bf0] */"
+    },
+    {
+      "module": "game",
+      "function": "sub_00B8F910",
+      "old": "    fp_push(*(float*)&MEM32(0xF74BF4)); /* 0x00B8F954: fld dword ptr [0xf74bf4] */",
+      "new": "    fp_push((float)(*(float*)&MEM32(0xF74BF4) / *(float*)&MEM32(0xF74BE4))); /* 0x00B8F954: fld dword ptr [0xf74bf4] */"
+    },
+    {
+      "module": "game",
+      "function": "sub_00B8F910",
+      "old": "    eax = MEM32(0xF74BF4); /* 0x00B8F96F: mov eax, dword ptr [0xf74bf4] */",
+      "new": "    eax = sse_u32(*(float*)&MEM32(0xF74BF4) / *(float*)&MEM32(0xF74BE4)); /* 0x00B8F96F: mov eax, dword ptr [0xf74bf4] */"
+    },
+    {
+      "module": "game",
+      "function": "sub_00B95AC0",
+      "old": "    RECOMP_CALL(sub_00B8DE80); /* 0x00B95B99: call 0xb8de80 */",
+      "new": "    MEM32(esi + 0x11C) = sse_u32(*(float*)&MEM32(0xF74BF0) / *(float*)&MEM32(0xF74BE0));\n    MEM32(esi + 0x120) = sse_u32(*(float*)&MEM32(0xF74BF4) / *(float*)&MEM32(0xF74BE4));\n    RECOMP_CALL(sub_00B8DE80); /* 0x00B95B99: call 0xb8de80 */"
+    },
+    {
+      "module": "game",
+      "function": "sub_00B8F7B0",
+      "old": "    RECOMP_CALL(sub_00B8DE80); /* 0x00B8F88F: call 0xb8de80 */",
+      "new": "    MEM32(esi + 0x68) = sse_u32(*(float*)&MEM32(0xF74BF0) / *(float*)&MEM32(0xF74BE0));\n    MEM32(esi + 0x6C) = sse_u32(*(float*)&MEM32(0xF74BF4) / *(float*)&MEM32(0xF74BE4));\n    RECOMP_CALL(sub_00B8DE80); /* 0x00B8F88F: call 0xb8de80 */"
     }
   ],
   "pending_features": []

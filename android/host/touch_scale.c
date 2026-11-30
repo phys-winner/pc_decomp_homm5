@@ -1062,6 +1062,9 @@ static int scale_fit_modal(scale_layer *layer, int requested, float base_w, floa
     uint32_t widget = scale_modal_widget(layer->root);
     if (!widget) return 0;
     uint32_t placement = scale_placement(widget);
+    /* Full-screen modal containers (MissionObjectives) get their fit from the
+       fixed pages inside them; the regular screen pass measures those pages. */
+    if (placement && MEM32(placement + 0x9C) == 3 && MEM32(placement + 0x94) == 3) return 0;
     uint32_t root = layer->root - 0xF8, owner = scale_read32(widget + 0x28);
     for (unsigned depth = 0; owner && owner != root && depth < 64; ++depth)
         owner = scale_read32(owner + 0x28);

@@ -3,7 +3,7 @@
 Heroes of Might and Magic V, Hammers of Fate and Tribes of the East on Android ARM64 through static
 x86 recompilation, with native touch controls and a Direct3D 9 to OpenGL ES bridge.
 
-**Current version: 0.9-dev.** All three engines use ThinLTO and their own device-trained PGO profiles.
+**Current version: 0.9.1-dev.** All three engines use ThinLTO and their own device-trained PGO profiles.
 This is an experimental port for sideloading.
 The original game's menus, adventure maps, towns, battles, sound and saves run
 through a local Win32 compatibility host. The game and eight DLLs are translated
@@ -646,7 +646,8 @@ sound survives Home and resume and a change of the audio output. A new day's
 autosave can still cause one gap of a few milliseconds. For
 testing, `adb shell setprop debug.homm5.audio lowlatency` asks for Android's
 low-latency output (about 50 ms there, with an occasional short gap while saving),
-and `dsound`, or an empty file `audio-dsound` in `/sdcard/HeroesV/userdata`, brings
+and `dsound`, or an empty file `audio-dsound` in the edition's writable folder
+(`userdata`, `userdata-vanilla` or `userdata-hof` under `/sdcard/HeroesV`), brings
 back the previous DirectSound path.
 
 
@@ -690,19 +691,32 @@ for comparisons: `perf-diag` turns them on on any phone, `no-perf-diag` off.
 
 ## Versions and local release files
 
-The current version is `0.9-dev` / code `17`. Earlier development builds used
-`0.1-dev`, `0.2-dev`, `0.3-dev`, `0.3.1-dev`, `0.3.2-dev`, `0.4-dev`, `0.5-dev`, `0.5.1-dev`, `0.6-dev`, `0.7-dev`, `0.8-dev`, `0.8.1-dev`, `0.8.2-dev` and `0.8.3-dev`. The version is stored in
+The current version is `0.9.1-dev` / code `18`. Earlier development builds used
+`0.1-dev`, `0.2-dev`, `0.3-dev`, `0.3.1-dev`, `0.3.2-dev`, `0.4-dev`, `0.5-dev`, `0.5.1-dev`, `0.6-dev`, `0.7-dev`, `0.8-dev`, `0.8.1-dev`, `0.8.2-dev`, `0.8.3-dev` and `0.9-dev`. The version is stored in
 `android/app/AndroidManifest.xml`; increase `android:versionCode` for every
 subsequent published build. Version `0.3-dev` uses code `5` (the replacement
 build supersedes the earlier code `4` APK); `0.3.1-dev` uses code `6`, and
 `0.3.2-dev` uses code `7`, `0.4-dev` uses code `8`, `0.5-dev` uses code `9`, and
 `0.5.1-dev` uses code `10`, `0.6-dev` uses code `11`, `0.7-dev` uses code `12`, and
-`0.8-dev` uses code `13`, `0.8.1-dev` uses code `14`, `0.8.2-dev` uses code `15`, and `0.8.3-dev` uses code `16`.
+`0.8-dev` uses code `13`, `0.8.1-dev` uses code `14`, `0.8.2-dev` uses code `15`, `0.8.3-dev` uses code `16`, and `0.9-dev` uses code `17`.
 
-Local release copies use `heroes-v-0.9-dev-<sha256-prefix>.apk`, where the suffix
+Local release copies use `heroes-v-0.9.1-dev-<sha256-prefix>.apk`, where the suffix
 is the first eight characters of the APK's SHA-256, with a companion `.sha256`
 file. The `pub/` directory is ignored. Building and naming an APK does not
 automatically publish it or create a Git tag.
+
+## Changes in 0.9.1-dev
+
+- Fix undersized map resource numbers and clipped mission journals at enlarged
+  UI scales in all three editions; refresh text-cache scale keys when fonts rebuild.
+- Restore glowing UI selection frames, colors and loading-bar highlights under
+  GLES and Vulkan, including EASU at increased UI scales, across all three editions.
+- Fix GLES frame pacing and renew the submission thread's CPU affinity after
+  returning to the game, preventing the confirmed resume-related FPS drop.
+- List OpenGL ES first in the launcher renderer choices for all three editions.
+- Confirm native FMOD/AAudio and video audio in Heroes V 1.6 and Hammers of Fate;
+  update documentation and add audio, frame-pacing and CPU-affinity regressions.
+- Set Android version to `0.9.1-dev` / code `18`.
 
 ## Changes in 0.8-dev
 

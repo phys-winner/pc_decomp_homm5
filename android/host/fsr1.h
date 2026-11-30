@@ -44,6 +44,7 @@ static inline float fsr1_rcas_con(float stops) { return exp2f(-stops); }
  * sample position) and FSR_EASU_BASE(fp), declaring what T() uses. Source
  * coordinates are in texels, texel i spanning [i,i+1). */
 static const char fsr1_easu_glsl[] =
+"#ifndef FSR_EASU_EMISSIVE\n#define FSR_EASU_EMISSIVE false\n#endif\n"
 "#define FSR_FLAT (1.0/512.0)\n"
 "float FsrRcpH1(float x){return 1.0/x;}\n"
 "vec2 FsrRcpH2(vec2 x){return 1.0/max(x,vec2(1.0/16384.0));}\n"
@@ -173,7 +174,8 @@ static const char fsr1_easu_glsl[] =
 /* Slightly different for FP16 version due to combined min and max. */
 " vec4 pix=min(vec4(bothR.y,bothG.y,bothB.y,bothA.y),max(-vec4(bothR.x,bothG.x,bothB.x,bothA.x),aC*vec4(FsrRcpH1(aW))));\n"
 "#if FSR_ALPHA\n"
-" pix.rgb=min(pix.rgb,pix.aaa);\n"
+/* ONE/INVSRCALPHA UI can store emission above alpha, including at alpha 0. */
+" if(!FSR_EASU_EMISSIVE)pix.rgb=min(pix.rgb,pix.aaa);\n"
 "#else\n"
 " pix.a=1.0;\n"
 "#endif\n"

@@ -557,6 +557,8 @@ void h5r_gamma_table(h5r_device *d);
 void h5r_frame_presented(h5r_device *d, const char *backend, double swap_ms, double pace_ms);
 /* GLES submit worker counters (cumulative). 0 when the worker is off, and on the legacy editions. */
 int h5r_gles_submit_counters(uint64_t *replies, uint64_t *reply_ns, uint64_t *present_ns, uint64_t *busy_ns);
+int h5r_gles_vsync_paced(const h5r_device *d, float fps, uint64_t now);
+void h5r_pace_reset(void);
 void h5r_pace_frame(void);
 void h5r_fit(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, int32_t *x, int32_t *y, int32_t *w, int32_t *h);
 

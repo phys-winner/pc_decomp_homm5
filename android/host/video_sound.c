@@ -1,12 +1,15 @@
-/* The OGG video player's sound device on AAudio (Tribes of the East).
+/* The OGG video player's sound device on AAudio (all three editions).
  *
- * NOgg::CVideoStream (0x0049C2D0) takes FMOD's output handle and plays a
- * movie's Vorbis track through it: QueryInterface(IDirectSound8),
- * CreateSoundBuffer (5 s of 16-bit PCM at the track's rate, CTRLVOLUME |
- * CTRLPOSITIONNOTIFY), two notifications (the middle and the last frame), a
- * looping Play, and a feeder thread that refills the half the play cursor
+ * Each EXE takes FMOD's output handle and plays a movie's Vorbis track through
+ * it. The player bodies differ in address and are the same contract: QueryInterface
+ * (IDirectSound8) at ToE 0x0049C351, Heroes V 1.6 0x00BDFB91, Hammers of Fate
+ * 2.1 0x00A02981; CreateSoundBuffer (slot +0xC) of a DSBUFFERDESC size 0x24,
+ * flags 0x180 (CTRLVOLUME | CTRLPOSITIONNOTIFY), 16-bit, about 5 s at the
+ * track's rate; two notifications (the middle and the last frame); a looping
+ * Play; a feeder thread (stack 0x19000) that refills the half the play cursor
  * left (GetCurrentPosition, Lock, Unlock, GetStatus); Stop and Release at the
- * end. With fmod_output.c's native driver that handle is this device: each
+ * end. No per-edition guest hook: with fmod_output.c's native driver that
+ * handle is this device. Each
  * buffer is one normal-mode AAudio stream at the buffer's own rate (Android
  * resamples it, as BioShock's Bink driver does, wiki note 25), whose data
  * callback reads the ring at the play cursor, moves it and fires the

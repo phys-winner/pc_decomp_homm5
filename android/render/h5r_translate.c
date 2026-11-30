@@ -518,11 +518,12 @@ const char *h5r_ui_filter_glsl(void)
         "#if !defined(VULKAN) && H5R_UI_FILTER == 0\n#define h5r_tex texture\n#else\n"
         "#define VP_FILTER_PREMULT ((H5R_UI_FILTER & 8) != 0)\n"
         "#define FSR_ALPHA 1\n"
+        "#define FSR_EASU_EMISSIVE VP_FILTER_PREMULT\n"
         "#define FSR_EASU_BASE(fp) ivec2 vpBase=ivec2(fp);\n"
         "#define T(x,y) vpPremulTexel(image,vpBase+ivec2(x,y))\n"
+        /* Edge clamp stays. Premultiplied/emissive RGBA is kept; straight alpha is premultiplied for EASU only. */
         "vec4 vpPremulTexel(highp sampler2D image,ivec2 p){vec4 c=texelFetch(image,clamp(p,ivec2(0),textureSize(image,0)-1),0);"
-        "c.rgb=VP_FILTER_PREMULT?min(c.rgb,vec3(c.a)):c.rgb*c.a;return c;}\n"
-        "vec4 vpUiSample(vec4 c){if(VP_FILTER_PREMULT)c.rgb=min(c.rgb,vec3(c.a));return c;}\n";
+        "if(!VP_FILTER_PREMULT)c.rgb*=c.a;return c;}\n";
     static const char signature[] = "vec4 FsrEasuH(highp vec2 src)";
     static const char replacement[] = "vec4 vpEasu(highp sampler2D image,highp vec2 src)";
     static const char tail[] =
@@ -541,13 +542,13 @@ const char *h5r_ui_filter_glsl(void)
         " sum.a*=f;return sum;}\n"
         "vec4 h5r_tex(highp sampler2D image,highp vec2 uv){\n"
         " int mode=H5R_UI_FILTER & 7;\n"
-        " if(mode==0)return vpUiSample(texture(image,uv));\n"
+        " if(mode==0)return texture(image,uv);\n"
         " if(mode==4)return vpZoomBlur(image,uv);\n"
         " highp vec2 size=vec2(textureSize(image,0));\n"
-        " if(mode==1)return vpUiSample(texture(image,(floor(uv*size)+.5)/size));\n"
+        " if(mode==1)return texture(image,(floor(uv*size)+.5)/size);\n"
         " if(mode==2)return vpCubicSample(image,uv);\n"
-        " vec4 c=vpEasu(image,uv*size);if(!VP_FILTER_PREMULT)c.rgb=c.a>0.00001?clamp(c.rgb/c.a,0.0,1.0):vec3(0.0);return vpUiSample(c);}\n"
-        "vec4 h5r_tex(highp sampler2D image,highp vec2 uv,float bias){return (H5R_UI_FILTER & 7)==0?vpUiSample(texture(image,uv,bias)):h5r_tex(image,uv);}\n"
+        " vec4 c=vpEasu(image,uv*size);if(!VP_FILTER_PREMULT)c.rgb=c.a>0.00001?clamp(c.rgb/c.a,0.0,1.0):vec3(0.0);return c;}\n"
+        "vec4 h5r_tex(highp sampler2D image,highp vec2 uv,float bias){return (H5R_UI_FILTER & 7)==0?texture(image,uv,bias):h5r_tex(image,uv);}\n"
         "vec4 h5r_tex(highp samplerCube image,highp vec3 uv){return texture(image,uv);}\n"
         "vec4 h5r_tex(highp samplerCube image,highp vec3 uv,float bias){return texture(image,uv,bias);}\n"
         "vec4 h5r_tex(highp sampler3D image,highp vec3 uv){return texture(image,uv);}\n"

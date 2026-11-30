@@ -17,9 +17,10 @@ static const char d3d_cubic_glsl[] =
 /* UI kernels must not wrap the opposite sprite edge through the inherited sampler. */
 "  vec4 c=VP_FILTER_PREMULT?texelFetch(image,clamp(ivec2(f)+ivec2(x,y),ivec2(0),textureSize(image,0)-1),0):texture(image,(f+o+.5)/size);\n"
 "#if VP_FILTER_OPAQUE\n c.a=1.0;\n#endif\n"
-" c.rgb=VP_FILTER_PREMULT?min(c.rgb,vec3(c.a)):c.rgb*c.a;sum+=c*vpCubic(p.x-f.x-o.x)*vpCubic(p.y-f.y-o.y);}\n"
-" sum=clamp(sum,0.0,1.0);sum.rgb=VP_FILTER_PREMULT?min(sum.rgb,vec3(sum.a)):"
-"sum.a>0.00001?clamp(sum.rgb/sum.a,0.0,1.0):vec3(0.0);return sum;}\n";
+/* Premultiplied input, including ONE/INVSRCALPHA emission (rgb with alpha 0), is weighted as stored.
+   Straight alpha is premultiplied for the kernel and restored afterwards. */
+" c.rgb=VP_FILTER_PREMULT?c.rgb:c.rgb*c.a;sum+=c*vpCubic(p.x-f.x-o.x)*vpCubic(p.y-f.y-o.y);}\n"
+" sum=clamp(sum,0.0,1.0);if(!VP_FILTER_PREMULT)sum.rgb=sum.a>0.00001?clamp(sum.rgb/sum.a,0.0,1.0):vec3(0.0);return sum;}\n";
 
 /* Rewrites only ordinary texture lookups; explicit LOD/gradient/depth reads keep their D3D meaning. */
 static inline char *d3d_ui_filter_source(const char *source)

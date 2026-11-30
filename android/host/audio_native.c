@@ -1,4 +1,4 @@
-/* Native audio output for FMOD 3.75's software mixer (Tribes of the East).
+/* Native audio output for FMOD 3.75's software mixer (all editions).
  *
  * Transferred from BioShock (bioshock/android/host/audio_native.c), which took
  * it over from The Sims 2 (the_sims_2/android/host/audio.c, 20 November 2026;

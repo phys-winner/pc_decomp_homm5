@@ -1,4 +1,4 @@
-/* FMOD 3.75's own output driver on AAudio (Tribes of the East; wiki note 25).
+/* FMOD 3.75's own output driver on AAudio (all editions; wiki note 25).
  *
  * FMOD 3 picks its output through a driver description: 22 dwords at a fixed
  * address per output type, which FSOUND_SetOutput stores in its state
@@ -30,8 +30,14 @@
  *
  * debug.homm5.audio=dsound or the file <userdata>/audio-dsound keeps FMOD's
  * DirectSound driver on dsound.c (the oracle and the fallback); =lowlatency
- * asks AAudio for low latency first. Heroes V 1.6 and Hammers of Fate keep
- * DirectSound (TECHDEBT-LEGACY.md). */
+ * asks AAudio for low latency first. Heroes V 1.6 and Hammers of Fate 2.1 use
+ * this same driver: their unpacked fmod.dll images match Tribes of the East on
+ * .text/.data (exports _FSOUND_SetOutput@4 = 0x11021DEA, mixer thread
+ * 0x11012A68, block mixer 0x110129F2, state 0x110472D0, DSOUND/NOSOUND
+ * descriptions). Each game EXE calls SetOutput(2), then later SetOutput(-1), through its own thunk
+ * (1.6 at 0x007E6CA3 and 0x007E6D0E, 2.1 at 0x00AAC123 and 0x00AAC18E, ToE at
+ * 0x00D02153 and 0x00D021BE). The hook stays on fmod.dll. A description that
+ * is not these 19 entries is left on DirectSound and logged. */
 #define _GNU_SOURCE
 #include "host.h"
 #include "audio_native.h"
@@ -673,7 +679,7 @@ void void_pin_renewal_lazy(int on);      /* threads.c */
 
 void void_fmod_output_init(void)
 {
-    /* Tribes of the East renews guest threads' core pins lazily (threads.c). */
+    /* Renew guest threads' core pins lazily (threads.c). */
     void_pin_renewal_lazy(1);
     if (original_set_output) return;
     void_fn set_output = void_dispatch_find(FMOD_SET_OUTPUT), thread = void_dispatch_find(FMOD_MIXER_THREAD);

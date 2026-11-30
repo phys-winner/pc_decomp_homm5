@@ -300,6 +300,10 @@ typedef struct gl_state {
     float max_aniso;
     h5r_buffer_storage_fn buffer_storage;
     int swap_applied;
+    uint64_t vsync_window_start;
+    uint32_t vsync_window_frames, vsync_window_serial;
+    float vsync_fps;
+    int vsync_unreliable;
     pid_t thread;
     /* caches */
     gl_stage *stages[256];
@@ -347,6 +351,35 @@ typedef struct gl_state {
 } gl_state;
 
 static gl_state G;
+/* As d3d9_gl.c: interval 1 is the only pacer at the display rate; a second
+ * timer can miss vblanks after a slow frame. Ignore a driver that overruns it. */
+int h5r_gles_vsync_paced(const h5r_device *d, float fps, uint64_t now)
+{
+    if (fps != G.vsync_fps || G.window_serial != G.vsync_window_serial) {
+        G.vsync_window_start = 0;
+        G.vsync_fps = fps;
+        G.vsync_window_serial = G.window_serial;
+    }
+    if (!h5q_active || !G.window || G.surface == EGL_NO_SURFACE || G.swap_applied != 1 ||
+        d->pp[13] == 0x80000000u || G.vsync_unreliable || !void_port_vsync_paced()) {
+        G.vsync_window_start = 0;
+        return 0;
+    }
+    if (!G.vsync_window_start || now < G.vsync_window_start || now - G.vsync_window_start > 3000000000ull) {
+        G.vsync_window_start = now;
+        G.vsync_window_frames = 0;
+    } else if (++G.vsync_window_frames >= 120 && now - G.vsync_window_start >= 1000000000ull) {
+        double rate = G.vsync_window_frames * 1e9 / (double)(now - G.vsync_window_start);
+        if (rate > fps * 1.15) {
+            G.vsync_unreliable = 1;
+            LOGGL("%.1f fps under vsync at %.1f Hz: the frame timer paces from now on", rate, (double)fps);
+            return 0;
+        }
+        G.vsync_window_start = now;
+        G.vsync_window_frames = 0;
+    }
+    return 1;
+}
 int h5r_gles_compact_pool;
 int h5r_gles_adreno;
 /* Set with the data-dir file direct-ib (measured apart from the flush skip). Adreno only. */
@@ -537,6 +570,7 @@ static int make_surface(void)
     } else eglMakeCurrent(G.display, G.pbuffer, G.pbuffer, G.context);
     void_android_window_ack(serial);
     G.cur_fbo = (GLuint)-1;
+    h5r_pace_reset();
     return G.surface != EGL_NO_SURFACE;
 }
 
@@ -2170,8 +2204,8 @@ static void gl_present(h5r_device *d)
         AUDIT_GL(blit, "glBlitFramebuffer", 0, glBlitFramebuffer(0, 0, (GLint)bb->width, (GLint)bb->height, x, y + h, x + w, y, GL_COLOR_BUFFER_BIT,
             abs(w - (int32_t)bb->width) <= 1 && abs(h - (int32_t)bb->height) <= 1 ? GL_NEAREST : GL_LINEAR));
     route_present(x, y, w, h, sw, sh);
-    int swap = void_port_vsync_paced() ? 1 : 0;
-    if (swap != G.swap_applied) { eglSwapInterval(G.display, swap); G.swap_applied = swap; }
+    int swap = d->pp[13] != 0x80000000u && void_port_vsync_paced();
+    if (swap != G.swap_applied && eglSwapInterval(G.display, swap)) G.swap_applied = swap;
     frames_close();
     if (!(G.frame & 63)) buffers_trim();
     if (h5q_active) {

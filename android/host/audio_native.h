@@ -1,7 +1,6 @@
-/* Native audio for Tribes of the East: FMOD 3.75's own output driver and the
- * OGG video player's sound buffers on AAudio, without the DirectSound
- * emulation (dsound.c stays for Heroes V 1.6, Hammers of Fate and the
- * debug.homm5.audio=dsound fallback). Wiki note 25. */
+/* Native audio for all editions: FMOD 3.75's own output driver and the
+ * OGG video player's sound buffers on AAudio. dsound.c stays for the
+ * debug.homm5.audio=dsound fallback. Wiki note 25. */
 #ifndef H5_AUDIO_NATIVE_H
 #define H5_AUDIO_NATIVE_H
 #include <stdint.h>

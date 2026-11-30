@@ -645,6 +645,26 @@ int main(void) {
     MEMF(0xF74BE0)=map_width;MEMF(0xF74BE4)=map_height;
     g_ecx=modal_interface;g_esp=0x7F000;root_draw_entry();
     near(draw_height,modal_height);near(MEMF(0xF74BE4),map_height);
+    /* MissionObjectives: a full-screen margin container owns a fixed 887x684 page.
+       Fitting just the container skips both axes and clips the journal at UI200. */
+    const uint32_t page=0x6B000,page_spec=0x6B400;
+    MEM32(page)=0x71000;MEM32(page+0x140)=page_spec;MEM32(page+0x28)=modal;
+    MEM8(page_spec+0x70)=1;MEMF(page_spec+0xA4)=887;MEMF(page_spec+0xA8)=684;
+    MEM32(page_spec+0x94)=MEM32(page_spec+0x9C)=1;
+    MEM32(modal+0xA4)=0x6B800;MEM32(modal+0xA8)=0x6B804;MEM32(0x6B800)=page;
+    MEM32(modal_spec+0x94)=MEM32(modal_spec+0x9C)=3;
+    MEM32(modal_spec+0x58)=MEM32(modal_spec+0x5C)=0;
+    MEMF(modal_spec+0xA4)=MEMF(0x72000+0xA4);MEMF(modal_spec+0xA8)=768;
+    MEMF(modal+0x64)=MEMF(modal+0x68)=0;
+    /* Its own modal loop may keep the screen's normal viewport setter busy. */
+    MEM32(0x52000)=0x52100;MEM32(0x52100)=0x52000;
+    pump();assert(MEMF(0xF74BE4)>=684&&MEMF(0xF74BE4)<=768);
+    assert(MEMF(page+0x68)>=0&&MEMF(page+0x68)+684<=MEMF(0xF74BE4)+1);
+    int journal_layouts=pump_layouts,journal_aborts=aborts;
+    for(unsigned i=0;i<120;++i)pump();
+    assert(pump_layouts==journal_layouts&&aborts==journal_aborts);
+    MEM32(root+0x1F4)=0;MEM8(modal_spec+0x70)=0;MEM32(0x52000)=0x52000;
+    pump();near(MEMF(0xF74BE4),map_height);
     puts("PASS native UI scale: record-only setter, readiness, coherent inverse/ray, native relayout, abort-before-change, idempotence, resize recovery, top anchoring and fit, battle lens before labels at UI125/200");
     return 0;
 }
@@ -757,7 +777,7 @@ class TouchScaleTest(unittest.TestCase):
             # measurement with the same geometry.
             inverse = {value: key for key, value in port_patches.load_contract(edition)["addresses"].items()}
             fixture = source
-            for name in ("static void scale_anchor(", "static int scale_fits("):
+            for name in ("static void scale_anchor(", "static int scale_fits(", "static int scale_fit_modal("):
                 actual = function(path.read_text(), name)
                 actual = re.sub(r'(0x|sub_)([0-9A-Fa-f]{8})', lambda m: m[1] + inverse.get(m[2].upper(), m[2]), actual)
                 fixture = fixture.replace(function(source, name), actual)

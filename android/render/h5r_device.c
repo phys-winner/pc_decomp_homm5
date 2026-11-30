@@ -489,11 +489,17 @@ COM_METHOD(dev, Reset, 2)
 
 /* port_fps_limit as d3d_gl_frame_pace applies it: after the present, without a catch-up burst. */
 static uint64_t frame_deadline_ns, frame_period_ns;
+void h5r_pace_reset(void) { frame_deadline_ns = 0; }
 void h5r_pace_frame(void)
 {
     float fps = void_port_effective_fps();
     if (fps <= 0.0f) { frame_deadline_ns = 0; return; }
-    uint64_t period = (uint64_t)(1000000000.0 / (double)fps), now = void_perf_now_ns();
+    uint64_t now = void_perf_now_ns();
+    if (h5r_dev && h5r_dev->be == &h5r_gles_backend && h5r_gles_vsync_paced(h5r_dev, fps, now)) {
+        frame_deadline_ns = 0;
+        return;
+    }
+    uint64_t period = (uint64_t)(1000000000.0 / (double)fps);
     if (period != frame_period_ns || !frame_deadline_ns || now >= frame_deadline_ns + period) {
         frame_deadline_ns = now;
         frame_period_ns = period;

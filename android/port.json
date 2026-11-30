@@ -45,7 +45,7 @@
       "title": {"en": "Tribes of the East", "ru": "Повелители Орды"},
       "version": "3.1",
       "activity": "org.homm5.port.GameActivity",
-      "renderers": ["vulkan", "vulkan-turnip", "vulkan-panvk", "gles"],
+      "renderers": ["gles", "vulkan", "vulkan-turnip", "vulkan-panvk"],
       "intro": {"default": true},
       "parts": [
         {
@@ -74,7 +74,7 @@
       "title": {"en": "Hammers of Fate", "ru": "Владыки Севера"},
       "version": "2.1",
       "activity": "org.homm5.port.HofGameActivity",
-      "renderers": ["vulkan", "vulkan-turnip", "vulkan-panvk", "gles"],
+      "renderers": ["gles", "vulkan", "vulkan-turnip", "vulkan-panvk"],
       "intro": {"default": true},
       "parts": [
         {
@@ -104,7 +104,7 @@
       "title": "Heroes of Might and Magic V",
       "version": "1.6",
       "activity": "org.homm5.port.VanillaGameActivity",
-      "renderers": ["vulkan", "vulkan-turnip", "vulkan-panvk", "gles"],
+      "renderers": ["gles", "vulkan", "vulkan-turnip", "vulkan-panvk"],
       "intro": {"default": true},
       "parts": [
         {
