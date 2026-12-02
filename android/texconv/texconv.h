@@ -124,6 +124,11 @@ int texconv_decode_dxt(uint32_t fourcc, const uint8_t *blocks, uint32_t width, u
 __attribute__((visibility("default")))
 #endif
 int texconv_decode_converted(const uint8_t *dds, uint64_t size, uint32_t level, uint8_t *rgba);
+/* The same decoder for a selected cube face (0 for a 2D image). */
+#if defined(__ANDROID__)
+__attribute__((visibility("default")))
+#endif
+int texconv_decode_converted_face(const uint8_t *dds, uint64_t size, uint32_t face, uint32_t level, uint8_t *rgba);
 
 #ifdef __cplusplus
 }

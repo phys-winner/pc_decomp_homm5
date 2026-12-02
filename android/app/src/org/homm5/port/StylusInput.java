@@ -21,7 +21,7 @@ import android.view.View;
  * click is dropped if the view or release generation changed. Java has no game-mode
  * or tool state, so a native screen change alone does not cancel a pending click.
  */
-final class StylusInput implements View.OnTouchListener, View.OnHoverListener {
+final class StylusInput implements View.OnTouchListener, View.OnHoverListener, View.OnGenericMotionListener {
     interface Target {
         int width();
         int height();
@@ -113,6 +113,7 @@ final class StylusInput implements View.OnTouchListener, View.OnHoverListener {
         target.bindCancel(stylus::cancel);
         view.setOnTouchListener(stylus);
         view.setOnHoverListener(stylus);
+        view.setOnGenericMotionListener(stylus);
         return stylus;
     }
 
@@ -148,7 +149,6 @@ final class StylusInput implements View.OnTouchListener, View.OnHoverListener {
     @Override public boolean onHover(View view, MotionEvent event) {
         if (!stylus(event, 0)) return false;
         int action = event.getActionMasked();
-        boolean now = sideButton(event);
         if (!target.acceptsStylus()) {
             cancel();
             return true;
@@ -161,6 +161,25 @@ final class StylusInput implements View.OnTouchListener, View.OnHoverListener {
             return true;
         }
         if (action != MotionEvent.ACTION_HOVER_ENTER && action != MotionEvent.ACTION_HOVER_MOVE) return true;
+        return hoverButton(event, action);
+    }
+
+    /** Barrel press/release while the pen is still. Hover move is not required. */
+    @Override public boolean onGenericMotion(View view, MotionEvent event) {
+        if (!stylus(event, 0)) return false;
+        int action = event.getActionMasked();
+        if (action != MotionEvent.ACTION_BUTTON_PRESS && action != MotionEvent.ACTION_BUTTON_RELEASE)
+            return false;
+        if (!target.acceptsStylus()) {
+            cancel();
+            return true;
+        }
+        return hoverButton(event, action);
+    }
+
+    /** Shared side-button edges. Enter adopts a button already held and does not click. */
+    private boolean hoverButton(MotionEvent event, int action) {
+        boolean now = sideButton(event);
         handler.removeCallbacks(exitRelease);
         if (owner || pressing()) return true;
         if (target.fingerOwnsCursor()) {

@@ -150,8 +150,9 @@ static char *fix_pixel_precision(const char *src)
  * in the alpha of an RGBA8 atlas, compared once and selected with CND, so the
  * bilinear sample of the depths made a hard staircase. Four texel centres are
  * compared with the same reference, bias and formula, and the coverage is
- * interpolated (one textureGather of the alpha channel). Same text as
- * d3d9_shader.c:fix_color_shadow. */
+ * interpolated (one textureGather of the alpha channel on 310/450).
+ * The comparison/weights match d3d9_shader.c:fix_color_shadow; ES 300 fetches
+ * the same four alpha texels with the sampler's actual addressing. */
 static char *fix_color_shadow(const char *src, int *applied)
 {
     const char *compare = "\tps_r0.xyz = ((ps_r0.w > 0.5) ? ps_r0.xyz : ps_r1.xyz);";
@@ -159,6 +160,21 @@ static char *fix_color_shadow(const char *src, int *applied)
         !strstr(src, "ps_r0.w = clamp((ps_t1.w + -ps_t2.z) * 4.0, 0.0, 1.0);") ||
         !strstr(src, "ps_r0.w = ps_c4.w + ps_r0.w;") || !strstr(src, compare)) return xstrdup(src);
     const char *helper =
+        /* Match sampler_for's actual GL wrap modes, including negative repeat
+         * and mirrored-repeat coordinates. texelFetch ignores filtering and
+         * MIN_LOD just as gather does; no centre rounding or edge depth blend. */
+        "#if __VERSION__ < 310\n"
+        "uniform highp ivec2 h5r_shadow_wrap;\n"
+        "int vpShadowAddress(int p, int size, int mode) {\n"
+        " if (mode == 3 || mode == 4) return clamp(p, 0, size-1);\n"
+        " int period = (mode == 2 || mode == 5) ? 2*size : size;\n"
+        " int q = ((p % period) + period) % period;\n"
+        " return (mode == 2 || mode == 5) ? min(q, 2*size-1-q) : q;\n}\n"
+        "float vpShadowDepth(ivec2 p) {\n"
+        " ivec2 size = textureSize(ps_s1, 0);\n"
+        " p = ivec2(vpShadowAddress(p.x,size.x,h5r_shadow_wrap.x),\n"
+        "           vpShadowAddress(p.y,size.y,h5r_shadow_wrap.y));\n"
+        " return texelFetch(ps_s1,p,0).a;\n}\n#endif\n"
         "float vpShadowCoverage(vec2 uv, float reference, float bias) {\n"
         " ivec2 extent = textureSize(ps_s1, 0);\n"
         /* Disabled shadows use a constant 1x1 texture. The unused transform may contain NaNs;
@@ -168,7 +184,13 @@ static char *fix_color_shadow(const char *src, int *applied)
         "  return bias + clamp((depth - reference) * 4.0, 0.0, 1.0) > 0.5 ? 1.0 : 0.0;\n }\n"
         " vec2 size = vec2(textureSize(ps_s1, 0)), p = uv * size - 0.5;\n"
         " vec2 f = fract(p);\n"
+        "#if __VERSION__ >= 310\n"
         " vec4 depths = textureGather(ps_s1, uv, 3).wzxy;\n"
+        "#else\n"
+        " ivec2 base = ivec2(floor(p));\n"
+        " vec4 depths = vec4(vpShadowDepth(base), vpShadowDepth(base + ivec2(1,0)),\n"
+        "                    vpShadowDepth(base + ivec2(0,1)), vpShadowDepth(base + ivec2(1,1)));\n"
+        "#endif\n"
         " vec4 lit = vec4(greaterThan(vec4(bias) + clamp((depths - reference) * 4.0, 0.0, 1.0), vec4(0.5)));\n"
         " return mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y);\n}\n";
     char *with_helper = insert_before(src, "void main()", helper);
@@ -279,6 +301,36 @@ static uint8_t *with_synthetic_ctab(const uint8_t *code, uint32_t size, int pixe
     memcpy(out + 12, blob, 104);
     memcpy(out + 12 + 104, code + 4, size - 4);
     return out;
+}
+
+/* Shared with build_shaderlib.gles_source for builtin declarations. 450/310
+ * expand to the original qualifiers. ES 300 links varyings by name and binds
+ * samplers/blocks explicitly after linking. No library record/ABI change. */
+static const char h5r_profile_glsl[] =
+    "#if __VERSION__ >= 310\n"
+    "#define H5R_BINDING(n) layout(binding = n)\n"
+    "#define H5R_BLOCK(n) layout(std140, binding = n)\n"
+    "#define H5R_VARYING(n) layout(location = n)\n"
+    "#else\n#define H5R_BINDING(n)\n#define H5R_BLOCK(n) layout(std140)\n"
+    "#define H5R_VARYING(n)\n#endif\n";
+
+/* Applied at generation time, after vertex_variants has read the original
+ * declarations. The device mods translator runs this same production pass. */
+static int profile_line(const char *line, size_t n, char *w, void *ctx)
+{
+    (void)ctx;
+    unsigned binding;
+    int at = 0;
+    if (sscanf(line, "layout(binding = %u) %n", &binding, &at) == 1 && at)
+        return sprintf(w, "H5R_BINDING(%u) %.*s", binding, (int)n - at, line + at);
+    at = 0;
+    if (sscanf(line, "layout(std140, binding = %u) %n", &binding, &at) == 1 && at)
+        return sprintf(w, "H5R_BLOCK(%u) %.*s", binding, (int)n - at, line + at);
+    at = 0;
+    if (sscanf(line, "layout(location = %u) %n", &binding, &at) == 1 && at &&
+        strstr(line, " io_") && strstr(line, " io_") < line + n)
+        return sprintf(w, "H5R_VARYING(%u) %.*s", binding, (int)n - at, line + at);
+    return -1;
 }
 
 /* ---------------------------------------------------- layouts */
@@ -760,7 +812,10 @@ int h5r_translate(int pixel, const uint8_t *code, uint32_t size, uint32_t sample
     }
     /* oFog after the io_11_1 -> io_11_0 rename of pre-3.0 shaders, or dcl_fog of vs_3_0 */
     out->writes_fog = !pixel && strstr(pd->output, "io_11_") != NULL;
-    out->glsl = final;
+    char *profile = map_lines(final, profile_line, NULL);
+    out->glsl = insert_before(profile, "", h5r_profile_glsl);
+    free(profile);
+    free(final);
     free(glsl);
     free(parse_code);
     MOJOSHADER_freeParseData(pd);

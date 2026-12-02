@@ -329,7 +329,7 @@ void h5r_xt_draw(h5r_device *d, h5r_draw *draw, uint32_t primitive, uint32_t sta
     int32_t base_vertex, const void *up_vertices, uint32_t up_stride, const void *up_indices, int up_index32)
 {
     d->xt_canvas_draw = 0;
-    if (!xt_on() || !d3d_gl_ui_quads_drawing()) { h5r_xt_flush(d); return; }
+    if (!xt_on() || !d3d_gl_ui_quads_drawing() || !h5r_ui_color_pass(d)) { h5r_xt_flush(d); return; }
     h5r_texture *t0 = (h5r_texture *)d->st.textures[0];
     int layered = 0;
     if (xt_candidate(t0)) {

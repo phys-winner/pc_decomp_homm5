@@ -44,6 +44,9 @@ public class PortSettingsCheck {
     private ArmyActions armyActions=new ArmyActions();
     private float frameRate=60;
     private int refreshRequests;
+    private long stylusLayoutEpoch;
+    private Runnable cancelStylus;
+    private int stylusCancels;
     private void requestHighRefresh() {++refreshRequests;}
     private final ArrayDeque<Runnable> uiTasks=new ArrayDeque<>();
     void runOnUiThread(Runnable task) {uiTasks.add(task);}
@@ -72,11 +75,13 @@ public class PortSettingsCheck {
         /* No live Activity: the native notification is dropped. */
         onPortSetting(0,1.5f);assert check.preferences.applies==0;
         currentActivity=new WeakReference<>(check);
+        check.cancelStylus=() -> check.stylusCancels++;
         /* port_settings.c's indices: 0 UI, 1 render, 2 camera. */
         onPortSetting(0,1.25f);onPortSetting(1,.6f);onPortSetting(2,2f);
         assert check.preferences.values.equals(saved(1.25f,.6f,2f))&&check.preferences.applies==3;
         assert check.combatOverlay.updates==0&&check.uiTasks.size()==1;
         check.flushUi();assert check.combatOverlay.uiScale==1.25f&&check.combatOverlay.updates==1;
+        assert check.stylusLayoutEpoch==1&&check.stylusCancels==1;
         onPortSetting(3,.7f);onPortSetting(-1,.7f);onPortSetting(0,Float.NaN);onPortSetting(1,Float.POSITIVE_INFINITY);
         assert check.preferences.values.equals(saved(1.25f,.6f,2f))&&check.preferences.applies==3;
         /* The next start seeds what the game last reported. */
@@ -98,6 +103,14 @@ public class PortSettingsCheck {
         assert check.combatOverlay.uiScale==1.25f&&check.combatOverlay.updates==1;
         next.combatOverlay=null;onPortSetting(0,1.5f);next.flushUi();
         assert next.preferences.values.get("ui_scale").equals(1.5f);
+        assert next.stylusLayoutEpoch==1&&next.stylusCancels==0;
+        /* A null cancel callback still advances the layout epoch and does not throw. */
+        long epoch=check.stylusLayoutEpoch;int cancels=check.stylusCancels;
+        check.cancelStylus=null;currentActivity=new WeakReference<>(check);
+        onPortSetting(0,1.1f);check.flushUi();
+        assert check.stylusLayoutEpoch==epoch+1&&check.stylusCancels==cancels&&check.combatOverlay.uiScale==1.1f;
+        /* The queued scale runnable returns before the epoch when this Activity is no longer current. */
+        assert epoch==1;
         System.out.println("PASS actual Activity port settings: onPortSetting persists ui/render/camera by native index, ignores unknown/non-finite/no Activity; startup seeds saved values, defaults 1 and type fallback");
     }
 }

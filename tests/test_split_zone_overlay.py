@@ -7,11 +7,16 @@ from test_touch_controls import ROOT, JAVA
 
 class SplitZoneOverlayTest(unittest.TestCase):
     def test_drawn_zones_match_native_hit_areas(self):
-        actual = function((ROOT / 'android/app/src/org/homm5/port/GameActivity.java').read_text(encoding='utf-8'),
-                          'private final class TroopZones extends View')
+        activity = (ROOT / 'android/app/src/org/homm5/port/GameActivity.java').read_text(encoding='utf-8')
+        actual = function(activity, '    static boolean russianWords()') + '\n' + function(
+            activity, 'private final class TroopZones extends View')
         fixture = r'''
 import java.util.*;
 public class SplitZoneOverlayCheck {
+    /* Host JVM locale is English on purpose. Production words follow `language`
+       (the launcher choice the live russianWords() reads), never Locale.getDefault(). */
+    static final String testLocale="en";
+    static { Locale.setDefault(Locale.forLanguageTag(testLocale)); }
     static String language="ru";
     static String edition="toe";
     String gameEdition(){return edition;}
@@ -98,6 +103,22 @@ public class SplitZoneOverlayCheck {
             Canvas legacy=new Canvas();zones.onDraw(legacy);
             assert legacy.boxes.size()==5&&legacy.texts.stream().anyMatch(t->t.contains("1 с, затем 0,5 с"));
         }
+        for (String code : new String[]{"ru", "uk", "be", null}) {
+            language = code;
+            assert russianWords() : String.valueOf(code);
+            zones.hint(true, 2400, 1080);
+            Canvas ruHint = new Canvas(); zones.onDraw(ruHint);
+            assert ruHint.texts.stream().anyMatch(t -> t.contains("другим пальцем")) : String.valueOf(code);
+        }
+        for (String code : new String[]{"en", "de", "pl"}) {
+            language = code;
+            assert !russianWords() : code;
+            zones.hint(true, 2400, 1080);
+            Canvas enHint = new Canvas(); zones.onDraw(enHint);
+            assert enHint.texts.stream().anyMatch(t -> t.contains("another finger")) : code;
+            assert enHint.texts.stream().noneMatch(t -> t.contains("другим пальцем")) : code;
+        }
+        assert "en".equals(Locale.getDefault().getLanguage());
         System.out.println("PASS actual split overlay: native hit bounds at wide, tall, letterboxed and scaled resolutions");
     }
 }

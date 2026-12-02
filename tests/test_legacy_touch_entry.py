@@ -51,6 +51,10 @@ static int spellbook_kind(uint32_t s) {assert(s==selected);return 0;}
 static int ui_method(uint32_t s,unsigned slot) {assert(s==selected&&slot==0x28);return 1;}
 static int adventure_announcement(float x,float y,int action) {(void)x;(void)y;assert(!action);return 0;}
 static int ui_pick(uint32_t s,float x,float y) {(void)x;(void)y;assert(s==selected);return 0;}
+/* This owner-lifecycle fixture has no resource-bar cells. */
+static int resource_near(float x,float y,float *rx,float *ry) {
+ (void)x;(void)y;(void)rx;(void)ry;return 0;
+}
 static int dnd_held(uint32_t helper) {assert(helper==0x3000);return 0;}
 static int dnd_claim_at(uint32_t helper,float x,float y) {
  assert(helper==0x3000&&x==41&&y==59);++claims;return 1;

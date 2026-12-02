@@ -72,7 +72,11 @@ typedef struct vk_tex {
     uint64_t counted;             /* bytes in h5r_mem */
 } vk_tex;
 
-typedef struct vk_buf_version { VkBuffer buf; vk_mem mem; uint32_t used; } vk_buf_version;
+typedef struct vk_buf_version {
+    VkBuffer buf; vk_mem mem;
+    uint32_t used;
+    uint32_t write_serial;        /* interval begun with no pending readers of this allocation */
+} vk_buf_version;
 typedef struct vk_buf {
     vk_buf_version v[16];
     int count, cur;
@@ -303,6 +307,18 @@ static void check(VkResult r, const char *what)
         static int n;
         if (n++ < 60) LOGVK("%s failed: %d", what, (int)r);
     }
+}
+
+/* A failed submission cannot signal its fence. Stop before publishing the slot
+ * or allowing a caller to wait for work that was never queued. */
+static void queue_submit(const VkSubmitInfo *info, VkFence fence)
+{
+    VkResult r = vkQueueSubmit(V.queue, 1, info, fence);
+    if (r == VK_SUCCESS) return;
+    if (r == VK_ERROR_DEVICE_LOST) device_lost("vkQueueSubmit");
+    char reason[160];
+    snprintf(reason, sizeof reason, "vkQueueSubmit: %d", (int)r);
+    h5r_renderer_failed(0, reason);
 }
 
 /* =============================================================== memory */
@@ -592,7 +608,7 @@ static void slot_submit(VkSemaphore wait, VkSemaphore signal)
     si.waitSemaphoreCount = wait ? 1 : 0; si.pWaitSemaphores = &wait; si.pWaitDstStageMask = &stage;
     si.commandBufferCount = 2; si.pCommandBuffers = cbs;
     si.signalSemaphoreCount = signal ? 1 : 0; si.pSignalSemaphores = &signal;
-    check(vkQueueSubmit(V.queue, 1, &si, s->fence), "vkQueueSubmit");
+    queue_submit(&si, s->fence);
     s->serial = V.serial;
     s->submitted = 1;
     s->scene_done = 0;
@@ -1142,6 +1158,7 @@ static int buf_version_new(vk_buf *b)
 {
     if (b->count == 16) return -1;
     vk_buf_version *v = &b->v[b->count];
+    memset(v, 0, sizeof *v);
     VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     bi.size = b->size ? b->size : 4; bi.usage = b->usage;
     if (vkCreateBuffer(V.dev, &bi, NULL, &v->buf) != VK_SUCCESS) return -1;
@@ -1154,6 +1171,7 @@ static int buf_version_new(vk_buf *b)
     }
     vkBindBufferMemory(V.dev, v->buf, v->mem.mem, v->mem.offset);
     v->used = 0;
+    v->write_serial = V.serial;
     ++h5r_mem.versions; h5r_mem.version_bytes += b->size;
     if (b->count == 1 && !b->listed) { b->next_copies = V.copies; V.copies = b; b->listed = 1; }
     return b->count++;
@@ -1194,6 +1212,7 @@ static void *vk_buffer_create(h5r_device *d, h5r_buffer *hb)
 {
     (void)d;
     vk_buf *b = (vk_buf *)calloc(1, sizeof *b);
+    if (!b) return NULL;
     b->size = hb->size;
     b->usage = hb->index ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     if (buf_version_new(b) < 0) { free(b); return NULL; }
@@ -1204,14 +1223,22 @@ static void *vk_buffer_create(h5r_device *d, h5r_buffer *hb)
 /* A version the GPU no longer reads (new, or the oldest waited for). */
 static int buf_free_version(vk_buf *b)
 {
-    for (int i = 0; i < b->count; ++i) if (i != b->cur && b->v[i].used <= V.completed) return i;
+    int pick = -1;
+    for (int i = 0; i < b->count; ++i) if (i != b->cur && b->v[i].used <= V.completed) { pick = i; break; }
+    if (pick >= 0) goto ready;
     poll_completed();
-    for (int i = 0; i < b->count; ++i) if (i != b->cur && b->v[i].used <= V.completed) return i;
-    int pick = buf_version_new(b);
+    for (int i = 0; i < b->count; ++i) if (i != b->cur && b->v[i].used <= V.completed) { pick = i; break; }
+    if (pick >= 0) goto ready;
+    pick = buf_version_new(b);
     if (pick >= 0) return pick;
     uint32_t oldest = UINT32_MAX;
     for (int i = 0; i < b->count; ++i) if (i != b->cur && b->v[i].used < oldest) { oldest = b->v[i].used; pick = i; }
-    wait_serial(oldest);
+    /* OOM with only the current allocation must still upload the dirty bytes.
+     * wait_serial submits first if this reader is the open command interval. */
+    if (pick < 0) pick = b->cur;
+    wait_serial(b->v[pick].used);
+ready:
+    b->v[pick].write_serial = V.serial;
     return pick;
 }
 
@@ -1224,18 +1251,23 @@ static void vk_buffer_write(h5r_device *d, h5r_buffer *hb, uint32_t offset, uint
     if (mode == H5R_WRITE_DISCARD) {
         /* Direct3D's renaming: draws already recorded keep the old version. */
         if (c->used > V.completed) { b->cur = buf_free_version(b); c = &b->v[b->cur]; }
-    } else if (mode == H5R_WRITE_PLAIN && c->used > V.completed) {
-        /* A plain lock of a buffer in flight: a free version with the whole guest copy. */
+    } else if (c->used > V.completed && (mode == H5R_WRITE_PLAIN ||
+            (mode == H5R_WRITE_NOOVERWRITE && c->write_serial != V.serial))) {
+        /* used alone can hide older readers after a current draw stamps it.
+         * NOOVERWRITE appends share a version only in its safe write interval;
+         * a submit changes V.serial, including a submit within one game frame.
+         * CPU shadow supplies gaps without a GPU copy racing later appends. */
         b->cur = buf_free_version(b);
         c = &b->v[b->cur];
         int large = b->size >= (1u << 20);
         if (large) void_blocking_begin();
         memcpy(c->mem.map, GPTR(hb->shadow), b->size);
         if (large) void_blocking_end();
-        return;
+        if (mode == H5R_WRITE_PLAIN) return;
     }
+    if (c->used <= V.completed) c->write_serial = V.serial;
     if (!data || offset >= b->size) return;
-    if (offset + size > b->size) size = b->size - offset;
+    if (size > b->size - offset) size = b->size - offset;
     if (size >= (1u << 20)) void_blocking_begin();
     memcpy(c->mem.map + offset, data, size);
     if (size >= (1u << 20)) void_blocking_end();
@@ -2064,6 +2096,19 @@ static uint32_t ubo_put(const void *data, uint32_t size)
     return at;
 }
 
+/* Cache the converted constant so changing between D16 and D24 updates dynamic state.
+ * Floating depth retains the previous approximation; exact normalized bias needs depth_bias_control. */
+static void vk_set_depth_bias(VkCommandBuffer cb, VkFormat depth_fmt, float bias, float slope)
+{
+    int d16 = depth_fmt == VK_FORMAT_D16_UNORM || depth_fmt == VK_FORMAT_D16_UNORM_S8_UINT;
+    float constant = bias * (d16 ? 65535.0f : 16777215.0f);
+    if (!V.dyn_valid || constant != V.cur_bias[0] || slope != V.cur_bias[1]) {
+        vkCmdSetDepthBias(cb, constant, 0.0f, slope);
+        V.cur_bias[0] = constant;
+        V.cur_bias[1] = slope;
+    }
+}
+
 /* ================================================================ draw */
 static void vk_draw(h5r_device *d, const h5r_draw *draw)
 {
@@ -2343,12 +2388,7 @@ static void vk_draw(h5r_device *d, const h5r_draw *draw)
     if (!V.dyn_valid || ref != V.cur_ref) { vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, ref); V.cur_ref = ref; }
     if (!V.dyn_valid || cmask != V.cur_cmask) { vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, cmask); V.cur_cmask = cmask; }
     if (!V.dyn_valid || wmask != V.cur_wmask) { vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, wmask); V.cur_wmask = wmask; }
-    /* D3D's depth bias is in depth units; D24's unit is 2^-24 */
-    float constant = bias * 16777215.0f;
-    if (!V.dyn_valid || constant != V.cur_bias[0] || slope != V.cur_bias[1]) {
-        vkCmdSetDepthBias(cb, constant, 0.0f, slope);
-        V.cur_bias[0] = constant; V.cur_bias[1] = slope;
-    }
+    vk_set_depth_bias(cb, t.depth ? t.depth->format : VK_FORMAT_UNDEFINED, bias, slope);
     V.dyn_valid = 1;
     uint32_t per = draw->count / (uint32_t)parts;
     for (int part = 0; part < parts; ++part) {
@@ -2730,7 +2770,7 @@ static void vk_present(h5r_device *d)
         VkCommandBuffer scene[2] = { cur->pre, cur->main };
         VkSubmitInfo ssi = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
         ssi.commandBufferCount = 2; ssi.pCommandBuffers = scene;
-        check(vkQueueSubmit(V.queue, 1, &ssi, cur->fence), "vkQueueSubmit");
+        queue_submit(&ssi, cur->fence);
         cur->serial = V.serial;
         cur->submitted = 1;
         cur->scene_done = 0;
@@ -2783,7 +2823,7 @@ static void vk_present(h5r_device *d)
         psi.waitSemaphoreCount = 1; psi.pWaitSemaphores = &s->acquire; psi.pWaitDstStageMask = &stage;
         psi.commandBufferCount = 1; psi.pCommandBuffers = &cb;
         psi.signalSemaphoreCount = 1; psi.pSignalSemaphores = &V.sc_done[image];
-        check(vkQueueSubmit(V.queue, 1, &psi, s->present_fence), "vkQueueSubmit");
+        queue_submit(&psi, s->present_fence);
         s->present_submitted = 1;
         ++V.serial;
     }
@@ -2852,14 +2892,10 @@ static int vk_query_result(h5r_device *d, h5r_query *hq, uint32_t *value)
         return 0;
     }
     if (q->type == 8) {
-        /* EVENT of a submitted frame: reached once the frame before it is complete. The game waits at
-           the start of a frame for the event it issued at the end of the previous one; Vulkan gets a
-           frame's commands only at its present, so waiting for that frame itself ran the CPU and the
-           GPU strictly in turn (9.2 ms + 4.4 ms of GPU a frame on the test phone, 73 fps). The GL
-           driver's own flushes give the same frame in flight; the backend's buffer versions, staging
-           copies and barriers keep every resource safe without the game's wait. */
-        if (q->serial > V.scene_completed + 1u) poll_completed();
-        if (q->serial > V.scene_completed + 1u) return 0;
+        /* The guest may recycle NOOVERWRITE spans once EVENT completes.
+         * Report its own scene fence so coherent writes cannot race GPU reads. */
+        if (q->serial > V.scene_completed) poll_completed();
+        if (q->serial > V.scene_completed) return 0;
         *value = 1;
         return 1;
     }

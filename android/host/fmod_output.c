@@ -262,17 +262,26 @@ static void meter_end(uint32_t meter, uint32_t st)
 }
 
 /* --------------------------------------------------------- the producer */
-/* While the producer mixes a block it keeps the machine: FMOD's code yields at
- * its back-edges whenever another thread waits, and the game thread then held
- * the machine for 30-50 ms (a new day's autosave on the test tablet) with the block
- * half mixed. A block is about 1 ms of work, the urgent thread's own slice
- * (BioShock and The Sims 2 keep 2 ms); everybody else yields as before. */
+/* Keep short FMOD blocks together, but bound a whole refill by BioShock's 2 ms
+ * slice. Yield at an existing check or block boundary; a long uninterrupted
+ * guest or native call can still exceed the slice. */
 static void (*plain_yield_hook)(void);
 static __thread int producer_mixing;
 static __thread unsigned producer_skips;
-/* A bound on the kept slice: 64 skipped checks are about a million back-edges, so
- * a spin-wait on another guest thread inside the mix would still hand over. */
+/* 64 skipped checks are 64 * RECOMP_YIELD_EVERY (65536) = 4194304 back-edges. */
 #define PRODUCER_SKIPS_MAX 64u
+#define PRODUCER_SLICE_NS 2000000ull
+static __thread uint64_t producer_slice_since;
+
+static int producer_slice_kept(void)
+{
+    return void_monotonic_ns() - producer_slice_since < PRODUCER_SLICE_NS;
+}
+
+static void producer_slice_restart(void)
+{
+    producer_slice_since = void_monotonic_ns();
+}
 
 /* What the mid-block hand-overs cost: the block's time waiting for the machine to come back. */
 static __thread uint32_t block_yields;
@@ -294,23 +303,27 @@ static void producer_hand_over(void)
 
 static void producer_yield_hook(void)
 {
-    if (producer_mixing && producer_skips < PRODUCER_SKIPS_MAX) { ++producer_skips; return; }
+    if (producer_mixing && producer_skips < PRODUCER_SKIPS_MAX && producer_slice_kept()) {
+        ++producer_skips;
+        return;
+    }
     if (!producer_mixing) { if (plain_yield_hook) plain_yield_hook(); return; }
     producer_hand_over();
+    producer_slice_restart();
 }
 
-/* kernel32!Sleep's thunk (threads.c Sleep_entry): FMOD's stream DSP (0x1102AF8C) calls Sleep(0) in every block
- * it mixes, and Sleep(0) hands the machine to any waiter: the game's thread kept it 40-50 ms during a new day's
- * autosave (the test tablet, 2026-11-21), and a few ms in every block elsewhere. While the producer mixes, Sleep(0)
- * keeps the slice as a back-edge's check does (64 at most, then the urgent hand-over); every other call, and
- * every other thread's, is the plain Sleep. */
+/* FMOD's stream DSP calls Sleep(0) in each block: apply the same refill budget.
+ * Other threads and nonzero Sleeps keep the original semantics. */
 static void_fn plain_sleep;
 
 static void producer_sleep(void)
 {
     if (!producer_mixing || ARG(0) != 0) { plain_sleep(); return; }
-    if (producer_skips < PRODUCER_SKIPS_MAX) ++producer_skips;
-    else producer_hand_over();
+    if (producer_skips < PRODUCER_SKIPS_MAX && producer_slice_kept()) ++producer_skips;
+    else {
+        producer_hand_over();
+        producer_slice_restart();
+    }
     g_eax = 0;
     g_esp += 8u;                                    /* stdcall Sleep(ms) */
 }
@@ -433,6 +446,7 @@ static void mixer_thread(void)
             if (!want || !atomic_load(&primary_started)) continue;
             int progress = 0, prefill = want > 1;
             uint32_t budget = void_audio_want();
+            producer_slice_restart();
             while (budget && !MEM8(st + ST_QUIT) && atomic_load(&primary_started)) {
                 if (carry_frames < 16u && !mix_one_block(st)) break;
                 uint32_t before = carry_frames;
@@ -442,6 +456,10 @@ static void mixer_thread(void)
                 if (!prefill || demand < budget) budget = demand;
                 progress |= carry_frames != before;
                 if (carry_frames >= 16u && !void_audio_room()) break;
+                if (!producer_slice_kept()) {
+                    producer_hand_over();
+                    producer_slice_restart();
+                }
             }
             if (!progress) idle(10);
         }

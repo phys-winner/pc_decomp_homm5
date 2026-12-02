@@ -230,7 +230,7 @@ class LauncherGameFlowTest(unittest.TestCase):
         spec = json.loads((ROOT / "android/port.json").read_text(encoding="utf-8"))
         self.assertEqual([m['id'] for m in spec['renderers']['modes']], ['gles', 'vulkan', 'vulkan-turnip', 'vulkan-panvk'])
         self.assertEqual(spec['renderers']['default'], 'gles')
-        every = ('vulkan', 'vulkan-turnip', 'vulkan-panvk', 'gles')
+        every = ('gles', 'vulkan', 'vulkan-turnip', 'vulkan-panvk')
         self.assertEqual({d['id']: tuple(d['renderers']) for d in spec['distributions']},
                          {'toe': every, 'hof': every, 'vanilla': every})
 

@@ -81,7 +81,8 @@ int main(void){
 class CheatMenuTest(unittest.TestCase):
     def test_actual_dialog_choices_and_late_dismissal(self):
         source = (ROOT / "android/app/src/org/homm5/port/GameActivity.java").read_text(encoding="utf-8")
-        methods = "\n".join(function(source, "    private " + signature) for signature in (
+        methods = function(source, "    static boolean russianWords()") + "\n" + "\n".join(
+            function(source, "    private " + signature) for signature in (
             "static String cheatText(", "void showCheatDialog(", "android.app.AlertDialog.Builder cheatBuilder(",
             "void confirmCheat(", "void showCheats(", "void showCheatOptions("))
         methods = methods.replace("android.app.AlertDialog", "Dialog").replace("android.widget.Toast", "Toast")
@@ -89,6 +90,10 @@ class CheatMenuTest(unittest.TestCase):
         harness = r'''
 import java.util.*;
 public class CheatDialogsCheck {
+    /* Host JVM locale is English on purpose. Production words follow `language`
+       (the launcher choice the live russianWords() reads), never Locale.getDefault(). */
+    static final String testLocale="en";
+    static { Locale.setDefault(Locale.forLanguageTag(testLocale)); }
     static String language="ru";
     static String edition="toe";
     String gameEdition(){return edition;}
@@ -164,6 +169,17 @@ public class CheatDialogsCheck {
         c.showCheats(40,4);assert toast.contains("Выберите своего героя");
         language="en";c.showCheats(41,0);assert c.cheatDialog.message.equals("Enable cheats for the current map?");
         assert c.cheatDialog.neutralText.equals("Console");
+        for (String code : new String[]{"ru", "uk", "be", null}) {
+            language = code;
+            assert russianWords() : String.valueOf(code);
+            assert cheatText("English", "Russian").equals("Russian");
+        }
+        for (String code : new String[]{"en", "de", "pl"}) {
+            language = code;
+            assert !russianWords() : code;
+            assert cheatText("English", "Russian").equals("English");
+        }
+        assert "en".equals(Locale.getDefault().getLanguage());
         System.out.println("PASS actual cheat dialogs: enable/decline, all actions, gold/army disclosure, twelve skills, submenu lifetime, RU/EN");
     }
 }

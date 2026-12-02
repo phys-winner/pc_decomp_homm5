@@ -78,6 +78,15 @@ int h5r_ui_redirected(const h5r_device *d)
     return d->ui_active && d->ui_img.backend && d->backbuffer && d->rt[0] == d->backbuffer;
 }
 
+/* The engine's 2D-quad helper also copies shadow maps and other scene data.
+ * Their alpha is data (shadow height), not coverage: alpha-aware UI kernels
+ * would turn white RGB with zero height black. Only display colour passes,
+ * including an adopted battle-transition target, use the UI filters. */
+int h5r_ui_color_pass(h5r_device *d)
+{
+    return d->rt[0] && (d->rt[0] == d->backbuffer || h5r_xt_target(d, d->rt[0]) != NULL);
+}
+
 /* The scale of the target drawn now against what the game sees: a transition target's backing (h5r_blur.c)
    or the interface image over a smaller scene; 0 when it is drawn as it is. */
 static int target_scale(const h5r_device *d, double *x, double *y)
@@ -454,11 +463,11 @@ uint64_t h5r_decode_modes(h5r_device *d, const h5r_lib_shader *vs, int vulkan, u
     return key;
 }
 
-char *h5r_gles_program_text(const char *body, const char *defines)
+char *h5r_gles_program_text(const char *body, const char *defines, int profile_minor)
 {
     size_t n = strlen(body) + strlen(defines) + 32;
     char *out = (char *)malloc(n);
-    snprintf(out, n, "#version 310 es\n%s%s", defines, body);
+    snprintf(out, n, "#version %d es\n%s%s", profile_minor == 0 ? 300 : 310, defines, body);
     return out;
 }
 
@@ -879,7 +888,7 @@ void h5r_draw_primitive(h5r_device *d, uint32_t type, uint32_t start, uint32_t p
     draw.vs = vs ? vs->lib : NULL;
     draw.ps = ps ? pixel_entry(d, ps) : NULL;
     if ((vs && !draw.vs) || (ps && !draw.ps)) return;     /* a shader without a program: logged at creation */
-    if (d3d_gl_ui_quads_drawing()) {
+    if (d3d_gl_ui_quads_drawing() && h5r_ui_color_pass(d)) {
         /* the player's UI filter for the interface's quads (d3d9_gl.c ui_filter_for_draw) */
         int f = d3d_gl_ui_filter_for_draw();
         draw.ui_filter = f == 0 ? H5R_UI_NEAREST : f == 2 ? H5R_UI_CUBIC : f == 3 ? H5R_UI_EASU : H5R_UI_OFF;

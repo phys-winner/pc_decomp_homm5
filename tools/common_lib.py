@@ -233,7 +233,9 @@ def load_receipt(modes, root=ROOT):
 
 
 def mode_flags(modes):
-    names = {"volatilemem": "volatile-memory", "thinlto": "thinlto", "check": "protocol-check"}
+    names = {"globalregs": "global-regs", "volatilemem": "volatile-memory", "pgogen": "pgo-generate",
+             "thinlto": "thinlto", "check": "protocol-check", "function-coverage": "function-coverage",
+             "shadermods": "shader-mods"}
     return [names[mode] for mode in modes]
 
 

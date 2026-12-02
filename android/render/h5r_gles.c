@@ -1,4 +1,4 @@
-/* OpenGL ES 3.2 backend of the native renderers (Painkiller's pkr_gles.c,
+/* OpenGL ES 3.x backend of the native renderers, started on 3.0 through 3.2 (Painkiller's pkr_gles.c,
  * wiki note 23, generalised for the Direct3D 9 surface Heroes V uses).
  *
  * Renderer state runs on the Direct3D caller. An optional submission
@@ -15,8 +15,11 @@
 #endif
 #include "h5r_internal.h"
 #include "h5r_spec.h"
+#include "h5r_gles_basevertex.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <dlfcn.h>
+#include <sys/system_properties.h>
 #include <android/native_window.h>
 #include <errno.h>
 #include <sched.h>
@@ -263,6 +266,7 @@ typedef struct gl_stage {
 typedef struct gl_program {
     uint32_t vs_uid, ps_uid;
     GLuint name;
+    GLint shadow_wrap_loc;       /* active only in the GLSL 300 PCF receiver */
     struct gl_program *next;
 } gl_program;
 
@@ -273,7 +277,7 @@ enum { RING_CHUNKS = 16, RING_CHUNK = 1u << 20 };
 typedef struct gl_ring {
     GLuint name;
     GLenum target;
-    uint32_t size, used, align, chunk_size, chunk;
+    uint32_t size, used, align, chunk_size, chunk, chunks;
     uint8_t *ptr;
     GLsync fence[RING_CHUNKS];
 } gl_ring;
@@ -295,7 +299,9 @@ typedef struct gl_state {
     uint32_t window_serial;
     uint64_t display_frame;
     int display_w, display_h, display_ok;
-    int gles_minor;
+    int gles_minor;             /* selected API/shader profile, not a forged GL version */
+    h5r_draw_base_fn draw_base;   /* NULL: attribute offset or index rebase */
+    int base_fallback_forced;
     int has_aniso, has_astc, has_s3tc;
     float max_aniso;
     h5r_buffer_storage_fn buffer_storage;
@@ -603,12 +609,14 @@ static int has_ext(const char *name)
     return 0;
 }
 
-static int ring_create(gl_ring *r, GLenum target, uint32_t chunk_size, uint32_t align)
+static int ring_create(gl_ring *r, GLenum target, uint32_t chunk_size, uint32_t chunks, uint32_t align)
 {
     memset(r, 0, sizeof *r);
+    if (!chunk_size || !chunks || chunks > RING_CHUNKS) return 0;
     r->target = target;
     r->chunk_size = chunk_size;
-    r->size = RING_CHUNKS * chunk_size;
+    r->chunks = chunks;
+    r->size = chunks * chunk_size;
     r->align = align;
     AUDIT_GL(gen_buffers, "glGenBuffers", 1, glGenBuffers(1, &r->name));
     AUDIT_GL(bind_buffer, "glBindBuffer", 0, glBindBuffer(GL_COPY_WRITE_BUFFER, r->name));
@@ -626,12 +634,58 @@ static int ring_create(gl_ring *r, GLenum target, uint32_t chunk_size, uint32_t 
     return 1;
 }
 
-/* Leaving a chunk fences what was drawn from it; entering one waits for its previous fence. */
-static void ring_next_chunk(gl_ring *r)
+/* gl_draw can leave a chunk and still read it: stream vertices then indices, or
+ * uniform binding 0 then binding 1, and a port block per part (h5r_xt_draw sets
+ * parts to at most XT_LAYERS, 32). UP copies are at most H5R_STREAM_CHUNK (2 MiB)
+ * plus a widened rebase, against 4 MiB stream chunks, so one draw crosses at most
+ * two stream chunks. Uniform packs are at most 256*16+64*16 bytes twice, one
+ * fixed-function block and 32 port blocks of 112 bytes; after one 1 MiB uniform
+ * chunk switch the rest fits. Holds are one slot per chunk of both rings. A
+ * second leave of a chunk this draw still uses fails the put. Fences are queued
+ * only after the last draw of gl_draw. Draws that do not switch chunks add none. */
+static int hold_ring_fences;
+struct held_leave { gl_ring *ring; uint32_t chunk; };
+enum { HELD_LEAVES = RING_CHUNKS + 8 };
+static struct held_leave held_leave[HELD_LEAVES];
+static uint32_t held_leave_n;
+
+/* 1: recorded. 0: caller fences now. -1: this draw already uses chunk or next. */
+static int ring_leave_held(gl_ring *r, uint32_t chunk, uint32_t next)
 {
-    uint32_t chunk = r->chunk, next = (chunk + 1) % RING_CHUNKS;
-    if (r->fence[chunk]) glDeleteSync(r->fence[chunk]);
-    r->fence[chunk] = AUDIT_GL_RESULT(GLsync, fence, "glFenceSync", 0, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
+    if (!hold_ring_fences || (r != &G.stream && r != &G.uniforms)) return 0;
+    for (uint32_t i = 0; i < held_leave_n; ++i)
+        if (held_leave[i].ring == r && (held_leave[i].chunk == chunk || held_leave[i].chunk == next)) return -1;
+    if (held_leave_n >= HELD_LEAVES) return -1;
+    held_leave[held_leave_n].ring = r;
+    held_leave[held_leave_n].chunk = chunk;
+    ++held_leave_n;
+    return 1;
+}
+
+static void held_fence_flush(void)
+{
+    hold_ring_fences = 0;
+    for (uint32_t i = 0; i < held_leave_n; ++i) {
+        gl_ring *r = held_leave[i].ring;
+        uint32_t chunk = held_leave[i].chunk;
+        if (!r || chunk >= r->chunks) continue;
+        if (r->fence[chunk]) glDeleteSync(r->fence[chunk]);
+        r->fence[chunk] = AUDIT_GL_RESULT(GLsync, fence, "glFenceSync", 0, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
+    }
+    held_leave_n = 0;
+}
+
+/* Leaving a chunk fences what was drawn from it; entering one waits for its previous fence.
+ * Returns 0 when the chunk cannot be left safely (the caller skips the upload). */
+static int ring_next_chunk(gl_ring *r)
+{
+    uint32_t chunk = r->chunk, next = (chunk + 1) % r->chunks;
+    int deferred = ring_leave_held(r, chunk, next);
+    if (deferred < 0) return 0;
+    if (!deferred) {
+        if (r->fence[chunk]) glDeleteSync(r->fence[chunk]);
+        r->fence[chunk] = AUDIT_GL_RESULT(GLsync, fence, "glFenceSync", 0, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
+    }
     if (r->fence[next]) {
         GLenum res = AUDIT_GL_RESULT(GLenum, wait, "glClientWaitSync", 0, glClientWaitSync(r->fence[next], GL_SYNC_FLUSH_COMMANDS_BIT, 0));
         if (res == GL_TIMEOUT_EXPIRED) {
@@ -647,6 +701,7 @@ static void ring_next_chunk(gl_ring *r)
     r->used = next * r->chunk_size;
     if (r == &G.ib) ++G.ib_epoch[next];
     if (r == &G.uniforms) memset(G.last_block_size, 0, sizeof G.last_block_size);
+    return 1;
 }
 
 /* `size` bytes into the ring; returns the offset (UINT32_MAX when larger than a chunk). */
@@ -655,7 +710,13 @@ static uint32_t ring_put_ordered(gl_ring *r, const void *data, uint32_t size, co
     uint32_t aligned = (size + r->align - 1) / r->align * r->align;
     if (aligned > r->chunk_size) return UINT32_MAX;
     uint32_t at = (r->used + r->align - 1) / r->align * r->align;
-    if (at + aligned > (r->chunk + 1) * r->chunk_size) { ring_next_chunk(r); at = r->used; }
+    if (at + aligned > (r->chunk + 1) * r->chunk_size) {
+        ring_next_chunk(r);
+        at = r->used;
+        /* A held chunk can refuse advancement. Validate capacity again before
+           writing, retaining the ring's failure/skip behavior. */
+        if (at + aligned > (r->chunk + 1) * r->chunk_size) return UINT32_MAX;
+    }
     uint8_t *dst = r->ptr ? r->ptr + at : NULL;
     if (!r->ptr) {
         AUDIT_GL(bind_buffer, "glBindBuffer", 0, glBindBuffer(GL_COPY_WRITE_BUFFER, r->name));
@@ -679,6 +740,9 @@ static uint32_t ring_put(gl_ring *r, const void *data, uint32_t size)
 {
     return ring_put_ordered(r, data, size, NULL, 0);
 }
+
+static uint8_t *base_scratch;
+static uint32_t base_scratch_bytes;
 
 static int gles_submit_enabled(int adreno, int override)
 {
@@ -737,15 +801,25 @@ static int gl_init(h5r_device *d)
         h5r_start_error("eglChooseConfig: no OpenGL ES 3 RGB888 window configuration");
         return 0;
     }
-    for (int minor = 2; minor >= 1 && !G.context; --minor) {
+    /* A strict profile cap exercises GLSL 300, manual link bindings and the
+       base-vertex fallback even if EGL returns a newer actual context. */
+    char profile_prop[92] = "";
+    __system_property_get("debug.homm5.gles_profile", profile_prop);
+    int profile_cap = !strcmp(profile_prop, "300") ? 0 : 2;
+    if (submit_dir) {
+        char profile_path[1024];
+        int len = snprintf(profile_path, sizeof profile_path, "%s/gles-profile-300", submit_dir);
+        if (len > 0 && (size_t)len < sizeof profile_path && access(profile_path, F_OK) == 0) profile_cap = 0;
+    }
+    for (int minor = profile_cap; minor >= 0 && !G.context; --minor) {
         const EGLint ctx[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, minor, EGL_NONE };
         G.context = eglCreateContext(G.display, G.config, EGL_NO_CONTEXT, ctx);
         if (G.context) G.gles_minor = minor;
     }
     if (!G.context) {
         EGLint error = eglGetError();
-        LOGGL("OpenGL ES 3.1 context failed %04X", error);
-        h5r_start_error("eglCreateContext: no OpenGL ES 3.1 or 3.2 context (EGL error %04X)", (unsigned)error);
+        LOGGL("OpenGL ES 3.0 context failed %04X", error);
+        h5r_start_error("eglCreateContext: no OpenGL ES 3.0, 3.1 or 3.2 context (EGL error %04X)", (unsigned)error);
         return 0;
     }
     const EGLint pb[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
@@ -760,6 +834,44 @@ static int gl_init(h5r_device *d)
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     const char *version = (const char *)glGetString(GL_VERSION);
     LOGGL("%s / %s / %s", vendor, renderer, version);
+    /* 3.2 core, else an advertised EXT/OES entry. A pointer is never enough on its own.
+       debug.homm5.gles_base=fallback or userdata/gles-base-fallback runs the 3.1 path on this device. */
+    char base_prop[92] = "";
+    __system_property_get("debug.homm5.gles_base", base_prop);
+    int force_base = profile_cap == 0 || !strcmp(base_prop, "fallback");
+    if (!force_base && submit_dir) {
+        char base_path[1024];
+        int base_len = snprintf(base_path, sizeof base_path, "%s/gles-base-fallback", submit_dir);
+        if (base_len > 0 && (size_t)base_len < sizeof base_path && access(base_path, F_OK) == 0) force_base = 1;
+    }
+    int ext_base = has_ext("GL_EXT_draw_elements_base_vertex");
+    int oes_base = has_ext("GL_OES_draw_elements_base_vertex");
+    h5r_draw_base_fn core_ptr = NULL, ext_ptr = NULL, oes_ptr = NULL;
+    if (G.gles_minor >= 2) {
+        core_ptr = (h5r_draw_base_fn)eglGetProcAddress("glDrawElementsBaseVertex");
+        if (!core_ptr) core_ptr = (h5r_draw_base_fn)dlsym(RTLD_DEFAULT, "glDrawElementsBaseVertex");
+    }
+    if (ext_base) ext_ptr = (h5r_draw_base_fn)eglGetProcAddress("glDrawElementsBaseVertexEXT");
+    if (oes_base) oes_ptr = (h5r_draw_base_fn)eglGetProcAddress("glDrawElementsBaseVertexOES");
+    G.base_fallback_forced = force_base;
+    G.draw_base = h5r_pick_draw_base(G.gles_minor, ext_base, oes_base, core_ptr, ext_ptr, oes_ptr, force_base);
+    h5q_draw_base_fn = G.draw_base;
+    GLint actual_major = 0, actual_minor = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &actual_major);
+    glGetIntegerv(GL_MINOR_VERSION, &actual_minor);
+    LOGGL("GL_VERSION %s (actual %d.%d; EGL requested 3.%d; selected profile 3.%d, GLSL %d%s)",
+        version ? version : "", actual_major, actual_minor, G.gles_minor, G.gles_minor,
+        G.gles_minor == 0 ? 300 : 310, profile_cap == 0 ? "; diagnostic cap" : "");
+    if (force_base)
+        LOGGL("base-vertex code path: forced fallback (debug.homm5.gles_profile=300, gles-profile-300, debug.homm5.gles_base=fallback or gles-base-fallback); advertised entry not used");
+    else if (G.draw_base && G.draw_base == core_ptr)
+        LOGGL("base-vertex code path: OpenGL ES 3.2 core");
+    else if (G.draw_base && G.draw_base == ext_ptr)
+        LOGGL("base-vertex code path: GL_EXT_draw_elements_base_vertex");
+    else if (G.draw_base)
+        LOGGL("base-vertex code path: GL_OES_draw_elements_base_vertex");
+    else
+        LOGGL("base-vertex code path: attribute offset or index rebase");
     /* This driver allocates large draw-time mappings for sparse indices into the guest geometry pool. */
     h5r_gles_compact_pool = vendor && renderer && version && !strcmp(vendor, "ARM") &&
         strstr(renderer, "Mali-G76") && strstr(version, "v1.r26p0");
@@ -810,6 +922,15 @@ static int gl_init(h5r_device *d)
     GLint v = 0;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &v); d3d_gl_limits.max_texture = (uint32_t)v;
     glGetIntegerv(GL_MAX_3D_TEXTURE_SIZE, &v); d3d_gl_limits.max_3d_texture = (uint32_t)v;
+    GLint combined_units = 0, pixel_units = 0, vertex_units = 0;
+    glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &combined_units);
+    glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &pixel_units);
+    glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, &vertex_units);
+    LOGGL("texture units combined=%d fragment=%d vertex=%d (need 32/16/4)", combined_units, pixel_units, vertex_units);
+    if (combined_units < 32 || pixel_units < 16 || vertex_units < 4) {
+        h5r_start_error("OpenGL ES texture unit limits below renderer requirements (32/16/4)");
+        return 0;
+    }
     d3d_gl_limits.max_draw_buffers = 1;
     d3d_gl_limits.max_anisotropy = G.max_aniso;
     G.buffer_storage = has_ext("GL_EXT_buffer_storage") ? (h5r_buffer_storage_fn)eglGetProcAddress("glBufferStorageEXT") : NULL;
@@ -825,8 +946,9 @@ static int gl_init(h5r_device *d)
     gl_audit_open();
     GLint align = 256;
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align);
-    ring_create(&G.uniforms, GL_UNIFORM_BUFFER, RING_CHUNK, align > 0 ? (uint32_t)align : 256);
-    ring_create(&G.stream, GL_ARRAY_BUFFER, H5R_STREAM_CHUNK, 16);
+    ring_create(&G.uniforms, GL_UNIFORM_BUFFER, RING_CHUNK, RING_CHUNKS, align > 0 ? (uint32_t)align : 256);
+    /* 8 x 4 MiB, still 32 MiB. H5R_STREAM_CHUNK stays 2 MiB for draw admission. */
+    ring_create(&G.stream, GL_ARRAY_BUFFER, 2u * H5R_STREAM_CHUNK, 8u, 16);
     G.frame = 1;
     glGenVertexArrays(1, &G.vao);
     glBindVertexArray(G.vao);
@@ -865,6 +987,10 @@ static void gl_shutdown(h5r_device *d)
     if (G.window) ANativeWindow_release(G.window);
     h5q_stop();
     free(G.samplers);
+    free(base_scratch);
+    base_scratch = NULL;
+    base_scratch_bytes = 0;
+    h5q_draw_base_fn = NULL;
     h5r_gles_compact_pool = 0;
     h5r_gles_adreno = 0;
     h5r_gles_direct_ib = 0;
@@ -1277,18 +1403,23 @@ static void buffers_trim(void)
 static uint32_t ib_reserve(uint32_t size)
 {
     gl_ring *r = &G.ib;
-    if (!r->name && !ring_create(r, GL_ELEMENT_ARRAY_BUFFER, 2u << 20, 4u)) return UINT32_MAX;
+    if (!r->name && !ring_create(r, GL_ELEMENT_ARRAY_BUFFER, 2u << 20, 16u, 4u)) return UINT32_MAX;
     if (!r->ptr || size > r->chunk_size) return UINT32_MAX;
     uint32_t aligned = (size + r->align - 1u) / r->align * r->align;
     uint32_t at = (r->used + r->align - 1u) / r->align * r->align;
-    if (at + aligned > (r->chunk + 1u) * r->chunk_size) { ring_next_chunk(r); at = r->used; }
+    if (at + aligned > (r->chunk + 1u) * r->chunk_size) { if (!ring_next_chunk(r)) return UINT32_MAX; at = r->used; }
     r->used = at + aligned;
     return at;
 }
 
 static int ib_ring_live(const gl_buf *g)
 {
-    return g->ib_live && G.ib.chunk_size && g->ib_epoch == G.ib_epoch[g->ib_at / G.ib.chunk_size];
+    if (!g->ib_live || !G.ib.chunk_size) return 0;
+    uint32_t chunk = g->ib_at / G.ib.chunk_size;
+    /* Epoch match only means this slot has not been recycled. A draw can still
+     * read the mirror after the chunk was left, and that leave fence does not
+     * cover the later draw. The shadow or the buffer's own name is the fallback. */
+    return chunk == G.ib.chunk && g->ib_epoch == G.ib_epoch[chunk];
 }
 
 static int ib_ring_write(gl_buf *g, uint32_t offset, uint32_t size, const void *data, int mode)
@@ -1431,6 +1562,16 @@ static void gl_buffer_destroy(h5r_device *d, h5r_buffer *b)
     b->backend = NULL;
 }
 
+static void *base_scratch_get(uint32_t bytes)
+{
+    if (bytes <= base_scratch_bytes) return base_scratch;
+    uint8_t *grown = (uint8_t *)realloc(base_scratch, bytes);
+    if (!grown) return NULL;
+    base_scratch = grown;
+    base_scratch_bytes = bytes;
+    return base_scratch;
+}
+
 /* ------------------------------------------------------------- programs */
 static GLuint compile(GLenum type, const char *src)
 {
@@ -1477,7 +1618,7 @@ static gl_stage *stage_get(int pixel, const h5r_lib_shader *lib, uint64_t varian
             h5r_shader_defines(defines + n, sizeof defines - n, 0, modes, 0, 0, 0, 0);
         }
     }
-    char *src = h5r_gles_program_text(body, defines);
+    char *src = h5r_gles_program_text(body, defines, G.gles_minor);
     if (h5r_trace_frame) LOGGL("%s %s source:\n%s", lib ? lib->name : "fixed-function", pixel ? "pixel" : "vertex", src);
     GLuint name = compile(pixel ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER, src);
     free(src);
@@ -1489,6 +1630,47 @@ static gl_stage *stage_get(int pixel, const h5r_lib_shader *lib, uint64_t varian
     s->next = G.stages[bucket];
     G.stages[bucket] = s;
     return name ? s : NULL;
+}
+
+/* ES 300 lacks sampler/UBO layout(binding). These are the declarations of
+ * h5r_translate.c and the shared FF/route shaders, with the same indexed UBO
+ * and sampler units as 310. Reflection skips inactive declarations normally.
+ * Proxies serialize all operations on the GL owner. Restore the actual cached
+ * program after sampler writes so linking never invalidates G.cur_program. */
+static void bind_program_300(GLuint prog)
+{
+    if (G.gles_minor != 0) return;
+    static const char *blocks[] = { "H5R_VS_CONST", "H5R_PS_CONST", "H5R_FF", "H5R_PORT", "H5R_ROUTE" };
+    static const GLuint bindings[] = { 0, 1, 2, 3, 0 };
+    for (unsigned i = 0; i < sizeof bindings / sizeof bindings[0]; ++i) {
+        GLuint index = glGetUniformBlockIndex(prog, blocks[i]);
+        if (index != GL_INVALID_INDEX) glUniformBlockBinding(prog, index, bindings[i]);
+    }
+    GLuint saved = G.cur_program;
+    glUseProgram(prog);
+    for (unsigned i = 0; i < 20; ++i) {
+        char name[32];
+        snprintf(name, sizeof name, "%s_s%u", i < 16 ? "ps" : "vs", i < 16 ? i : i - 16);
+        GLint loc = glGetUniformLocation(prog, name);
+        if (loc >= 0) glUniform1i(loc, (GLint)(4 + i));
+    }
+    static const char *kinds[] = { "2d", "cube", "vol" };
+    for (unsigned i = 0; i < 8; ++i) for (unsigned k = 0; k < 3; ++k) {
+        char name[32];
+        snprintf(name, sizeof name, "ff_%s%u", kinds[k], i);
+        GLint loc = glGetUniformLocation(prog, name);
+        if (loc >= 0) glUniform1i(loc, (GLint)(4 + i));
+    }
+    glUseProgram(saved);
+}
+
+static void shadow_address(h5r_device *d, const gl_program *p)
+{
+    if (p->shadow_wrap_loc < 0) return;
+    uint32_t scratch[14];
+    const uint32_t *ss = h5r_stage_states(d, 1, scratch);
+    /* sampler_for maps out-of-range enums to REPEAT (D3DTADDRESS_WRAP). */
+    glUniform2i(p->shadow_wrap_loc, (GLint)(ss[1] < 6 ? ss[1] : 1), (GLint)(ss[2] < 6 ? ss[2] : 1));
 }
 
 static gl_program *program_get(h5r_device *d, const h5r_draw *draw)
@@ -1521,6 +1703,8 @@ static gl_program *program_get(h5r_device *d, const h5r_draw *draw)
         glDeleteProgram(prog);
         prog = 0;
     }
+    if (prog) bind_program_300(prog);
+    p->shadow_wrap_loc = prog && G.gles_minor == 0 ? glGetUniformLocation(prog, "h5r_shadow_wrap") : -1;
     p->name = prog;
     p->next = G.programs[slot];
     G.programs[slot] = p;
@@ -1564,34 +1748,54 @@ static int gl_vertex_format(uint8_t type, GLint *size, GLenum *gltype, GLboolean
     }
 }
 
-/* Every input location of the vertex half from its declaration element; `up` the UP data's ring offset. */
+/* Binding of one declared input before a base-vertex shift. 0 when this location is not fetched. */
+static int attr_binding(h5r_device *d, const h5r_draw *draw, uint32_t loc, uint32_t up,
+    GLuint *buffer, uint32_t *stride, int64_t *raw, GLint *size, GLenum *type, GLboolean *norm)
+{
+    uint32_t inputs = draw->vs ? draw->vs->input_mask : H5R_FF_INPUTS;
+    if (!(inputs & (1u << loc))) return 0;
+    const d3d_vertex_element *e = h5r_input_element(d, draw->vs, loc);
+    if (!e || !gl_vertex_format(e->type, size, type, norm)) return 0;
+    if (draw->up_vertices) {
+        if (e->stream) return 0;
+        *buffer = G.stream.name;
+        *stride = draw->up_stride;
+        *raw = (int64_t)up + (int64_t)e->offset;
+        return 1;
+    }
+    h5r_buffer *b = e->stream < 16 ? (h5r_buffer *)d->st.streams[e->stream] : NULL;
+    gl_buf *g = b ? (gl_buf *)b->backend : NULL;
+    if (!g) return 0;
+    buf_mark_used(g);
+    *buffer = g->name;
+    *stride = d->st.stream_stride[e->stream];
+    *raw = (int64_t)d->st.stream_offset[e->stream] + (int64_t)e->offset;
+    return 1;
+}
+
+/* 1 when `base` can be added to every fetched attribute without a negative pointer. */
+static int base_shift_ok(h5r_device *d, const h5r_draw *draw, uint32_t up, int32_t base)
+{
+    for (uint32_t loc = 0; loc < 16; ++loc) {
+        GLuint buffer; uint32_t stride; int64_t raw; GLint size; GLenum type; GLboolean norm;
+        uintptr_t offset;
+        if (!attr_binding(d, draw, loc, up, &buffer, &stride, &raw, &size, &type, &norm)) continue;
+        if (!h5r_base_attrib_offset(raw, stride, base, &offset)) return 0;
+    }
+    return 1;
+}
+
+/* Every input location of the vertex half from its declaration element; `up` the UP data's ring offset.
+ * `base_shift` moves the binding (the 3.1 attribute fallback). It is zero when the draw uses the core
+ * entry or rewritten indices. */
 static void setup_vertices(h5r_device *d, const h5r_draw *draw, int32_t base_shift, uint32_t up)
 {
     uint32_t wanted = 0;
-    uint32_t inputs = draw->vs ? draw->vs->input_mask : H5R_FF_INPUTS;
     for (uint32_t loc = 0; loc < 16; ++loc) {
-        if (!(inputs & (1u << loc))) continue;
-        const d3d_vertex_element *e = h5r_input_element(d, draw->vs, loc);
-        if (!e) continue;
-        GLint size; GLenum type; GLboolean norm;
-        if (!gl_vertex_format(e->type, &size, &type, &norm)) continue;
-        GLuint buffer;
-        uint32_t stride;
+        GLuint buffer; uint32_t stride; int64_t raw; GLint size; GLenum type; GLboolean norm;
+        if (!attr_binding(d, draw, loc, up, &buffer, &stride, &raw, &size, &type, &norm)) continue;
         uintptr_t offset;
-        if (draw->up_vertices) {
-            if (e->stream) continue;
-            buffer = G.stream.name;
-            stride = draw->up_stride;
-            offset = up + e->offset;
-        } else {
-            h5r_buffer *b = e->stream < 16 ? (h5r_buffer *)d->st.streams[e->stream] : NULL;
-            gl_buf *g = b ? (gl_buf *)b->backend : NULL;
-            if (!g) continue;
-            buf_mark_used(g);
-            buffer = g->name;
-            stride = d->st.stream_stride[e->stream];
-            offset = d->st.stream_offset[e->stream] + e->offset + (uintptr_t)((int64_t)base_shift * stride);
-        }
+        if (!h5r_base_attrib_offset(raw, stride, base_shift, &offset)) continue;
         wanted |= 1u << loc;
         if (G.attr[loc].buf != buffer || G.attr[loc].size != size || G.attr[loc].type != type ||
             G.attr[loc].norm != norm || G.attr[loc].stride != (GLsizei)stride || G.attr[loc].offset != offset) {
@@ -1708,8 +1912,16 @@ static GLenum gl_blend_op(uint32_t op)
     return ops[op < 6 ? op : 1];
 }
 
-static void apply_raster(h5r_device *d, int has_depth)
+/* D3D9 specifies normalized depth bias; GL uses units of the actual depth format.
+ * Floating depth retains the previous D24-based approximation. */
+static float gl_depth_bias_scale(GLenum internal)
 {
+    return internal == GL_DEPTH_COMPONENT16 ? 65535.0f : 16777215.0f;
+}
+
+static void apply_raster(h5r_device *d, const gl_tex *depth)
+{
+    int has_depth = depth != NULL;
     const uint32_t *rs = d->st.rs;
     const gl_raster *old = &G.raster;
     int reset = !G.raster_valid;
@@ -1725,9 +1937,13 @@ static void apply_raster(h5r_device *d, int has_depth)
         .color_mask = rs[168] & 15u, .cull = rs[22], .scissor_test = rs[174] != 0,
         .depth_range = { d->st.viewport_z[0], d->st.viewport_z[1] },
     };
-    memcpy(&next.bias[0], &rs[195], 4);
-    memcpy(&next.bias[1], &rs[175], 4);
-    next.bias_enabled = has_depth && (next.bias[0] != 0.0f || next.bias[1] != 0.0f);
+    float raw_bias, slope;
+    memcpy(&raw_bias, &rs[195], 4);
+    memcpy(&slope, &rs[175], 4);
+    /* Scaled units sit in the cached bias, so a new depth format reissues glPolygonOffset. */
+    next.bias[0] = raw_bias * gl_depth_bias_scale(depth ? depth->internal : 0);
+    next.bias[1] = slope;
+    next.bias_enabled = has_depth && (raw_bias != 0.0f || slope != 0.0f);
     h5r_scale_rect(d, d->st.viewport, next.viewport);
     if (next.scissor_test) h5r_scale_rect(d, d->st.scissor, next.scissor);
 
@@ -1783,7 +1999,7 @@ static void apply_raster(h5r_device *d, int has_depth)
         if (next.bias_enabled) glEnable(GL_POLYGON_OFFSET_FILL); else glDisable(GL_POLYGON_OFFSET_FILL);
     }
     if (next.bias_enabled && (reset || !old->bias_enabled || memcmp(old->bias, next.bias, sizeof next.bias)))
-        glPolygonOffset(next.bias[1], next.bias[0] * 16777215.0f);
+        glPolygonOffset(next.bias[1], next.bias[0]);
     if (reset || memcmp(old->viewport, next.viewport, sizeof next.viewport)) {
         const uint32_t *vp = next.viewport;
         glViewport((GLint)vp[0], (GLint)vp[1], (GLsizei)vp[2], (GLsizei)vp[3]);
@@ -1889,16 +2105,36 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
     bind_targets(d, c, &zt);
     gl_program *p = program_get(d, draw);
     if (!p) return;
+    hold_ring_fences = 1;
     if (G.cur_program != p->name) { AUDIT_GL(program, "glUseProgram", 0, glUseProgram(p->name)); G.cur_program = p->name; }
+    shadow_address(d, p);
     uint32_t up = 0, up_index = 0;
-    if (draw->up_vertices || draw->up_indices) {
-        if (draw->up_vertices) up = ring_put_ordered(&G.stream, draw->up_vertices, draw->up_vertex_bytes,
+    if (draw->up_vertices) {
+        up = ring_put_ordered(&G.stream, draw->up_vertices, draw->up_vertex_bytes,
             draw->up_vertex_order, draw->up_stride);
-        if (up != UINT32_MAX && draw->up_indices) up_index = ring_put(&G.stream, draw->up_indices, draw->up_index_bytes);
-        if (up == UINT32_MAX || up_index == UINT32_MAX) {
+        if (up == UINT32_MAX) {
             static int logged;
             if (logged++ < 8) LOGGL("draw of %u vertex and %u index bytes is larger than a stream chunk: skipped",
                 draw->up_vertex_bytes, draw->up_index_bytes);
+            held_fence_flush();
+            return;
+        }
+    }
+    /* Core 3.2 (or an advertised extension) keeps the indexed draw's base. Otherwise shift attribute
+       bindings when that stays non-negative, else rewrite indices. The draw's base_vertex is unchanged. */
+    int32_t shift = 0;
+    int rebase = 0;
+    if (draw->indexed && draw->base_vertex && !G.draw_base) {
+        if (base_shift_ok(d, draw, up, draw->base_vertex)) shift = draw->base_vertex;
+        else rebase = 1;
+    }
+    if (draw->up_indices && !rebase) {
+        up_index = ring_put(&G.stream, draw->up_indices, draw->up_index_bytes);
+        if (up_index == UINT32_MAX) {
+            static int logged;
+            if (logged++ < 8) LOGGL("draw of %u vertex and %u index bytes is larger than a stream chunk: skipped",
+                draw->up_vertex_bytes, draw->up_index_bytes);
+            held_fence_flush();
             return;
         }
     }
@@ -1906,7 +2142,7 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
         ++gl_audit.counts[GL_AUDIT_stream_vertex];
         gl_audit.amounts[GL_AUDIT_stream_vertex] += draw->up_vertex_bytes;
     }
-    setup_vertices(d, draw, 0, up);
+    setup_vertices(d, draw, shift, up);
     static uint8_t constants[256 * 16 + 64 * 16];
     if (draw->vs) upload_block(0, constants, h5r_pack_constants(draw->vs, &d->st, constants, sizeof constants));
     if (draw->ps) upload_block(1, constants, h5r_pack_constants(draw->ps, &d->st, constants, sizeof constants));
@@ -1920,68 +2156,118 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
     upload_block(3, &port, sizeof port);
     bind_textures(d, draw, &c[0]);
     gl_tex *zt_gl = zt.img ? (gl_tex *)zt.img->backend : NULL;
-    apply_raster(d, zt_gl != NULL);
+    apply_raster(d, zt_gl);
     GLenum prim = gl_prim(draw->primitive);
     /* a battle transition's layers: one quad a part, each with its own blur step and edges */
     int parts = draw->parts > 1 ? draw->parts : 1;
     uint32_t per = draw->count / (uint32_t)parts;
     if (draw->indexed) {
-        GLuint ebo;
-        GLenum type;
-        uintptr_t offset;
+        GLuint ebo = 0;
+        GLenum type = GL_UNSIGNED_SHORT;
+        uintptr_t offset = 0;
         int32_t base = draw->base_vertex;
         uint32_t isize;
+        const uint8_t *cpu = NULL;
+        uint64_t cpu_bytes = 0;
+        int cpu32 = 0;
         if (draw->up_indices) {
             ebo = G.stream.name;
             type = draw->up_index32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
             isize = draw->up_index32 ? 4u : 2u;
             offset = up_index;
             base = draw->base_vertex;          /* 0 for UP data; the pool's streamed indices keep theirs */
+            cpu = (const uint8_t *)draw->up_indices;
+            cpu_bytes = draw->up_index_bytes;
+            cpu32 = draw->up_index32;
         } else if (h5r_gles_direct_ib && d->st.indices &&
                    (((h5r_buffer *)d->st.indices)->usage & D3DUSAGE_DYNAMIC)) {
             h5r_buffer *ib = (h5r_buffer *)d->st.indices;
             gl_buf *g = ib ? (gl_buf *)ib->backend : NULL;
-            if (!g) return;
+            if (!g) { held_fence_flush(); return; }
             isize = ib->format == 102 ? 4u : 2u;
-            uint32_t bytes = per * (uint32_t)parts * isize;
-            uint32_t from = draw->start * isize;
-            int covered = ib_ring_live(g) && from >= g->ib_lo && (uint64_t)from + bytes <= g->ib_hi;
+            cpu32 = isize == 4u;
+            if ((uint64_t)per > UINT64_MAX / isize || (uint64_t)per * isize > UINT64_MAX / (uint32_t)parts
+                || (uint64_t)draw->start > UINT64_MAX / isize) { held_fence_flush(); return; }
+            uint64_t span = (uint64_t)per * isize * (uint32_t)parts;
+            uint64_t from = (uint64_t)draw->start * isize;
+            if (span > UINT32_MAX || from > UINT32_MAX) { held_fence_flush(); return; }
+            uint32_t bytes = (uint32_t)span;
+            int covered = ib_ring_live(g) && from >= g->ib_lo && from + span <= g->ib_hi;
             if (covered) {
                 ebo = G.ib.name;
                 type = isize == 4u ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-                offset = g->ib_at + from;
+                offset = g->ib_at + (uint32_t)from;
                 base = draw->base_vertex;
-            } else if (ib->shadow && (uint64_t)from + bytes <= ib->size) {
+                if (G.ib.ptr) { cpu = G.ib.ptr + g->ib_at + (uint32_t)from; cpu_bytes = g->ib_hi - (uint32_t)from; }
+            } else if (ib->shadow && from + span <= ib->size) {
                 /* The mirror missed this draw. Copy just these indices, leaving the mirror's
-                   base alone so a later lock still owns its slot. */
-                uint32_t at = ring_put(&G.stream, (const uint8_t *)GPTR(ib->shadow) + from, bytes);
-                if (at == UINT32_MAX) return;
-                ebo = G.stream.name;
+                   base alone so a later lock still owns its slot. A rebase writes its own copy. */
+                cpu = (const uint8_t *)GPTR(ib->shadow) + (uint32_t)from;
+                cpu_bytes = ib->size - (uint32_t)from;
+                if (!rebase) {
+                    uint32_t at = ring_put(&G.stream, cpu, bytes);
+                    if (at == UINT32_MAX) { held_fence_flush(); return; }
+                    ebo = G.stream.name;
+                    offset = at;
+                }
                 type = isize == 4u ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-                offset = at;
                 base = draw->base_vertex;
             } else {
                 buf_mark_used(g);
                 ebo = g->name;
                 type = isize == 4u ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-                offset = (uintptr_t)draw->start * isize;
+                offset = (uintptr_t)from;
+                if (ib->shadow && from <= ib->size) { cpu = (const uint8_t *)GPTR(ib->shadow) + (uint32_t)from; cpu_bytes = ib->size - (uint32_t)from; }
             }
         } else {
             h5r_buffer *ib = (h5r_buffer *)d->st.indices;
             gl_buf *g = ib ? (gl_buf *)ib->backend : NULL;
-            if (!g) return;
+            if (!g) { held_fence_flush(); return; }
             buf_mark_used(g);
             ebo = g->name;
             type = ib->format == 102 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
             isize = ib->format == 102 ? 4u : 2u;
-            offset = (uintptr_t)draw->start * isize;
+            cpu32 = isize == 4u;
+            if ((uint64_t)draw->start > UINT64_MAX / isize) { held_fence_flush(); return; }
+            uint64_t from = (uint64_t)draw->start * isize;
+            if (from > UINT32_MAX) { held_fence_flush(); return; }
+            offset = (uintptr_t)from;
+            if (ib->shadow && from <= ib->size) { cpu = (const uint8_t *)GPTR(ib->shadow) + (uint32_t)from; cpu_bytes = ib->size - (uint32_t)from; }
         }
-        if (G.cur_ebo != ebo) { AUDIT_GL(bind_buffer, "glBindBuffer", 0, glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo)); G.cur_ebo = ebo; }
+        if (!rebase && G.cur_ebo != ebo) { AUDIT_GL(bind_buffer, "glBindBuffer", 0, glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo)); G.cur_ebo = ebo; }
         for (int part = 0; part < parts; ++part) {
             if (part) { h5r_port_block_part(draw, part, &port); upload_block(3, &port, sizeof port); }
+            if (rebase) {
+                int range_ok = isize && per <= UINT32_MAX / 4u && (uint64_t)per <= UINT64_MAX / isize;
+                uint64_t part_off = range_ok ? (uint64_t)part * (uint64_t)per * isize : UINT64_MAX;
+                uint64_t part_bytes = range_ok ? (uint64_t)per * isize : UINT64_MAX;
+                range_ok = range_ok && cpu && part_off <= cpu_bytes && part_bytes <= cpu_bytes - part_off;
+                const uint8_t *slice = range_ok ? cpu + part_off : NULL;
+                uint32_t scratch_bytes = range_ok ? per * 4u : 0;
+                void *scratch = slice ? base_scratch_get(scratch_bytes) : NULL;
+                int out32 = 0;
+                uint32_t at = UINT32_MAX;
+                if (scratch && h5r_rebase_indices(slice, cpu32, per, base, scratch, scratch_bytes, &out32))
+                    at = ring_put(&G.stream, scratch, per * (out32 ? 4u : 2u));
+                if (at == UINT32_MAX) {
+                    static int logged;
+                    if (logged++ < 8) LOGGL("base vertex %d has no 3.1 index rebase for %u indices: draw skipped", base, per);
+                    continue;
+                }
+                if (G.cur_ebo != G.stream.name) {
+                    AUDIT_GL(bind_buffer, "glBindBuffer", 0, glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, G.stream.name));
+                    G.cur_ebo = G.stream.name;
+                }
+                AUDIT_GL(draw, "glDrawElements", (GLsizei)per, glDrawElements(prim, (GLsizei)per,
+                    out32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, (const void *)(uintptr_t)at));
+                continue;
+            }
             const void *at = (const void *)(offset + (uintptr_t)part * per * isize);
-            if (base) AUDIT_GL(draw, "glDrawElementsBaseVertex", (GLsizei)per, glDrawElementsBaseVertex(prim, (GLsizei)per, type, at, base));
-            else AUDIT_GL(draw, "glDrawElements", (GLsizei)per, glDrawElements(prim, (GLsizei)per, type, at));
+            int32_t call_base = base - shift;
+            if (call_base) {
+                h5q_draw_base_fn = G.draw_base;
+                AUDIT_GL(draw, "glDrawElementsBaseVertex", (GLsizei)per, glDrawElementsBaseVertex(prim, (GLsizei)per, type, at, call_base));
+            } else AUDIT_GL(draw, "glDrawElements", (GLsizei)per, glDrawElements(prim, (GLsizei)per, type, at));
         }
     } else {
         GLint first = draw->up_vertices ? 0 : (GLint)draw->start;
@@ -1990,6 +2276,7 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
             AUDIT_GL(draw, "glDrawArrays", (GLsizei)per, glDrawArrays(prim, first + (GLint)(part * per), (GLsizei)per));
         }
     }
+    held_fence_flush();
     if (h5r_trace_frame) gl_check("draw");
 }
 
@@ -2061,6 +2348,7 @@ static GLuint link_program(const char *vs_src, const char *fs_src)
             prog = 0;
         }
     }
+    if (prog) bind_program_300(prog);
     if (vs) glDeleteShader(vs);
     if (fs) glDeleteShader(fs);
     return prog;
@@ -2073,9 +2361,9 @@ static int gamma_present(h5r_device *d, gl_tex *bb, int32_t x, int32_t y, int32_
 {
     if (d->gamma_identity || G.gamma_failed) return 0;
     if (!G.gamma_program) {
-        static const char *vs_src = "#version 310 es\nout highp vec2 uv;\n"
+        static const char *vs_src = "#version 300 es\nout highp vec2 uv;\n"
             "void main(){vec2 p=vec2(gl_VertexID&1,gl_VertexID>>1)*2.0;uv=vec2(p.x,1.0-p.y);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
-        static const char *fs_src = "#version 310 es\nprecision highp float;\nin highp vec2 uv;\n"
+        static const char *fs_src = "#version 300 es\nprecision highp float;\nin highp vec2 uv;\n"
             "uniform highp sampler2D image;uniform highp sampler2D lut;layout(location=0)out vec4 color;\n"
             "float ramp(float v,int c){float x=clamp(v,0.0,1.0)*255.0;float i=floor(x);\n"
             " float a=texelFetch(lut,ivec2(int(i),0),0)[c],b=texelFetch(lut,ivec2(min(int(i)+1,255),0),0)[c];return mix(a,b,x-i);}\n"
@@ -2134,8 +2422,8 @@ static void route_present(int32_t x, int32_t y, int32_t w, int32_t h, EGLint sw,
     if (!G.route_program) {
         const h5r_lib_builtin *bv = &h5r_shader_library.builtins[H5R_BUILTIN_ROUTE_VS];
         const h5r_lib_builtin *bf = &h5r_shader_library.builtins[H5R_BUILTIN_ROUTE_PS];
-        char *vt = h5r_gles_program_text(h5r_shader_library.text + bv->gles, "");
-        char *ft = h5r_gles_program_text(h5r_shader_library.text + bf->gles, "");
+        char *vt = h5r_gles_program_text(h5r_shader_library.text + bv->gles, "", G.gles_minor);
+        char *ft = h5r_gles_program_text(h5r_shader_library.text + bf->gles, "", G.gles_minor);
         GLuint prog = link_program(vt, ft);
         free(vt);
         free(ft);
@@ -2329,8 +2617,8 @@ static GLuint filter_program(int kind)
     const h5r_lib_builtin *bf = h5r_shader_library.builtins ? &h5r_shader_library.builtins[ps[kind]] : NULL;
     GLuint prog = 0;
     if (bv && bf && bv->gles != 0xFFFFFFFFu && bf->gles != 0xFFFFFFFFu) {
-        char *vt = h5r_gles_program_text(h5r_shader_library.text + bv->gles, "");
-        char *ft = h5r_gles_program_text(h5r_shader_library.text + bf->gles, "");
+        char *vt = h5r_gles_program_text(h5r_shader_library.text + bv->gles, "", G.gles_minor);
+        char *ft = h5r_gles_program_text(h5r_shader_library.text + bf->gles, "", G.gles_minor);
         prog = link_program(vt, ft);
         free(vt);
         free(ft);

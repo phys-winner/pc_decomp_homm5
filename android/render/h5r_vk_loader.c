@@ -18,7 +18,6 @@
 #include "replacements/vulkan_driver.h"
 #include <limits.h>
 #include <stdlib.h>
-#include <sys/system_properties.h>
 #include <unistd.h>
 
 #define H5R_TURNIP_DRIVER "libh5turnip.so"
@@ -71,10 +70,11 @@ static PFN_vkGetInstanceProcAddr open_driver(char *error, size_t size)
             snprintf(error, size, "%s", page_error ? page_error : "PanVK requires an accessible Mali GPU (/dev/mali0)");
             return NULL;
         }
-        char product[PROP_VALUE_MAX];
-        /* The begonia gralloc cannot display the image layout PanVK otherwise selects (BioShock, Frostpunk). */
-        if (__system_property_get("ro.product.device", product) > 0 && !strcmp(product, "begonia"))
-            setenv("MESA_GRALLOC_LINEAR", "1", 0);
+        /* Some gralloc implementations cannot display PanVK's compressed window buffers. */
+        const char *option = getenv("PORT_OPTION_MESA_GRALLOC_LINEAR");
+        int wanted = !option || strcmp(option, "0");
+        setenv("MESA_GRALLOC_LINEAR", wanted ? "1" : "0", 1);
+        LOGVKL("PanVK linear window buffers: %s", wanted ? "on" : "off");
     } else {
         /* Adreno 650 can hang in Turnip's GMEM path when the adventure map first renders. */
         setenv("TU_DEBUG", "sysmem", 0);

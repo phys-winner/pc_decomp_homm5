@@ -33,9 +33,13 @@ class android {
    Builder setPositiveButton(int text,Click click){return setPositiveButton(Integer.toString(text),click);}
    Builder setNegativeButton(String text,Click click){d.negativeText=text;d.negative=click;return this;}
    Builder setOnCancelListener(Cancel cancel){d.canceled=cancel;return this;}
+   AlertDialog create(){return d;}
    AlertDialog show(){d.visible=true;return d;}
   }
-  void dismiss(){visible=false;}
+  Cancel dismissed;
+  void setOnDismissListener(Cancel listener){dismissed=listener;}
+  void show(){visible=true;}
+  void dismiss(){visible=false;if(dismissed!=null)dismissed.run(this);}
   void yes(){positive.run(this,0);dismiss();}void no(){negative.run(this,0);dismiss();}
   void cancel(){canceled.run(this);dismiss();}
  }}
@@ -146,6 +150,7 @@ class StartupOriginalWarningTest(unittest.TestCase):
         actual = constants + "\n" + function(source, "    static boolean russianWords()")
         actual += "\n" + function(source, "    private static String text(int id)")
         actual += "\n" + function(source, "    private void startLibrary(boolean allowUnsupported)")
+        actual += "\n" + function(source, "    private void showStartupDialog(")
         with tempfile.TemporaryDirectory(prefix="homm5-start-warning-") as folder:
             out = Path(folder)
             src = out / "GameActivity.java"

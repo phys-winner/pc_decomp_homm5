@@ -113,6 +113,31 @@ int void_android_display_size(int *w, int *h)
     return valid;
 }
 
+/* Java supplies display DPI; convert physical millimetres into backbuffer coordinates. */
+static float touch_dpi_x = 160, touch_dpi_y = 160;
+JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeTouchMetrics(JNIEnv *env, jclass type,
+        jfloat xdpi, jfloat ydpi)
+{
+    (void)env; (void)type;
+    pthread_mutex_lock(&window_lock);
+    if (isfinite(xdpi) && xdpi >= 80 && xdpi <= 1000) touch_dpi_x = xdpi;
+    if (isfinite(ydpi) && ydpi >= 80 && ydpi <= 1000) touch_dpi_y = ydpi;
+    pthread_mutex_unlock(&window_lock);
+}
+
+int void_android_touch_mm(float mm, float *x, float *y)
+{
+    int bw, bh; void_input_screen_size(&bw, &bh);
+    pthread_mutex_lock(&window_lock);
+    int pw = display_width, ph = display_height;
+    float dx = touch_dpi_x, dy = touch_dpi_y;
+    pthread_mutex_unlock(&window_lock);
+    if (!isfinite(mm) || mm <= 0 || bw <= 0 || bh <= 0 || pw <= 0 || ph <= 0) return 0;
+    *x = mm * dx / 25.4f * (float)bw / (float)pw;
+    *y = mm * dy / 25.4f * (float)bh / (float)ph;
+    return 1;
+}
+
 int void_android_render_ready(void)
 {
     pthread_mutex_lock(&window_lock);
@@ -506,6 +531,28 @@ void void_android_army_actions(uint32_t generation,float x,float y)
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
         void_log("[touch] army actions callback failed");
+    }
+    if (attached) (*jvm)->DetachCurrentThread(jvm);
+}
+
+void void_android_resource_panel(const int32_t stock[7], const int32_t income[7])
+{
+    if (!jvm || !activity) return;
+    JNIEnv *env = NULL;
+    int attached = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED;
+    if (attached && (*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK) return;
+    if (!env) return;
+    jintArray values = (*env)->NewIntArray(env, 14);
+    if (values) {
+        (*env)->SetIntArrayRegion(env, values, 0, 7, (const jint *)stock);
+        (*env)->SetIntArrayRegion(env, values, 7, 7, (const jint *)income);
+        jmethodID callback = (*env)->GetStaticMethodID(env, (jclass)activity, "onResourcePanel", "([I)V");
+        if (callback) (*env)->CallStaticVoidMethod(env, (jclass)activity, callback, values);
+        (*env)->DeleteLocalRef(env, values);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        void_log("[touch] resource panel callback failed");
     }
     if (attached) (*jvm)->DetachCurrentThread(jvm);
 }

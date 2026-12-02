@@ -59,6 +59,8 @@ NATIVE_OVERRIDES = ("sub_1102BC0B", "sub_110277DD", "sub_1102B103",
                     "sub_1102B716", "sub_1102B7CA", "sub_1102B844", "sub_1102B8A8",
                     "sub_1102B9C5", "sub_1102BAB5", "sub_1102BABE",
                     "sub_1102BE47", "sub_1102D53A",
+                    # Native Lua interpreter (one edition-specific entry, lua_vm.c).
+                    "sub_004C8CB0",
                     # Touch tooltips (android/host/touch_engine.c): the CWindowScreen
                     # tooltip tracker update and the hover-timeout getter.
                     "sub_008863A0", "sub_006B92E0",
@@ -785,6 +787,13 @@ def host_sources(shared=False):
     return sources
 
 
+def host_source_flags(source, edition):
+    """Integer Lua edition selection belongs only to its interpreter TU."""
+    if Path(source).name == "lua_vm.c":
+        return ["-DLUA_VM_EDITION=" + str(EDITION_IDS.index(edition))]
+    return []
+
+
 def launcher_native():
     """The shared launcher base's native headers (replacements/vulkan_driver.h, panvk_identity.h): the
     Vulkan renderer opens its driver with the function the launcher's probe uses. PORT_LAUNCHER, else
@@ -1097,7 +1106,7 @@ def main():
             if rewritten != text:
                 source = coverage.write_copy(rewritten, "host", "host", original.name)
                 extra = extra + ["-I" + str(original.parent)]
-        flags = host_flags + extra + coverage_flags
+        flags = host_flags + host_source_flags(original, EDITION) + extra + coverage_flags
         from native_routes import NATIVE_SOURCES, native_diagnostic_flags
         if original.name in NATIVE_SOURCES:
             flags = native_diagnostic_flags(flags, GENERATED_FLAGS)

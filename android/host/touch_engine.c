@@ -57,6 +57,9 @@ static void void_android_combat_overlay(uint32_t generation, uint32_t hint_epoch
 #endif
 static uint32_t scratch;
 static int touch_mode;
+#ifdef VOID_ANDROID_APP
+static int resource_requested;
+#endif
 static uint64_t cursor_started_ns;
 static float touch_cursor_x = -1, touch_cursor_y = -1;
 static struct { uint32_t screen; float x, y; uint64_t frame; int pending; } pointer_text;
@@ -496,6 +499,11 @@ static struct { uint32_t screen, root, row, icon, left, right; uint64_t frame; f
 
 static int tooltip_held(void)
 {
+#ifdef VOID_ANDROID_APP
+    /* A classified finger resource tap explicitly owns native formatting, even after END.
+     * Keep this check guest-call-free: tooltip overrides still own their entry registers. */
+    if (resource_requested && touch_mode && !mouse.dragging) return 1;
+#endif
     if (atb.card || choice.icon) return 1;   /* selected portraits keep their information visible */
     return gesture.active && gesture.held && !gesture.cancelled;
 }
@@ -2312,6 +2320,223 @@ static uint32_t choice_child(uint32_t parent, const char *name)
     return 0;
 }
 
+/* Resource hit assistance belongs to fingers only. No UI geometry or engine rules change. */
+#ifdef VOID_ANDROID_APP
+int void_android_touch_mm(float mm, float *x, float *y);
+void void_android_resource_panel(const int32_t stock[7], const int32_t income[7]);
+static void_fn original_resource_tooltip;
+static uint64_t resource_until;
+static float resource_x, resource_y;
+static struct {
+    uint32_t cell, screen;
+    uint64_t until;
+    int valid;
+    int32_t stock[7], income[7];
+} resource_cache;
+
+static int resource_pending(void)
+{
+    if (resource_requested && (void_perf_now_ns() > resource_until || !same_screen()))
+        resource_requested = 0;
+    return resource_requested;
+}
+
+static void resource_pick_trace(uint32_t hit, uint32_t window, unsigned depth)
+{
+    if (!void_verbose) return;
+    uint32_t placement = window_placement(window);
+    uint32_t begin = read32(placement + 0x58), end = read32(placement + 0x5C);
+    int length = end >= begin && end - begin < 256 && void_vm_readable(begin, end - begin) ? (int)(end - begin) : 0;
+    VLOG("[touch] resource-cell hit=%08X window=%08X table=%08X placement=%08X depth=%u name=%.*s",
+         hit, window, read32(window), placement, depth, length, length ? (const char *)GPTR(begin) : "");
+}
+
+/* Read the live native payload, not a retained pointer or formatted-window cache.
+ * 672CE0 replaces each resource cell's tooltip (+24) and payload (+C) when the stock or
+ * income breakdown changes. 6B7EB0 may reuse tooltip+8 without invoking 673230/provider.
+ * Use the original 672640..672682 vector expression for all seven incomes. */
+static int resource_snapshot(uint32_t self, int32_t stock[7], int32_t income[7])
+{
+    void_regs entry; void_regs_save(&entry);
+    int valid = self && void_vm_readable(self, 0x404) && read32(self) == 0x00E2F7D8u &&
+                void_dispatch_find(0x009D0A60u);
+    uint32_t output = valid ? void_galloc(56) : 0;
+    if (output) {
+        memcpy(stock, GPTR(self + 0x3E4), sizeof(int32_t) * 7);
+        const uint32_t first[] = {output, self + 0x198};
+        const uint32_t second[] = {output + 28, self + 0x98};
+        void_call_guest_this(0x009D0A60u, self + 0xC, 2, first);
+        void_call_guest_this(0x009D0A60u, output, 2, second);
+        memcpy(income, GPTR(output + 28), sizeof(int32_t) * 7);
+        VLOG("[touch] resource-tooltip snapshot stock=%d,%d,%d,%d,%d,%d,%d income=%d,%d,%d,%d,%d,%d,%d",
+             stock[0],stock[1],stock[2],stock[3],stock[4],stock[5],stock[6],
+             income[0],income[1],income[2],income[3],income[4],income[5],income[6]);
+        void_gfree(output);
+    }
+    void_regs_load(&entry);
+    return output != 0;
+}
+
+/* CResourceTooltip callback registered at DB22A0, invoked through 673230's function pointer. */
+static void resource_tooltip(void)
+{
+    /* Screen checks call guest code too: preserve the callback's entry before any of them. */
+    void_regs entry; void_regs_save(&entry);
+    uint32_t self = g_ecx;
+    resource_pending();
+    int cacheable = resource_cache.cell && gesture.active && touch_mode && !mouse.dragging &&
+                    !gesture.held && !gesture.panning && !gesture.committed &&
+                    resource_cache.screen == gesture.screen && void_perf_now_ns() <= resource_cache.until && same_screen();
+    int32_t stock[7], income[7];
+    int wanted = (resource_requested || cacheable) && same_screen() &&
+                 resource_snapshot(self, stock, income);
+    VLOG("[touch] resource-tooltip entry self=%08X table=%08X requested=%d wanted=%d same=%d",
+         self, read32(self), resource_requested, wanted, same_screen());
+    void_regs_load(&entry);
+    original_resource_tooltip();
+    void_regs result; void_regs_save(&result);
+    if (wanted && cacheable && same_screen()) {
+        memcpy(resource_cache.stock, stock, sizeof stock);
+        memcpy(resource_cache.income, income, sizeof income);
+        resource_cache.valid = 1;
+        VLOG("[touch] resource-cache captured cell=%08X screen=%08X", resource_cache.cell, resource_cache.screen);
+    }
+    if (wanted && resource_requested && same_screen()) {
+        resource_requested = 0;
+        void_android_resource_panel(stock, income);
+    } else VLOG("[touch] resource-tooltip reject delivery wanted=%d requested=%d same=%d", wanted, resource_requested, same_screen());
+    void_regs_load(&result);
+}
+
+/* Resolve a named resource child of the live resource-bar, including its text/icon children. */
+static uint32_t resource_cell_at(float x, float y)
+{
+    static const char *names[] = {"Wood", "Ore", "Mercury", "Crystal", "Sulfur", "Gem", "Gold",
+                                  "Woodpic", "Orepic", "Mercurypic", "Crystalpic", "Sulfurpic", "Gempic", "Goldpic"};
+    uint32_t hit = ui_pick(gesture.screen, x, y), cell = 0;
+    const uint32_t cast[] = {hit, 0, 0x00F2DAF4u, 0x00F2DA88u, 0};
+    uint32_t window = hit ? void_call_guest(0x00D119FCu, 5, cast, 0) : 0;
+    resource_pick_trace(hit, window, 0);
+    for (unsigned depth = 0; window && depth < 16 && same_screen(); ++depth) {
+        resource_pick_trace(hit, window, depth + 1);
+        if (choice_named(window, "resource-bar")) {
+            VLOG("[touch] resource-cell bar=%08X cell=%08X point=%.1f,%.1f", window, cell, x, y);
+            return cell;
+        }
+        for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i)
+            if (choice_named(window, names[i])) cell = window;
+        uint32_t parent = read32(window + 0x28);
+        if (parent == window) break;
+        window = parent;
+    }
+    VLOG("[touch] resource-cell reject chain hit=%08X cell=%08X point=%.1f,%.1f", hit, cell, x, y);
+    return 0;
+}
+
+static int resource_background(uint32_t hit)
+{
+    const uint32_t cast[] = {hit, 0, 0x00F2DAF4u, 0x00F2DA88u, 0};
+    uint32_t window = hit ? void_call_guest(0x00D119FCu, 5, cast, 0) : 0;
+    return window && same_screen() && choice_named(window, "resource-bar");
+}
+
+/* A 3 mm band around the actual live cells. Never steal an existing UI control's hit.
+ * Search nearest first in physical space; the picker also enforces visibility and occlusion. */
+static int resource_near(float x, float y, float *rx, float *ry)
+{
+    if ((gesture.kind != SCREEN_TOWN && gesture.kind != SCREEN_ADVENTURE) ||
+        !same_screen() || !ui_idle()) {
+        VLOG("[touch] resource-near reject screen kind=%d same=%d idle=%d", gesture.kind, same_screen(), ui_idle()); return 0;
+    }
+    float reach_x, reach_y;
+    if (!void_android_touch_mm(3, &reach_x, &reach_y)) { VLOG("[touch] resource-near reject dpi"); return 0; }
+    /* Resource-bar is a top HUD control. Include the full physical band at any display DPI. */
+    uint32_t logical = logical_point(x, y - reach_y);
+    if (!logical || y < 0 || MEMF(logical + 4) > 80) {
+        VLOG("[touch] resource-near reject band point=%.1f,%.1f reach=%.1f,%.1f logical-y=%.1f", x,y,reach_x,reach_y,logical ? MEMF(logical+4) : -1.f); return 0;
+    }
+    if (resource_cell_at(x, y)) { *rx=x; *ry=y; return 1; }
+    uint32_t picked = same_screen() ? ui_pick(gesture.screen, x, y) : 0;
+    /* The bar's own decorative background is part of the resource target; other controls win. */
+    if (!same_screen() || (picked && !resource_background(picked)) || !same_screen()) {
+        VLOG("[touch] resource-near reject occupied hit=%08X same=%d", picked,same_screen()); return 0;
+    }
+    for (unsigned ring = 1; ring <= 12 && same_screen(); ++ring) {
+        for (unsigned direction = 0; direction < 16; ++direction) {
+            float angle = (float)direction * 0.3926990817f;
+            float px = x + reach_x * (float)ring / 12 * cosf(angle);
+            float py = y + reach_y * (float)ring / 12 * sinf(angle);
+            if (resource_cell_at(px, py) && same_screen()) { *rx=px; *ry=py; return 1; }
+        }
+    }
+    VLOG("[touch] resource-near reject search point=%.1f,%.1f reach=%.1f,%.1f", x,y,reach_x,reach_y);
+    return 0;
+}
+
+static void resource_begin(float x, float y)
+{
+    float rx, ry;
+    if (!mouse.dragging && resource_near(x, y, &rx, &ry)) {
+        resource_cache.cell = resource_cell_at(rx, ry);
+        resource_cache.screen = gesture.screen;
+        resource_cache.until = void_perf_now_ns() + 2000000000ull;
+        VLOG("[touch] resource-cache begin cell=%08X screen=%08X", resource_cache.cell, resource_cache.screen);
+    }
+}
+
+static int resource_tap(float x, float y)
+{
+    float rx, ry;
+    VLOG("[touch] resource-tap entry point=%.1f,%.1f",x,y);
+    if (!touch_mode || !gesture.active || mouse.dragging) return 0;
+    if (!resource_near(x, y, &rx, &ry)) { VLOG("[touch] resource-tap reject near"); return 0; }
+    if (resource_cache.valid && resource_cache.screen == gesture.screen &&
+        void_perf_now_ns() <= resource_cache.until && resource_cache.cell == resource_cell_at(rx, ry) && same_screen()) {
+        resource_cache.valid = 0;
+        resource_requested = 0;
+        VLOG("[touch] resource-cache delivered cell=%08X", resource_cache.cell);
+        void_android_resource_panel(resource_cache.stock, resource_cache.income);
+        return 1;
+    }
+    /* The named CWindow owns its current tooltip at +24; that tooltip owns the payload at +C.
+     * Resolve these anew on every tap: a native value update replaces both icon/text wrappers.
+     * No provider callback is required when the native rendered tooltip is already cached. */
+    uint32_t cell = resource_cell_at(rx, ry);
+    uint32_t tooltip = cell && void_vm_readable(cell, 0x28) ? read32(cell + 0x24) : 0;
+    uint32_t payload = tooltip && void_vm_readable(tooltip, 0x10) ? read32(tooltip + 0xC) : 0;
+    int32_t stock[7], income[7];
+    if (same_screen() && resource_snapshot(payload, stock, income) && same_screen()) {
+        resource_requested = 0;
+        VLOG("[touch] resource-live delivered cell=%08X tooltip=%08X payload=%08X", cell, tooltip, payload);
+        void_android_resource_panel(stock, income);
+        return 1;
+    }
+    uint32_t method = object_method(gesture.root, 0x70), point = logical_point(rx, ry);
+    if (!method || !point || !same_screen()) { VLOG("[touch] resource-tap reject method=%08X point=%08X same=%d",method,point,same_screen()); return 0; }
+    /* Native right-click details dispatch; if no snapshot is delivered, its original tooltip remains. */
+    resource_requested = 1;
+    resource_until = void_perf_now_ns() + 2000000000ull;
+    resource_x = rx; resource_y = ry;
+    publish_point(rx, ry);
+    ui_hover(rx, ry);
+    point = logical_point(rx, ry);
+    if (!point || !same_screen()) { VLOG("[touch] resource-tap reject hover point=%08X same=%d",point,same_screen()); resource_requested = 0; return 1; }
+    const uint32_t args[] = {point, 1};
+    void_call_guest_this(method, gesture.root, 2, args);
+    VLOG("[touch] resource-tap dispatched method=%08X root=%08X requested=%d",method,gesture.root,resource_requested);
+    /* The native tooltip formats its payload on a later UI frame. Keep this bounded finger request
+     * and its hover until then; any new input (including mouse/stylus) cancels ownership. */
+    return 1;
+}
+#endif /* VOID_ANDROID_APP */
+#ifndef VOID_ANDROID_APP
+static int resource_pending(void) { return 0; }
+static void resource_begin(float x, float y) { (void)x; (void)y; }
+static int resource_near(float x, float y, float *rx, float *ry)
+{ (void)x; (void)y; (void)rx; (void)ry; return 0; }
+static int resource_tap(float x, float y) { (void)x; (void)y; return 0; }
+#endif
+
 static void choice_frame(uint32_t icon, uint32_t show)
 {
     uint32_t frame = choice_child(icon, "PortChoiceSelection"), vb = read32(frame + 0x10);
@@ -2521,6 +2746,44 @@ static int army_actions_cell_at(float x,float y,troop_cell *cell)
     return troop_cell_at(x,y,cell);
 }
 
+/* A stationary hold released on a town stack opens the PC double-click window. Delay until
+ * release so hold-drag and two-finger split keep their existing ownership. No hero is required. */
+static int town_stack_details(float x, float y)
+{
+    troop_cell cell;
+    uint32_t count, type;
+    if (gesture.kind != SCREEN_TOWN || !gesture.held || gesture.panning || gesture.committed ||
+        gesture.second_troop || gesture.dnd_pressed || gesture.pressed) {
+        VLOG("[touch] town-details reject gesture kind=%d held=%d pan=%d committed=%d second=%d dnd=%d pressed=%d",
+             gesture.kind,gesture.held,gesture.panning,gesture.committed,gesture.second_troop,gesture.dnd_pressed,gesture.pressed);
+        return 0;
+    }
+    if (!town_army_ready()) { VLOG("[touch] town-details reject town-ready screen=%08X table=%08X idle=%d",gesture.screen,read32(gesture.screen),ui_idle()); return 0; }
+    if (!troop_cell_at(x, y, &cell)) { VLOG("[touch] town-details reject cell point=%.1f,%.1f",x,y); return 0; }
+    if (!troop_count(&cell, &count, &type) || !count || !same_screen()) { VLOG("[touch] town-details reject count/screen"); return 0; }
+    uint32_t point = logical_point(x, y);
+    if (!point) { VLOG("[touch] town-details reject point"); return 0; }
+    VLOG("[touch] town-details dispatch window=%08X count=%u type=%u helper=%08X",cell.window,count,type,gesture.dnd);
+    /* A PC double-click includes the first press/release, which binds the selected source.
+     * Native input enables the helper through +38 before dispatch (814357/813F30). */
+    uint32_t helper = gesture.dnd, enable = object_method(helper, 0x38);
+    uint32_t previous = MEM8(helper + 0x22), one = 1;
+    VLOG("[touch] town-details dnd active=%u enable=%08X double=%08X",previous,enable,object_method(helper,0x30));
+    if (enable) void_call_guest_this(enable, helper, 1, &one);
+    dnd_point(0x28, x, y);
+    if (dnd_identity(helper)) dnd_point(0x2C, x, y);
+    point = logical_point(x, y);
+    if (point && same_screen()) ui_point_call(gesture.screen, 0x20, point, 1);
+    if (same_screen()) ui_point_call(gesture.screen, 0x1C, point, 1);
+    if (same_screen() && dnd_claim_at(helper, x, y)) dnd_point(0x30, x, y);
+    if (dnd_identity(helper)) dnd_point(0x2C, x, y);
+    if (enable && dnd_identity(helper)) void_call_guest_this(enable, helper, 1, &previous);
+    VLOG("[touch] town-details dispatched same=%d held=%d",same_screen(),dnd_held(helper));
+    gesture.committed = 1;
+    gesture.held = 0;
+    return 1;
+}
+
 static void army_actions_pointer(float x,float y)
 {
     if (!void_port_army_actions() || army_batch.mode || gesture.active) return;
@@ -2555,6 +2818,7 @@ static void ui_event(const void_touch_event *event)
     case TOUCH_DOUBLE_TAP: {
         if (gesture.committed || gesture.held || gesture.panning) break;
         if (choice.icon) { gesture.committed = 1; break; }
+        if (resource_tap(event->x, event->y)) { gesture.committed = 1; break; }
         if (void_port_army_actions() && (event->kind==TOUCH_TAP || gesture.kind==SCREEN_TOWN)) {
             troop_cell action_cell;
             int found=army_actions_cell_at(event->x,event->y,&action_cell);
@@ -2791,6 +3055,10 @@ static void ui_event(const void_touch_event *event)
             ui_release(0);
             break;
         }
+        if (town_stack_details(event->x, event->y)) {
+            /* As with an ordinary double tap, let native deferred reactions finish first. */
+            gesture.retiring = 1; gesture.release_frame = touch_frame; break;
+        }
         if (troop_drop(event->x,event->y)) { ui_release(1);break; }
         if (gesture.dnd_pressed) {
             if (dnd_claim_at(gesture.dnd, event->x, event->y)) dnd_point(0x2C, event->x, event->y);
@@ -2892,7 +3160,15 @@ void void_touch_ui_pump(void)
     dnd_owner_pump(0);
     troop_preview_pump();
     split_zone_pump();
-    if (gesture.retiring) {
+    if (resource_pending()) {
+        /* END carries the original (assisted-band) point. Native lazy formatting must keep
+         * seeing the resolved resource cell, rather than the point below the bar. */
+#ifdef VOID_ANDROID_APP
+        publish_point(resource_x, resource_y);
+        ui_hover(resource_x, resource_y);
+#endif
+    }
+    if (gesture.retiring && !resource_pending()) {
         int current = same_screen();
         if (!current || touch_frame != gesture.release_frame) {
             int keep = 0;
@@ -3820,6 +4096,14 @@ static void adventure_double(float x, float y)
 void void_touch_engine_init(void)
 {
     memset(&mouse, 0, sizeof mouse);
+#ifdef VOID_ANDROID_APP
+    resource_requested = 0;
+    memset(&resource_cache, 0, sizeof resource_cache);
+    if (!original_resource_tooltip) {
+        original_resource_tooltip = void_dispatch_find(0x00671FA0u);
+        if (original_resource_tooltip) void_dispatch_add(0x00671FA0u, resource_tooltip);
+    }
+#endif
     if (!original_combat_direct) {
         original_combat_direct = void_dispatch_find(0x00542420u);
         if (original_combat_direct) void_dispatch_add(0x00542420u, combat_direct_commit);
@@ -3976,6 +4260,16 @@ void void_touch_engine_event(const void_touch_event *event)
     if (!event || !isfinite(event->x) || !isfinite(event->y) ||
         !isfinite(event->dx) || !isfinite(event->dy) || !isfinite(event->scale) ||
         !isfinite(event->rotation)) return;
+#ifdef VOID_ANDROID_APP
+    if (event->kind == TOUCH_BEGIN || event->kind == TOUCH_ABORT || event->kind == TOUCH_POINTER ||
+        event->kind == TOUCH_POINTER_CLICK || event->kind == TOUCH_MOUSE_MOVE ||
+        event->kind == TOUCH_MOUSE_BUTTON || event->kind == TOUCH_MOUSE_WHEEL)
+    {
+        resource_requested = 0;
+        memset(&resource_cache, 0, sizeof resource_cache);
+    }
+    if (event->kind == TOUCH_END) memset(&resource_cache, 0, sizeof resource_cache);
+#endif
     if (event->kind == TOUCH_MOUSE_MOVE || event->kind == TOUCH_MOUSE_BUTTON || event->kind == TOUCH_MOUSE_WHEEL) {
         mouse_event(event);
         return;
@@ -4090,6 +4384,9 @@ void void_touch_engine_event(const void_touch_event *event)
         gesture.announcement = adventure_announcement(event->x, event->y, 0);
         gesture.ui = gesture.announcement || gesture.kind == SCREEN_MENU ||
                      ui_pick(gesture.screen, event->x, event->y) != 0;
+        /* Claim the assisted band before adventure input can turn a resource tap into a map order. */
+        float resource_x, resource_y;
+        if (!gesture.ui && resource_near(event->x, event->y, &resource_x, &resource_y)) gesture.ui = 1;
         uint32_t helper = read32(gesture.screen + 0x150);
         if (read32(helper) == 0x00E47794u && ui_idle()) {
             gesture.dnd_claim = dnd_claim_at(helper, event->x, event->y);
@@ -4116,6 +4413,7 @@ void void_touch_engine_event(const void_touch_event *event)
         gesture.active = 1;
         if (!publish_point(event->x, event->y)) { gesture.active = 0; return; }
         touch_mode = 1;
+        resource_begin(event->x, event->y);
         if (!gesture.ui) void_touch_text_cancel();
         VLOG("[touch] begin screen=%08X kind=%d ui=%d aim=%d point=%.1f,%.1f",
              gesture.screen, gesture.kind, gesture.ui, gesture.aiming, event->x, event->y);

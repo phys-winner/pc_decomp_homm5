@@ -7,6 +7,7 @@ HARNESS = r'''
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 typedef unsigned int GLenum;
 typedef intptr_t GLintptr;
@@ -19,14 +20,14 @@ typedef ptrdiff_t GLsizeiptr;
 typedef struct { unsigned name; uint32_t used,align,chunk_size,chunk; uint8_t *ptr; } gl_ring;
 static uint8_t storage[1024];
 static unsigned maps,unmaps,wraps;
-static int fail_map;
+static int fail_map,fail_next;
 static void glBindBuffer(GLenum target,unsigned name) { assert(target==1 && name==7); }
 static void *glMapBufferRange(GLenum target,GLintptr at,GLsizeiptr size,unsigned flags) {
  assert(target==1 && flags==6 && at>=0 && at+size<=1024);++maps;
  return fail_map?NULL:storage+at;
 }
 static int glUnmapBuffer(GLenum target) {assert(target==1);++unmaps;return 1;}
-static void ring_next_chunk(gl_ring *r) {++wraps;r->chunk=1-r->chunk;r->used=r->chunk*r->chunk_size;}
+static int ring_next_chunk(gl_ring *r) {if(fail_next) return 0;++wraps;r->chunk=1-r->chunk;r->used=r->chunk*r->chunk_size;return 1;}
 #include "actual.h"
 int main(void) {
  uint8_t source[13*64];uint32_t order[64];
@@ -44,9 +45,11 @@ int main(void) {
   uint32_t used=r.used;assert(ring_put(&r,source,513)==UINT32_MAX && r.used==used);
  }
  assert(maps && maps==unmaps && wraps);
+ {gl_ring held={7,500,16,512,0,storage};fail_next=1;
+  assert(ring_put_ordered(&held,source,26,order,13)==UINT32_MAX && held.used==500 && held.chunk==0);fail_next=0;}
  gl_ring r={7,0,16,512,0,NULL};fail_map=1;
  assert(ring_put_ordered(&r,source,13,order,13)==UINT32_MAX && !r.used && maps==unmaps+1);
- puts("PASS ordered uploads: both mapping paths, repeated chunk wrap, byte identity, alignment, oversize and map failure");
+ puts("PASS ordered uploads: both mapping paths, repeated chunk wrap, byte identity, alignment, oversize, refused chunk advance and map failure");
  return 0;
 }
 '''

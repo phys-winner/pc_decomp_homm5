@@ -3,7 +3,7 @@
 Heroes of Might and Magic V, Hammers of Fate and Tribes of the East on Android ARM64 through static
 x86 recompilation, with native touch controls and a Direct3D 9 to OpenGL ES bridge.
 
-**Current version: 0.9.1-dev.** All three engines use ThinLTO and their own device-trained PGO profiles.
+**Current version: 0.9.2-dev.** All three engines use ThinLTO and their own device-trained PGO profiles.
 This is an experimental port for sideloading.
 The original game's menus, adventure maps, towns, battles, sound and saves run
 through a local Win32 compatibility host. The game and eight DLLs are translated
@@ -91,7 +91,7 @@ prepared DLLs. Town music uses the original resources and pause settings.
 - The launcher's **OpenGL ES render thread** option (all editions, on by default) sends OpenGL ES commands from a separate thread so the game and the driver work in parallel. Turn it off if the picture stutters or the game becomes unstable. The choice applies at the next game start.
 - Every edition uses OpenGL ES;
   see [Renderers](#renderers).
-- ARM64 Android 8.0 or later and OpenGL ES 3.2 are required. The manifest targets
+- ARM64 Android 8.0 or later and OpenGL ES 3.0 or newer are required. The manifest targets
   API 37; Android 11+ uses the launcher's All files access permission, and Android
   8–10 uses the storage permission.
 - Native libraries and APK packaging support 16 KiB alignment. This does not
@@ -101,7 +101,7 @@ prepared DLLs. Town music uses the original resources and pause settings.
 
 ## Renderers
 
-All three editions implement the game's Direct3D 9 calls directly on **OpenGL ES 3.2**
+All three editions implement the game's Direct3D 9 calls directly on **OpenGL ES 3.0+**
 (the default) or **Vulkan 1.0+**. The launcher offers the system Vulkan driver and,
 on compatible devices, **Vulkan (Turnip)** for Adreno 6xx/7xx on Android 11+ and
 **Vulkan (PanVK)** for Mali on Android 12+. Both Mesa modes can use a compatible
@@ -691,25 +691,79 @@ for comparisons: `perf-diag` turns them on on any phone, `no-perf-diag` off.
 
 ## Versions and local release files
 
-The current version is `0.9.1-dev` / code `18`. Earlier development builds used
-`0.1-dev`, `0.2-dev`, `0.3-dev`, `0.3.1-dev`, `0.3.2-dev`, `0.4-dev`, `0.5-dev`, `0.5.1-dev`, `0.6-dev`, `0.7-dev`, `0.8-dev`, `0.8.1-dev`, `0.8.2-dev`, `0.8.3-dev` and `0.9-dev`. The version is stored in
+The current version is `0.9.2-dev` / code `19`. Earlier development builds used
+`0.1-dev`, `0.2-dev`, `0.3-dev`, `0.3.1-dev`, `0.3.2-dev`, `0.4-dev`, `0.5-dev`, `0.5.1-dev`, `0.6-dev`, `0.7-dev`, `0.8-dev`, `0.8.1-dev`, `0.8.2-dev`, `0.8.3-dev`, `0.9-dev` and `0.9.1-dev`. The version is stored in
 `android/app/AndroidManifest.xml`; increase `android:versionCode` for every
 subsequent published build. Version `0.3-dev` uses code `5` (the replacement
 build supersedes the earlier code `4` APK); `0.3.1-dev` uses code `6`, and
 `0.3.2-dev` uses code `7`, `0.4-dev` uses code `8`, `0.5-dev` uses code `9`, and
 `0.5.1-dev` uses code `10`, `0.6-dev` uses code `11`, `0.7-dev` uses code `12`, and
-`0.8-dev` uses code `13`, `0.8.1-dev` uses code `14`, `0.8.2-dev` uses code `15`, `0.8.3-dev` uses code `16`, and `0.9-dev` uses code `17`.
+`0.8-dev` uses code `13`, `0.8.1-dev` uses code `14`, `0.8.2-dev` uses code `15`, `0.8.3-dev` uses code `16`, `0.9-dev` uses code `17`, and `0.9.1-dev` uses code `18`.
 
-Local release copies use `heroes-v-0.9.1-dev-<sha256-prefix>.apk`, where the suffix
+Local release copies use `heroes-v-0.9.2-dev-<sha256-prefix>.apk`, where the suffix
 is the first eight characters of the APK's SHA-256, with a companion `.sha256`
 file. The `pub/` directory is ignored. Building and naming an APK does not
 automatically publish it or create a Git tag.
 
-## Unreleased changes
+## Changes in 0.9.2-dev
+
+- Keep alpha-aware UI and transition filters away from shadow-map and other
+  scene-data copies, fixing black rectangles in native renderer shadows.
+
+- Set Android version to `0.9.2-dev` / code `19`.
+- Support OpenGL ES 3.0 with GLSL ES 3.00 and a base-vertex fallback. Prefer
+  a newer context when available; testing used a GLES 3.0 cap on a GLES 3.2 GPU.
+- Decode unsupported ASTC/ETC2 textures on the CPU when needed and respect
+  the Vulkan device's supported API version and texture formats.
+
+- Town garrison without a hero: hold a finger still on an occupied army slot and
+  lift it to open the original creature window, the same window as a double
+  click on the PC, including its Dismiss button. All three editions.
+
+- Resource bar at 100% UI scale: a tap on a resource or up to about 3 mm around
+  it opens a panel with all seven stocks and their daily income, sized in
+  physical units and read from the game's own resource tooltip data. The next
+  tap closes it without reaching the map; nearby controls keep priority. Mouse
+  and stylus keep the original tooltips. All three editions.
+
+- Use the actual depth attachment's precision for depth bias in the native GLES
+  and Vulkan renderers. D16 attachments previously received the D24 multiplier,
+  making the constant offset about 256 times too large; switching depth formats
+  now also updates the cached raster state.
+
+- Keep Vulkan EVENT queries pending until their own scene fence signals. The
+  previous early completion let the game recycle `NOOVERWRITE` geometry while
+  the GPU could still be reading it. This stricter wait has a measured performance
+  cost in the tested campaign scenes, including with MSAA off; GLES gave steadier
+  frame delivery on the tested Adreno GPU.
+
+- Reduce synchronous GLES driver replies during geometry streaming with eight
+  fenced 4 MiB segments in the existing 32 MiB stream buffer.
+
+- Adapt scheduling changes from [Eugene](https://github.com/phys-winner)'s
+  [BioShock runtime](https://github.com/phys-winner/pc_decomp_bs1/commit/93836a57cda61d0e3bacc31b84791030c385a313).
+  Native FMOD refills yield at a check or block boundary after a 2 ms slice across
+  blocks. Already-ready Windows waits return without handing over the guest
+  machine; actual sleeps keep the condition check atomic with waiting.
 
 - Add S Pen and other active stylus support in all three editions: hover moves the cursor, a tip tap clicks precisely, the side button right-clicks, and dragging uses the existing camera and touch gestures. Adapted from [jpmorpixels](https://github.com/jpmorpixels)'s The Sims 2 changes ([hover](https://github.com/phys-winner/pc_decomp_ts2/commit/c38a5fdb979d795841eefdb85d7b883156fcbe7b), [camera drag](https://github.com/phys-winner/pc_decomp_ts2/commit/5bf6d1fefca1058295fb1b0b56af3e29a0c347f8)); the adapted commit retains the original author.
 
 - Release stylus buttons and cancel pending taps or camera gestures on pause, focus loss, resize and UI-scale changes; safely hand input back to fingers. Adapted from [Eugene](https://github.com/phys-winner)'s [stylus lifecycle fixes](https://github.com/phys-winner/pc_decomp_ts2/commit/4fe7bad890405c8ced5410cb01997df24c5bc0c9), retaining the original author.
+
+- Handle stylus side-button presses and releases while the pen hovers in place,
+  using Android generic motion events as well as hover movement.
+
+- Add the renderer option "PanVK: linear window buffers" (on by default) in all
+  three editions. It fixes a blank or light-grey screen with Vulkan (PanVK) on Mali
+  devices whose gralloc cannot display compressed window buffers. Adapted from the
+  [BioShock runtime](https://github.com/phys-winner/pc_decomp_bs1/commit/f24bf9c42bc34bf110cf34b63a57656bc36ce488).
+  Not yet verified on an affected device.
+
+- Run the game's Lua script interpreter (map and campaign scripts) as native code in
+  all three editions instead of the translated original loop. An empty file
+  `lua-lifted` in the edition's settings folder (`/sdcard/HeroesV/userdata/`,
+  `userdata-vanilla/` or `userdata-hof/`) switches back to the translated loop;
+  `homm5.log` names the active one ("Lua VM: native" or "Lua VM: lifted (flag)").
 
 ## Changes in 0.9.1-dev
 

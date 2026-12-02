@@ -441,6 +441,7 @@ int d3d_gl_ui_filter_for_draw(void);
 void h5r_ui_promote(h5r_device *d);
 void h5r_ui_release(h5r_device *d);
 int h5r_ui_redirected(const h5r_device *d);
+int h5r_ui_color_pass(h5r_device *d);
 /* Before a draw or clear: the bound depth surface into the interface's depth (the old layer's ui_prepare_depth). */
 void h5r_ui_prepare(h5r_device *d);
 /* The interface drawn so far into the back buffer (scaled down), before the back buffer is read. */
@@ -496,7 +497,7 @@ uint64_t h5r_decode_modes(h5r_device *d, const h5r_lib_shader *vs, int vulkan, u
 #define H5R_FF_INPUTS 0x3FF9u
 int h5r_ff_input_location(uint8_t usage, uint8_t usage_index);
 /* GLSL for OpenGL ES: version, the variant #defines, the body. malloc'ed. */
-char *h5r_gles_program_text(const char *body, const char *defines);
+char *h5r_gles_program_text(const char *body, const char *defines, int profile_minor);
 void h5r_shader_defines(char *out, size_t cap, int pixel, const uint8_t modes[16], int alpha_func, int fog, int fog_depth,
     int ui_filter);
 extern int h5r_trace_frame;

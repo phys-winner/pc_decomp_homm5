@@ -142,6 +142,9 @@ class ShaderTest(unittest.TestCase):
         self.assertIn("for name in (MOJO_SOURCES if SHADER_MODS or not args.shared else []):", build)
         self.assertIn('render_flags.append("-DH5R_DEVICE_TRANSLATOR")', build)
         self.assertIn('("shadermods", args.shader_mods)', build)             # its own output folder
+        apk = text("tools/build_game_apk.py")
+        self.assertIn('("--shader-mods", "shadermods", args.shader_mods)', apk)
+        self.assertIn("will not use the translator-free library", apk)
         library = text("android/render/h5r_shaderlib.c")
         code = re.sub(r"/\*.*?\*/", "", library, flags=re.S)
         depth, guarded = 0, True

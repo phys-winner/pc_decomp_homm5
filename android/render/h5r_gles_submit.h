@@ -975,12 +975,22 @@ static void h5q_glDrawElements(GLenum mode, GLsizei count, GLenum type, const vo
     h5q_end(p, 0);
 }
 
-typedef struct { GLenum mode; GLsizei count; GLenum type; const void *indices; GLint basevertex;  } h5q_args_glDrawElementsBaseVertex;
-static void h5q_run_glDrawElementsBaseVertex(void *data) { h5q_args_glDrawElementsBaseVertex *p = data; glDrawElementsBaseVertex(p->mode, p->count, p->type, p->indices, p->basevertex); }
+/* The worker calls the function pointer captured when the draw was queued.
+ * A NULL pointer draws nothing. This is not the OpenGL ES 3.2 entry point. */
+typedef struct { h5r_draw_base_fn fn; GLenum mode; GLsizei count; GLenum type; const void *indices; GLint basevertex; } h5q_args_glDrawElementsBaseVertex;
+static h5r_draw_base_fn h5q_draw_base_fn;
+static void h5q_run_glDrawElementsBaseVertex(void *data)
+{
+    h5q_args_glDrawElementsBaseVertex *p = data;
+    if (p->fn) p->fn(p->mode, p->count, p->type, p->indices, p->basevertex);
+}
 static void h5q_glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint basevertex)
 {
-    if (!h5q_active) { glDrawElementsBaseVertex(mode, count, type, indices, basevertex); return; }
+    h5r_draw_base_fn fn = h5q_draw_base_fn;
+    if (!fn) return;
+    if (!h5q_active) { fn(mode, count, type, indices, basevertex); return; }
     h5q_args_glDrawElementsBaseVertex *p = h5q_begin(h5q_run_glDrawElementsBaseVertex, sizeof *p);
+    p->fn = fn;
     p->mode = mode;
     p->count = count;
     p->type = type;
@@ -1277,6 +1287,18 @@ static const GLubyte * h5q_glGetStringi(GLenum name, GLuint index)
     h5q_args_glGetStringi *p = h5q_begin(h5q_run_glGetStringi, sizeof *p);
     p->name = name;
     p->index = index;
+    h5q_end(p, 1);
+    return p->result;
+}
+
+typedef struct { GLuint program; const GLchar *uniformBlockName; GLuint result; } h5q_args_glGetUniformBlockIndex;
+static void h5q_run_glGetUniformBlockIndex(void *data) { h5q_args_glGetUniformBlockIndex *p = data; p->result = glGetUniformBlockIndex(p->program, p->uniformBlockName); }
+static GLuint h5q_glGetUniformBlockIndex(GLuint program, const GLchar *uniformBlockName)
+{
+    if (!h5q_active) { return glGetUniformBlockIndex(program, uniformBlockName);  }
+    h5q_args_glGetUniformBlockIndex *p = h5q_begin(h5q_run_glGetUniformBlockIndex, sizeof *p);
+    p->program = program;
+    p->uniformBlockName = uniformBlockName;
     h5q_end(p, 1);
     return p->result;
 }
@@ -1582,6 +1604,30 @@ static void h5q_glUniform2f(GLint location, GLfloat v0, GLfloat v1)
     h5q_end(p, 0);
 }
 
+typedef struct { GLint location; GLint v0; GLint v1;  } h5q_args_glUniform2i;
+static void h5q_run_glUniform2i(void *data) { h5q_args_glUniform2i *p = data; glUniform2i(p->location, p->v0, p->v1); }
+static void h5q_glUniform2i(GLint location, GLint v0, GLint v1)
+{
+    if (!h5q_active) { glUniform2i(location, v0, v1); return; }
+    h5q_args_glUniform2i *p = h5q_begin(h5q_run_glUniform2i, sizeof *p);
+    p->location = location;
+    p->v0 = v0;
+    p->v1 = v1;
+    h5q_end(p, 0);
+}
+
+typedef struct { GLuint program; GLuint uniformBlockIndex; GLuint uniformBlockBinding;  } h5q_args_glUniformBlockBinding;
+static void h5q_run_glUniformBlockBinding(void *data) { h5q_args_glUniformBlockBinding *p = data; glUniformBlockBinding(p->program, p->uniformBlockIndex, p->uniformBlockBinding); }
+static void h5q_glUniformBlockBinding(GLuint program, GLuint uniformBlockIndex, GLuint uniformBlockBinding)
+{
+    if (!h5q_active) { glUniformBlockBinding(program, uniformBlockIndex, uniformBlockBinding); return; }
+    h5q_args_glUniformBlockBinding *p = h5q_begin(h5q_run_glUniformBlockBinding, sizeof *p);
+    p->program = program;
+    p->uniformBlockIndex = uniformBlockIndex;
+    p->uniformBlockBinding = uniformBlockBinding;
+    h5q_end(p, 0);
+}
+
 typedef struct { GLenum target; GLboolean result; } h5q_args_glUnmapBuffer;
 static void h5q_run_glUnmapBuffer(void *data) { h5q_args_glUnmapBuffer *p = data; p->result = glUnmapBuffer(p->target); }
 static GLboolean h5q_glUnmapBuffer(GLenum target)
@@ -1824,6 +1870,7 @@ static int h5q_upload(GLenum target, GLint level, GLint x, GLint y, GLsizei w, G
 #define glGetShaderiv h5q_glGetShaderiv
 #define glGetString h5q_glGetString
 #define glGetStringi h5q_glGetStringi
+#define glGetUniformBlockIndex h5q_glGetUniformBlockIndex
 #define glGetUniformLocation h5q_glGetUniformLocation
 #define glInvalidateFramebuffer h5q_glInvalidateFramebuffer
 #define glLinkProgram h5q_glLinkProgram
@@ -1847,6 +1894,8 @@ static int h5q_upload(GLenum target, GLint level, GLint x, GLint y, GLsizei w, G
 #define glUniform1f h5q_glUniform1f
 #define glUniform1i h5q_glUniform1i
 #define glUniform2f h5q_glUniform2f
+#define glUniform2i h5q_glUniform2i
+#define glUniformBlockBinding h5q_glUniformBlockBinding
 #define glUnmapBuffer h5q_glUnmapBuffer
 #define glUseProgram h5q_glUseProgram
 #define glVertexAttrib4f h5q_glVertexAttrib4f

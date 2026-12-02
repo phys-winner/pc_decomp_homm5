@@ -657,8 +657,12 @@ static uint32_t wait_core(int count, void_object **objects, int wait_all, uint32
         deadline.tv_nsec += (long)(timeout % 1000u) * 1000000L;
         if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
     }
-    int blocking = timeout != 0;
-    if (blocking) void_blocking_begin();
+    /* Release the VM only when this wait sleeps, while wait_lock is still held.
+     * void_blocking_begin saves registers and releases the machine lock; the
+     * current call does not take wait_lock. pthread_cond_wait/timedwait then
+     * unlocks wait_lock in the same step as the sleep, so PulseEvent cannot
+     * clear the event between the not-ready check and the waiter. */
+    int released = 0;
     pthread_mutex_lock(&wait_lock);
     uint32_t result = WAIT_TIMEOUT_;
     for (;;) {
@@ -681,6 +685,10 @@ static uint32_t wait_core(int count, void_object **objects, int wait_all, uint32
         }
         if (extra && extra(extra_arg)) { result = WAIT_OBJECT_0_ + (uint32_t)count; break; }
         if (!timeout) break;
+        if (!released) {
+            void_blocking_begin();
+            released = 1;
+        }
         int rc = timeout == INFINITE_ ? pthread_cond_wait(&wait_cond, &wait_lock)
                                       : pthread_cond_timedwait(&wait_cond, &wait_lock, &deadline);
         if (rc == ETIMEDOUT) {
@@ -690,7 +698,7 @@ static uint32_t wait_core(int count, void_object **objects, int wait_all, uint32
         }
     }
     pthread_mutex_unlock(&wait_lock);
-    if (blocking) void_blocking_end();
+    if (released) void_blocking_end();
     return result;
 }
 

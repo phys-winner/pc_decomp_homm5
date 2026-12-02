@@ -1,4 +1,9 @@
-"""Generate the GLES driver-call proxies from the NDK prototypes; --check verifies drift."""
+"""Generate the GLES driver-call proxies from the NDK prototypes; --check verifies drift.
+
+glDrawElementsBaseVertex is emitted as a call through the resolved function pointer
+(h5r_draw_base_fn). Regenerating must not restore a direct 3.2 symbol call. eglSwapBuffers
+keeps the one-frame async reply. The ring core is the submit thread, affinity and swap retire.
+"""
 from pathlib import Path
 import re, argparse
 from android_tools import NDK as ANDROID_NDK
@@ -16,7 +21,9 @@ core = r'''/* Single-producer driver command ring. The guest owns all renderer/g
  * only GL/EGL calls execute on the worker. Pointer arguments either live until a
  * synchronous reply or are copied into the command. Persistent mapped geometry
  * is populated before Draw returns and protected by the renderer's existing fences.
- * EGL swap replies synchronously: at most the current frame is in flight. */
+ * ToE: eglSwapBuffers does not reply. The worker stores the EGL error, and the
+ * next present waits only until the previous swap has finished (one frame in
+ * flight). Legacy builds keep the synchronous swap. */
 #include <pthread.h>
 #include <stdatomic.h>
 #include <assert.h>
@@ -51,33 +58,138 @@ static void h5q_publish(void)
     h5q_unpublished = 0;
     h5q_wake(&h5q_sleeping, &h5q_to_worker);
 }
-static void h5q_wait(uint64_t target)
+static cpu_set_t h5q_worker_cpus; /* requested target, immutable while the worker runs */
+static _Atomic int h5q_worker_cpus_ready;
+static uint64_t h5q_worker_pin_epoch, h5q_worker_pin_next;
+static unsigned h5q_worker_pin_failures;
+static uint64_t h5q_yield_cached_at;
+static int h5q_yield_cached;
+static uint64_t h5q_stat_replies, h5q_stat_reply_ns, h5q_stat_present_ns;
+static _Atomic uint64_t h5q_stat_busy_ns;
+static uint64_t h5q_swap_ticket;
+static int h5q_swap_open;
+static _Atomic int h5q_swap_error;
+static int h5q_retired_flag;
+static EGLint h5q_retired_error;
+static void h5q_affinity_reset(void)
 {
-    h5q_publish();
-    if (atomic_load_explicit(&h5q_tail, memory_order_acquire) >= target) return;
-    for (int n = 0; n < 2000; ++n) {
-        if (atomic_load_explicit(&h5q_tail, memory_order_acquire) >= target) return;
-#if defined(__aarch64__)
-        __asm__ volatile("yield" ::: "memory");
-#endif
-    }
-    int release = void_machine_is_owned();
-    if (release) void_blocking_begin();
-    pthread_mutex_lock(&h5q_lock);
-    atomic_store(&h5q_waiting, 1);
-    while (atomic_load_explicit(&h5q_tail, memory_order_acquire) < target)
-        pthread_cond_wait(&h5q_to_game, &h5q_lock);
-    atomic_store(&h5q_waiting, 0);
-    pthread_mutex_unlock(&h5q_lock);
-    if (release) void_blocking_end();
+    atomic_store_explicit(&h5q_worker_cpus_ready, 0, memory_order_release);
+    CPU_ZERO(&h5q_worker_cpus);
+    h5q_worker_pin_epoch = UINT64_MAX;
+    h5q_worker_pin_next = 0;
+    h5q_worker_pin_failures = 0;
+    h5q_yield_cached_at = 0;
+    h5q_yield_cached = 0;
 }
+/* Android can widen affinity across Home/resume. Check once per frame or idle
+ * wake, renewing on lifecycle changes and once a second, never per GL command. */
+static void h5q_reassert_worker(void)
+{
+    uint64_t epoch = void_audio_pause_state() >> 1;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    if (epoch == h5q_worker_pin_epoch && now < h5q_worker_pin_next) return;
+    h5q_worker_pin_epoch = epoch;
+    h5q_worker_pin_next = now + 1000000000ull;
+    atomic_store_explicit(&h5q_worker_cpus_ready, 0, memory_order_release);
+    if (!CPU_COUNT(&h5q_worker_cpus)) return;
+    int set_error = sched_setaffinity(0, sizeof h5q_worker_cpus, &h5q_worker_cpus) ? errno : 0;
+    cpu_set_t actual;
+    CPU_ZERO(&actual);
+    int get_error = sched_getaffinity(0, sizeof actual, &actual) ? errno : 0;
+    int known = !set_error && !get_error && CPU_COUNT(&actual);
+    for (int i = 0; known && i < CPU_SETSIZE; ++i)
+        if (CPU_ISSET(i, &actual) && !CPU_ISSET(i, &h5q_worker_cpus)) known = 0;
+    atomic_store_explicit(&h5q_worker_cpus_ready, known, memory_order_release);
+    if (!known && h5q_worker_pin_failures++ < 8)
+        LOGGL("h5r-submit affinity renewal not verified (set %d, get %d)", set_error, get_error);
+}
+static uint64_t h5q_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+/* Guest pin renewal puts the game thread back on every big core. Re-apply the
+ * split after a machine reacquire, and occasionally while recording. */
+static void h5q_reassert_game(int force)
+{
+    if (!h5r_split_on) return;
+    static uint64_t next;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    if (!force && now < next) return;
+    next = now + 2000000ull;
+    sched_setaffinity(0, sizeof h5r_split_game, &h5r_split_game);
+}
+/* Shared cores: a yield spin delays the worker. Separate cores: a short spin
+ * catches a reply that is already running without a futex round trip. */
+static int h5q_yield_budget(void)
+{
+    if (!atomic_load_explicit(&h5q_worker_cpus_ready, memory_order_acquire)) return 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    if (h5q_yield_cached_at == now) return h5q_yield_cached;
+    h5q_yield_cached_at = now;
+    h5q_yield_cached = 200;
+    cpu_set_t mine;
+    if (sched_getaffinity(0, sizeof mine, &mine)) { h5q_yield_cached = 0; return 0; }
+    for (int i = 0; i < CPU_SETSIZE; ++i)
+        if (CPU_ISSET(i, &mine) && CPU_ISSET(i, &h5q_worker_cpus)) { h5q_yield_cached = 0; break; }
+    return h5q_yield_cached;
+}
+static void h5q_wait_for(uint64_t target, int present)
+{
+    uint64_t t0 = h5q_now_ns();
+    int spins = h5q_yield_budget();
+    h5q_publish();
+    if (atomic_load_explicit(&h5q_tail, memory_order_acquire) < target) {
+        for (int n = 0; n < spins; ++n) {
+            if (atomic_load_explicit(&h5q_tail, memory_order_acquire) >= target) break;
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+        }
+        if (atomic_load_explicit(&h5q_tail, memory_order_acquire) < target) {
+            int release = void_machine_is_owned();
+            if (release) void_blocking_begin();
+            pthread_mutex_lock(&h5q_lock);
+            atomic_store(&h5q_waiting, 1);
+            while (atomic_load_explicit(&h5q_tail, memory_order_acquire) < target)
+                pthread_cond_wait(&h5q_to_game, &h5q_lock);
+            atomic_store(&h5q_waiting, 0);
+            pthread_mutex_unlock(&h5q_lock);
+            if (release) void_blocking_end();
+            h5q_reassert_game(1);
+        }
+    }
+    uint64_t dt = h5q_now_ns() - t0;
+    if (present) h5q_stat_present_ns += dt;
+    else { h5q_stat_replies += 1; h5q_stat_reply_ns += dt; }
+}
+static void h5q_wait(uint64_t target) { h5q_wait_for(target, 0); }
 static void *h5q_worker(void *creator_mask)
 {
-    gles_pin_submit(creator_mask);
+    if (h5r_split_on) h5q_worker_cpus = h5r_split_worker;
+    else {
+        gles_pin_submit(creator_mask);
+        if (sched_getaffinity(0, sizeof h5q_worker_cpus, &h5q_worker_cpus)) CPU_ZERO(&h5q_worker_cpus);
+    }
+    h5q_reassert_worker();
     pthread_setname_np(pthread_self(), "h5r-submit");
     uint64_t done = 0;
+    uint64_t busy = 0, slice = 0;
+    int running = 0;
     for (;;) {
         if (done == atomic_load_explicit(&h5q_head, memory_order_acquire)) {
+            if (running) {
+                busy += h5q_now_ns() - slice;
+                atomic_store_explicit(&h5q_stat_busy_ns, busy, memory_order_relaxed);
+                running = 0;
+            }
             pthread_mutex_lock(&h5q_lock);
             atomic_store(&h5q_sleeping, 1);
             while (done == atomic_load_explicit(&h5q_head, memory_order_acquire) && !atomic_load(&h5q_quit))
@@ -86,17 +198,22 @@ static void *h5q_worker(void *creator_mask)
             int quit = atomic_load(&h5q_quit);
             pthread_mutex_unlock(&h5q_lock);
             if (quit) break;
+            h5q_reassert_worker();
+            continue;
         }
+        if (!running) { slice = h5q_now_ns(); running = 1; }
         h5q_record *r = (h5q_record *)(h5q_ring + done % H5Q_BYTES);
         if (r->run) r->run(r + 1);
         done += r->size;
         atomic_store_explicit(&h5q_tail, done, memory_order_release);
         h5q_wake(&h5q_waiting, &h5q_to_game);
+        atomic_store_explicit(&h5q_stat_busy_ns, busy + (h5q_now_ns() - slice), memory_order_relaxed);
     }
     return NULL;
 }
 static void *h5q_begin(void (*run)(void *), size_t bytes)
 {
+    h5q_reassert_game(0);
     uint32_t size = (uint32_t)((sizeof(h5q_record) + bytes + 15u) & ~(size_t)15u);
     assert(size <= H5Q_BYTES);
     uint32_t offset = (uint32_t)(h5q_written % H5Q_BYTES);
@@ -123,27 +240,60 @@ static void h5q_end(void *payload, int reply)
 static int h5q_start(void)
 {
     if (h5q_active) return 1;
+    h5q_affinity_reset();
     h5q_ring = (uint8_t *)malloc(H5Q_BYTES);
     if (!h5q_ring) return 0;
     h5q_written = 0; h5q_unpublished = 0;
     atomic_store(&h5q_head, 0); atomic_store(&h5q_tail, 0); atomic_store(&h5q_quit, 0);
     if (sched_getaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask))
         CPU_ZERO(&h5q_creator_mask);
-    if (pthread_create(&h5q_thread, NULL, h5q_worker, &h5q_creator_mask)) { free(h5q_ring); h5q_ring = NULL; return 0; }
+    gles_split_submit(&h5q_creator_mask);
+    if (pthread_create(&h5q_thread, NULL, h5q_worker, &h5q_creator_mask)) {
+        free(h5q_ring); h5q_ring = NULL;
+        if (h5r_split_on) {
+            h5r_split_on = 0;
+            sched_setaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask);
+        }
+        return 0;
+    }
     h5q_active = 1;
     return 1;
+}
+/* Block until swap N-1 has run, then apply its result the way a synchronous
+ * eglSwapBuffers did: success counts a presented frame, EGL_CONTEXT_LOST ends
+ * the start. A swap that is still queued stays the only one in flight. */
+static void h5q_retire_open_swap(void)
+{
+    if (!h5q_swap_open) { h5q_retired_flag = 0; return; }
+    h5q_wait_for(h5q_swap_ticket, 1);
+    h5q_swap_open = 0;
+    h5q_retired_flag = 1;
+    h5q_retired_error = (EGLint)atomic_load_explicit(&h5q_swap_error, memory_order_acquire);
+    /* Success was counted when the swap was queued. A lost context is the
+     * same failure the synchronous swap reported to the caller. */
+    if (h5q_retired_error == EGL_CONTEXT_LOST)
+        h5r_renderer_failed(1, "eglSwapBuffers: EGL_CONTEXT_LOST");
 }
 static void h5q_stop(void)
 {
     if (!h5q_active) return;
+    h5q_retire_open_swap();
     h5q_wait(h5q_written);
     atomic_store(&h5q_quit, 1);
     h5q_wake(&h5q_sleeping, &h5q_to_worker);
     pthread_join(h5q_thread, NULL);
+    h5q_affinity_reset();
     h5q_active = 0;
     free(h5q_ring); h5q_ring = NULL;
+    /* Init starts the worker before the GPU is known and stops it on Mali.
+     * Give the game thread its creator mask back when the worker is gone. */
+    if (h5r_split_on) {
+        h5r_split_on = 0;
+        sched_setaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask);
+    }
 }
 '''
+
 extensions = {
     'h5q_buffer_storage': ('void','h5r_buffer_storage_fn fn, GLenum target, GLsizeiptr size, const void *data, GLbitfield flags'),
     'h5q_fb_tex_ms': ('void','h5r_fb_tex_ms_fn fn, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level, GLsizei samples'),
@@ -157,8 +307,63 @@ copy_inputs = {'glInvalidateFramebuffer':('attachments','numAttachments * sizeof
                'glDeleteFramebuffers':('framebuffers','n * sizeof(GLuint)'),
                'glDeleteRenderbuffers':('renderbuffers','n * sizeof(GLuint)'),
                'glDeleteQueries':('ids','n * sizeof(GLuint)')}
+custom_wrappers = {
+    'eglSwapBuffers': r'''typedef struct { EGLDisplay dpy; EGLSurface surface; EGLBoolean result; } h5q_args_eglSwapBuffers;
+static void h5q_run_eglSwapBuffers(void *data)
+{
+    h5q_args_eglSwapBuffers *p = data;
+    h5q_reassert_worker();
+    p->result = eglSwapBuffers(p->dpy, p->surface);
+    /* Sequenced before the worker's release store of the tail, so the retire
+     * that observes the tail also observes this error. */
+    atomic_store_explicit(&h5q_swap_error, p->result ? EGL_SUCCESS : eglGetError(), memory_order_relaxed);
+}
+static EGLBoolean h5q_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface)
+{
+    if (!h5q_active) { return eglSwapBuffers(dpy, surface);  }
+    /* At most one swap is queued. Present N waits here only for swap N-1. */
+    h5q_retire_open_swap();
+    h5q_args_eglSwapBuffers *p = h5q_begin(h5q_run_eglSwapBuffers, sizeof *p);
+    p->dpy = dpy;
+    p->surface = surface;
+    h5q_end(p, 0);
+    h5q_swap_ticket = h5q_written;
+    h5q_swap_open = 1;
+    h5q_publish();
+    /* The queue accepted this swap. Its error is checked at the next present. */
+    h5r_renderer_presented();
+    return EGL_TRUE;
+}''',
+    'glDrawElementsBaseVertex': r'''/* The worker calls the function pointer captured when the draw was queued.
+ * A NULL pointer draws nothing. This is not the OpenGL ES 3.2 entry point. */
+typedef struct { h5r_draw_base_fn fn; GLenum mode; GLsizei count; GLenum type; const void *indices; GLint basevertex; } h5q_args_glDrawElementsBaseVertex;
+static h5r_draw_base_fn h5q_draw_base_fn;
+static void h5q_run_glDrawElementsBaseVertex(void *data)
+{
+    h5q_args_glDrawElementsBaseVertex *p = data;
+    if (p->fn) p->fn(p->mode, p->count, p->type, p->indices, p->basevertex);
+}
+static void h5q_glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint basevertex)
+{
+    h5r_draw_base_fn fn = h5q_draw_base_fn;
+    if (!fn) return;
+    if (!h5q_active) { fn(mode, count, type, indices, basevertex); return; }
+    h5q_args_glDrawElementsBaseVertex *p = h5q_begin(h5q_run_glDrawElementsBaseVertex, sizeof *p);
+    p->fn = fn;
+    p->mode = mode;
+    p->count = count;
+    p->type = type;
+    p->indices = indices;
+    p->basevertex = basevertex;
+    h5q_end(p, 0);
+}''',
+}
 wrappers=[]; defines=[]
 for name in names + list(extensions):
+    if name in custom_wrappers:
+        wrappers.append(custom_wrappers[name])
+        if name not in extensions: defines.append(f'#define {name} h5q_{name}')
+        continue
     ret,args = protos[name]
     declarations=[]; fields=[]
     if args != 'void':

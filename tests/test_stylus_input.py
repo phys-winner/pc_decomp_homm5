@@ -44,14 +44,18 @@ public class Handler {
 public class View {
     public interface OnTouchListener { boolean onTouch(View v, MotionEvent e); }
     public interface OnHoverListener { boolean onHover(View v, MotionEvent e); }
+    public interface OnGenericMotionListener { boolean onGenericMotion(View v, MotionEvent e); }
     public OnTouchListener touchListener; public OnHoverListener hoverListener;
+    public OnGenericMotionListener genericListener;
     public void setOnTouchListener(OnTouchListener l){ touchListener = l; }
     public void setOnHoverListener(OnHoverListener l){ hoverListener = l; }
+    public void setOnGenericMotionListener(OnGenericMotionListener l){ genericListener = l; }
 }""",
     "android/view/MotionEvent.java": """package android.view;
 public class MotionEvent {
     public static final int ACTION_DOWN=0, ACTION_UP=1, ACTION_MOVE=2, ACTION_CANCEL=3,
-        ACTION_POINTER_DOWN=5, ACTION_POINTER_UP=6, ACTION_HOVER_MOVE=7, ACTION_HOVER_ENTER=9, ACTION_HOVER_EXIT=10;
+        ACTION_POINTER_DOWN=5, ACTION_POINTER_UP=6, ACTION_HOVER_MOVE=7, ACTION_SCROLL=8,
+        ACTION_HOVER_ENTER=9, ACTION_HOVER_EXIT=10, ACTION_BUTTON_PRESS=11, ACTION_BUTTON_RELEASE=12;
     public static final int TOOL_TYPE_FINGER=1, TOOL_TYPE_STYLUS=2, TOOL_TYPE_MOUSE=3, TOOL_TYPE_ERASER=4;
     public static final int BUTTON_PRIMARY=1, BUTTON_SECONDARY=2, BUTTON_STYLUS_PRIMARY=32;
     final int action, index, buttons; final int[] ids, tools; final float[] xs, ys;
@@ -104,6 +108,10 @@ public class StylusCheck implements StylusInput.Target {
     boolean hover(int action, int tool, int buttons, float x, float y){
         return view.hoverListener.onHover(view, one(action, tool, buttons, x, y));
     }
+    boolean generic(int action, int tool, int buttons, float x, float y){
+        if (view.genericListener == null) throw new AssertionError("generic listener");
+        return view.genericListener.onGenericMotion(view, one(action, tool, buttons, x, y));
+    }
     List<String> buttons(){ List<String> r = new ArrayList<>(); for (String s : events) if (!s.startsWith("move")) r.add(s); return r; }
     void expect(List<String> actual, String... wanted){
         if (!actual.equals(Arrays.asList(wanted))) throw new AssertionError("expected " + Arrays.asList(wanted) + " got " + actual);
@@ -112,7 +120,7 @@ public class StylusCheck implements StylusInput.Target {
         Handler.advance(10000);
         view = new View();
         stylus = StylusInput.attach(view, this);
-        if (view.touchListener != stylus || view.hoverListener != stylus)
+        if (view.touchListener != stylus || view.hoverListener != stylus || view.genericListener != stylus)
             throw new AssertionError("listeners");
         events.clear(); accepts = true; finger = false; context = 0;
         width = 2000; height = 1000; releases = 0; epoch = 1;
@@ -327,6 +335,54 @@ public class StylusCheck implements StylusInput.Target {
             Handler.advance(1000); expect(buttons());
         }
     }
+    void stationaryGenericBarrel(){
+        fresh();
+        hover(MotionEvent.ACTION_HOVER_ENTER, PEN, 0, 400, 200);
+        events.clear();
+        assert generic(MotionEvent.ACTION_BUTTON_PRESS, PEN, SIDE, 400, 200);
+        assert generic(MotionEvent.ACTION_BUTTON_RELEASE, PEN, 0, 400, 200);
+        hover(MotionEvent.ACTION_HOVER_MOVE, PEN, 0, 400, 200);
+        expect(buttons(), "right down", "right up");
+        events.clear();
+        assert generic(MotionEvent.ACTION_BUTTON_PRESS, PEN, SIDE, 400, 200);
+        assert hover(MotionEvent.ACTION_HOVER_MOVE, PEN, SIDE, 420, 200);
+        assert generic(MotionEvent.ACTION_BUTTON_RELEASE, PEN, 0, 420, 200);
+        assert hover(MotionEvent.ACTION_HOVER_MOVE, PEN, 0, 420, 200);
+        expect(buttons(), "right down", "right up");
+        events.clear();
+        assert hover(MotionEvent.ACTION_HOVER_MOVE, PEN, MotionEvent.BUTTON_SECONDARY, 420, 220);
+        assert generic(MotionEvent.ACTION_BUTTON_PRESS, PEN, MotionEvent.BUTTON_SECONDARY, 420, 220);
+        assert hover(MotionEvent.ACTION_HOVER_MOVE, PEN, 0, 420, 220);
+        assert generic(MotionEvent.ACTION_BUTTON_RELEASE, PEN, 0, 420, 220);
+        expect(buttons(), "right down", "right up");
+        events.clear();
+        assert generic(MotionEvent.ACTION_BUTTON_PRESS, ERASER, SIDE, 400, 200);
+        assert generic(MotionEvent.ACTION_BUTTON_RELEASE, ERASER, 0, 400, 200);
+        expect(buttons(), "right down", "right up");
+        events.clear();
+        finger = true;
+        assert generic(MotionEvent.ACTION_BUTTON_PRESS, PEN, SIDE, 400, 200);
+        assert generic(MotionEvent.ACTION_BUTTON_RELEASE, PEN, 0, 400, 200);
+        expect(buttons());
+        events.clear();
+        finger = false;
+        assert generic(MotionEvent.ACTION_BUTTON_PRESS, PEN, SIDE, 400, 200);
+        finger = true;
+        assert generic(MotionEvent.ACTION_BUTTON_PRESS, PEN, SIDE, 400, 200);
+        assert generic(MotionEvent.ACTION_BUTTON_RELEASE, PEN, 0, 400, 200);
+        expect(buttons(), "right down", "right up");
+        finger = false;
+        events.clear();
+        assert generic(MotionEvent.ACTION_BUTTON_PRESS, PEN, SIDE, 400, 200);
+        accepts = false;
+        assert generic(MotionEvent.ACTION_BUTTON_RELEASE, PEN, 0, 400, 200);
+        expect(buttons(), "right down", "right up");
+        events.clear();
+        assert !generic(MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.TOOL_TYPE_MOUSE, MotionEvent.BUTTON_PRIMARY, 10, 10);
+        assert !generic(MotionEvent.ACTION_SCROLL, 0, 0, 10, 10);
+        assert !generic(MotionEvent.ACTION_SCROLL, PEN, 0, 10, 10);
+        expect(buttons());
+    }
     void cameraKinds(){
         List<String> got = new ArrayList<>();
         StylusInput.CameraGesture camera = new StylusInput.CameraGesture((kind, x, y, dx, dy) ->
@@ -352,7 +408,7 @@ public class StylusCheck implements StylusInput.Target {
         c.fingersStayFingers(); c.sideButton(); c.hoverSideCarries(); c.blockedAndCancel();
         c.penJoinsFinger(); c.cameraDrag(); c.cameraTapClicks();
         c.cameraStopsOnContext(); c.fingerTakesHoverPress(); c.lifecycleCancellation();
-        c.cameraTapInvalidation(); c.cameraKinds();
+        c.cameraTapInvalidation(); c.stationaryGenericBarrel(); c.cameraKinds();
         System.out.println("Stylus PASS");
     }
 }

@@ -76,6 +76,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private static native void nativeTouch(int kind, float x, float y, float dx, float dy, float scale, float rotationRadians);
     private static native void nativePause(boolean paused);
     private static native void nativeUiScale(float scale);
+    private static native void nativeTouchMetrics(float xdpi, float ydpi);
     private static native void nativeSafeArea(int width, int height, int left, int top, int right, int bottom);
     private static native void nativeRenderScale(float scale);
     private static native void nativeCameraSensitivity(float value);
@@ -118,6 +119,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private TroopZones troopZones;
     private CombatOverlay combatOverlay;
     private ArmyActions armyActions;
+    private ResourcePanel resourcePanel;
     private HardwareInput hardware;
     private android.app.AlertDialog gamepadHelp;
     private android.app.AlertDialog gameSwitchDialog;
@@ -1314,6 +1316,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private void updateSafeArea() {
         if (!nativeReady || game == null || game.getWidth() <= 0 || game.getHeight() <= 0) return;
         int width = game.getWidth(), height = game.getHeight();
+        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        nativeTouchMetrics(ResourcePanel.validDpi(metrics.xdpi, metrics.densityDpi),
+                ResourcePanel.validDpi(metrics.ydpi, metrics.densityDpi));
         int left = 0, top = 0, right = 0, bottom = 0;
         WindowInsets insets = game.getRootWindowInsets();
         if (Build.VERSION.SDK_INT >= 28 && insets != null && insets.getDisplayCutout() != null) {
@@ -1411,6 +1416,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if (cancelStylus != null) cancelStylus.run();
         stylusContext++;
         if (armyActions != null) armyActions.hide();
+        if (resourcePanel != null) resourcePanel.cancel();
         if (troopZones != null) {
             troopZones.update(-1, 0, 0, 0);
             troopZones.hint(false, 0, 0);
@@ -1438,10 +1444,27 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if (resourcePanel != null && resourcePanel.finger(event)) return true;
         if (armyActions != null && armyActions.hit(event.getX(), event.getY())) return super.dispatchTouchEvent(event);
         // A pen that also sets SOURCE_MOUSE stays on the stylus path. A real mouse does not.
         if (hasWindowFocus() && hardware != null && !StylusInput.hasStylus(event) && hardware.mouse(event)) return true;
         return super.dispatchTouchEvent(event);
+    }
+
+    private static void onResourcePanel(int[] values) {
+        GameActivity activity = currentActivity.get();
+        boolean verbose = new File(baseDir(), "verbose").exists();
+        if (verbose) android.util.Log.i("HeroesV", "[touch] onResourcePanel activity=" + activity
+                + " values=" + java.util.Arrays.toString(values));
+        if (activity != null) activity.runOnUiThread(() -> {
+            if (currentActivity.get() != activity || !activity.hasWindowFocus()) {
+                if (verbose) android.util.Log.i("HeroesV", "[touch] onResourcePanel reject activity/focus");
+                return;
+            }
+            if (activity.resourcePanel == null) activity.resourcePanel = new ResourcePanel(activity, activity.game);
+            activity.resourcePanel.show(values, "ru".equals(cheatText("en", "ru")));
+            if (verbose) android.util.Log.i("HeroesV", "[touch] onResourcePanel shown attached=" + activity.game.isAttachedToWindow());
+        });
     }
 
     private static void onArmyActions(int generation, float x, float y, int width, int height) {

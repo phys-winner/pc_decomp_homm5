@@ -16,6 +16,8 @@ public class TouchControlsCheck {
     static long now = 1000;
     static int width = 1280, height = 800, clicks;
     boolean textEditing,nativeReady=true;
+    Runnable cancelStylus;
+    int stylusCancels;
     static int consoleToggles;
     static void nativeHardwareKey(int key,boolean down){assert key==0xC0&&down;consoleToggles++;}
     static class KeyEvent {
@@ -458,7 +460,11 @@ public class TouchControlsCheck {
         width=height=0; t.cancelGesture(); kinds(0,10);
         width=1280; height=800; assert queue.isEmpty();
         clear(); t.onTouchEvent(one(0,1,300,300));
+        stylusCancels=0; cancelStylus=() -> stylusCancels++;
         t.onSizeChanged(1600,900,1280,800); kinds(0,10);
+        assert stylusCancels==1 : "a finger surface takeover cancels the stylus";
+        t.onSizeChanged(1600,900,1600,900); assert stylusCancels==1;
+        cancelStylus=null;
         advance(700); assert queue.isEmpty();
         // An unmoved two-contact chord lifted inside the chord time is a two-finger tap (21, not 9);
         // a slow pair stays the resting pair (9); a finger added 200 ms or later is a second finger (11).

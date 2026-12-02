@@ -17,6 +17,11 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+typedef long long off_t;
+typedef long long ssize_t;
+static ssize_t pread(int fd,void *out,uint32_t bytes,off_t offset) {(void)fd;(void)out;(void)bytes;(void)offset;return -1;}
+static int void_file_host_fd(uint32_t handle) {(void)handle;return -1;}
 static uint8_t memory[0x40000], source_before[0x1000];
 #define GPTR(a) (memory+(uint32_t)(a))
 #define MEM32(a) (*(uint32_t *)GPTR(a))
@@ -30,6 +35,7 @@ static int void_vm_readable(uint32_t a,uint32_t n) {return a>=0x100 && (uint64_t
 static uint32_t void_galloc(uint32_t n) {if(fail_alloc)return 0;assert(n<0x10000);allocs++;memset(GPTR(0x10000),0,n);return 0x10000;}
 static void void_gfree(uint32_t a) {assert(a==0x10000);frees++;}
 static void void_log(const char *s,...) {(void)s;}
+static void void_fatal(const char *s,...) {(void)s;abort();}
 static const d3d_native_format *d3d_native_find(uint32_t f) {return f==fixture_native.fourcc?&fixture_native:NULL;}
 static int d3d_native_supported(const d3d_native_format *n) {return n!=NULL;}
 #define ARG(n) MEM32(g_esp+4+4*(n))
@@ -51,7 +57,8 @@ static uint32_t void_call_guest_this(uint32_t va,uint32_t stream,int n,const uin
     else {assert(va==0x00403500&&n==1&&*args==1);stream_destroyed++;}
     return stream;
 }
-static int decode(const uint8_t *dds,uint64_t size,uint32_t level,uint8_t *rgba) {
+static int decode(const uint8_t *dds,uint64_t size,uint32_t face,uint32_t level,uint8_t *rgba) {
+    assert(!face);
     assert(dds==GPTR(0x4000) && size==208 && level<4);decode_calls++;
     if(fail_decode)return -1;
     unsigned w=8>>level,h=4>>level;if(!w)w=1;if(!h)h=1;
@@ -76,7 +83,7 @@ static int decode_dxt(uint32_t fourcc,const uint8_t *blocks,uint32_t w,uint32_t 
 static void *dlopen(const char *name,int flags) {assert(!strcmp(name,"libtexconv.so"));(void)flags;return (void *)1;}
 static void *dlsym(void *lib,const char *name) {
     assert(lib==(void *)1);
-    if(!strcmp(name,"texconv_decode_converted"))return (void *)decode;
+    if(!strcmp(name,"texconv_decode_converted_face"))return (void *)decode;
     assert(!strcmp(name,"texconv_decode_dxt"));return (void *)decode_dxt;
 }
 static void sub_00A9CDC0_lifted(void) {g_eax=6;g_esp+=4;}

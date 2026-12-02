@@ -21,10 +21,10 @@ typedef struct { int index,dynamic,ib_live; uint32_t size,ib_at,ib_lo,ib_hi; uin
 static struct { gl_ring ib; uint64_t ib_epoch[2]; } G;
 static uint8_t storage[128];
 static int map_fail;
-static int ring_create(gl_ring *r,unsigned target,uint32_t size,uint32_t align) {
- (void)size;assert(target==1);r->name=1;r->chunk_size=64;r->align=align;r->ptr=map_fail?NULL:storage;return 1;
+static int ring_create(gl_ring *r,unsigned target,uint32_t size,uint32_t chunks,uint32_t align) {
+ (void)size;assert(target==1 && chunks==16);r->name=1;r->chunk_size=64;r->align=align;r->ptr=map_fail?NULL:storage;return 1;
 }
-static void ring_next_chunk(gl_ring *r) {r->chunk=1-r->chunk;r->used=r->chunk*64;++G.ib_epoch[r->chunk];}
+static int ring_next_chunk(gl_ring *r) {r->chunk=1-r->chunk;r->used=r->chunk*64;++G.ib_epoch[r->chunk];return 1;}
 static void void_blocking_begin(void) {}
 static void void_blocking_end(void) {}
 #include "actual.h"
@@ -41,7 +41,9 @@ int main(void) {
  gl_buf old=g;
  assert(ib_ring_write(&g,0,32,a,H5R_WRITE_DISCARD));
  assert(ib_ring_write(&g,0,32,a,H5R_WRITE_DISCARD));
- assert(ib_ring_live(&old));
+ /* Epoch still matches, but the mirror is not the chunk being written. */
+ int epoch_only = old.ib_live && G.ib.chunk_size && old.ib_epoch == G.ib_epoch[old.ib_at / G.ib.chunk_size];
+ assert(epoch_only && !ib_ring_live(&old));
  assert(ib_ring_write(&g,0,32,a,H5R_WRITE_DISCARD));assert(!ib_ring_live(&old));
  assert(ib_ring_write(&old,4,4,b,H5R_WRITE_NOOVERWRITE));assert(ib_ring_live(&old));
  assert(old.ib_lo==4 && old.ib_hi==8);

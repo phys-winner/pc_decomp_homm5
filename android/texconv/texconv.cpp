@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -1845,14 +1846,29 @@ extern "C" int texconv_decode_dxt(uint32_t fourcc, const uint8_t *blocks, uint32
 /* One level of a converted DDS back to RGBA (CPU texture loading and quality checks). */
 extern "C" int texconv_decode_converted(const uint8_t *dds, uint64_t size, uint32_t level, uint8_t *rgba)
 {
+    return texconv_decode_converted_face(dds, size, 0, level, rgba);
+}
+
+extern "C" int texconv_decode_converted_face(const uint8_t *dds, uint64_t size, uint32_t face, uint32_t level, uint8_t *rgba)
+try
+{
     Dds d;
     if (!dds || !rgba || !parse_dds(dds, size, d) || le32(dds + 36) != TEXCONV_MARKER ||
         le32(dds + 40) != TEXCONV_VERSION ||
         (d.fourcc != TEXCONV_ETC2_RGB && d.fourcc != TEXCONV_ETC2_RGBA &&
          d.fourcc != TEXCONV_ASTC_4x4 && d.fourcc != TEXCONV_ASTC_5x5 && d.fourcc != TEXCONV_ASTC_6x6)) return -1;
     uint32_t original = le32(dds + 44), levels = le32(dds + 48);
-    if (level >= levels || levels != d.mips || !is_dxt(original)) return -1;
-    uint64_t offset = 128;
+    if (face >= d.faces || level >= levels || levels != d.mips || !is_dxt(original)) return -1;
+    uint64_t face_bytes = 0;
+    for (uint32_t l = 0; l < levels; ++l) {
+        uint32_t w, h;
+        level_dims(d, l, w, h);
+        uint64_t slot = dxt_size(original, w, h);
+        if (converted_size(d.fourcc, w, h) > slot) return -1;
+        face_bytes += slot;
+    }
+    if (128 + face_bytes * d.faces > size) return -1;
+    uint64_t offset = 128 + face_bytes * face;
     for (uint32_t l = 0; l < level; ++l) {
         uint32_t w, h;
         level_dims(d, l, w, h);
@@ -1894,4 +1910,8 @@ extern "C" int texconv_decode_converted(const uint8_t *dds, uint64_t size, uint3
     astcenc_error status = astcenc_decompress_image(context, src, converted_size(d.fourcc, w, h), &image, &swizzle, 0);
     astcenc_decompress_reset(context);
     return status == ASTCENC_SUCCESS ? 0 : -1;
+}
+catch (const std::bad_alloc &)
+{
+    return -1;
 }

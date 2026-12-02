@@ -390,7 +390,13 @@ def vulkan_source(body, lists):
 
 
 def gles_source(body):
-    return re.sub(r"#pragma h5r_spec \w+\n", "", body)
+    body = re.sub(r"#pragma h5r_spec \w+\n", "", body)
+    body = re.sub(r"layout\(std140, binding = (\d+)\)", r"H5R_BLOCK(\1)", body)
+    body = re.sub(r"layout\(binding = (\d+)\)", r"H5R_BINDING(\1)", body)
+    # Vertex attributes and fragment outputs retain their core-300 locations.
+    body = re.sub(r"layout\(location = (\d+)\)(?=[^;\n]* (?:io_\w+|position|uv|segment);)",
+                  r"H5R_VARYING(\1)", body)
+    return c_string((RENDER / "h5r_translate.c").read_text(encoding="utf-8"), "h5r_profile_glsl") + body
 
 
 def glslc(stage, source, path):
@@ -524,7 +530,12 @@ def main():
         builtins[name.replace(".", "_")] = entry
         work.append((name.split(".")[1], (SHADERS / name).read_text(encoding="utf-8"), spv_dir / name, entry, "spv"))
     for name, (stage, body) in filter_sources().items():
-        entry = {"name": name, "gles": body}
+        # GLES filter_program only selects these four stages. Copy/depth-copy
+        # are Vulkan attachment passes; in particular sampler2DMS must never
+        # be offered as a GLSL 300 builtin. The existing absent-text sentinel
+        # expresses this without changing the library ABI.
+        entry = {"name": name, "gles": body if name in (
+            "filter.vert", "filter_cubic.frag", "filter_easu.frag", "filter_rcas.frag") else None}
         builtins[name.rsplit(".", 1)[0].replace(".", "_") if stage == "frag" else "filter_vert"] = entry
         work.append((stage, "#version 450\n" + body, spv_dir / name, entry, "spv"))
     with ThreadPoolExecutor(max_workers=int(os.environ.get("HOMM5_JOBS") or max(1, (os.cpu_count() or 8) - 2))) as pool:

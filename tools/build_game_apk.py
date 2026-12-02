@@ -5,6 +5,11 @@ The libraries come from tools/build_android.py --shared and travel as ARM64-filt
 XZ assets, unpacked once per build. The engines are the ones linked against
 libhomm5_common.so (<build>/common/), which travels the same way and is named in their index
 rows (tools/common_lib.py); --monolithic packages whole engines (<build>/) instead.
+--shader-mods forwards that build_android.py flag (MojoShader, H5R_DEVICE_TRANSLATOR,
+OpenGL ES only). It reads and writes build/android-game-shadermods/ and the matching
+arm64-*-shadermods trees, including arm64-common-*-shadermods. It never reads the
+translator-free engines or build/android-game/heroes-v.apk. Offline shader libraries
+stay the ones build_shaderlib.py wrote.
 Game data and profiles live under /sdcard/HeroesV.
 The home-screen entry is the shared launcher base (../launcher, found through
 PORT_LAUNCHER, the android/launcher submodule or a checkout beside this project), built into the
@@ -355,6 +360,53 @@ def stage_assets(folder):
     return receipts
 
 
+def profile_modes(args):
+    """Mode suffixes in the same order as tools/build_android.py's upstream list.
+    shadermods is last, as it is there, so arm64-thinlto-shadermods matches both tools."""
+    return [(flag, name) for flag, name, on in (
+        ("--global-regs", "globalregs", args.global_regs),
+        ("--volatile-memory", "volatilemem", args.volatile_memory),
+        ("--pgo-generate", "pgogen", args.pgo_generate),
+        ("--thinlto", "thinlto", args.thinlto),
+        ("--protocol-check", "check", args.protocol_check),
+        ("--shader-mods", "shadermods", args.shader_mods)) if on]
+
+
+def variant_output(base, shader_mods):
+    """Ordinary APKs stay in build/android-game. The translator engines get their own tree."""
+    base = Path(base)
+    return base.parent / (base.name + "-shadermods") if shader_mods else base
+
+
+def engine_library_path(edition, mode_names, common, root):
+    """The ELF this mode list names. A shadermods list never points at the translator-free tree."""
+    import common_lib
+    spec = edition_spec(edition, root)
+    out = build_root(edition, mode_names, root)
+    directory = common_lib.engine_root(out) if common else out
+    return directory / ("lib" + spec["library"] + ".so")
+
+
+def require_engine_libraries(mode_names, common, root):
+    """All three engines of this mode, or an error that names the missing path.
+    The translator-free ELF is not a substitute for a shadermods build."""
+    chosen = []
+    for edition in EDITION_IDS:
+        library = engine_library_path(edition, mode_names, common, root)
+        if library.is_file():
+            chosen.append(library)
+            continue
+        message = f"Native library does not exist: {library}; all three patched engines are required"
+        if common:
+            message += " (linked with build_android.py --common-lib)"
+        if "shadermods" in mode_names:
+            plain = [name for name in mode_names if name != "shadermods"]
+            other = engine_library_path(edition, plain, common, root)
+            message += (f"; --shader-mods will not use the translator-free library {other}")
+        raise SystemExit(message)
+    return chosen
+
+
 def run(*args, **kwargs):
     result = subprocess.run([str(a) for a in args], capture_output=True, text=True, encoding="utf-8", errors="replace", **kwargs)
     if result.returncode:
@@ -381,6 +433,9 @@ def main():
                         help="pass the ThinLTO backend worker limit to build_android.py")
     parser.add_argument("--rt-check", action="store_true", help="Validate GLES render-thread ownership")
     parser.add_argument("--protocol-check", action="store_true", help="build_android.py validation build (see there)")
+    parser.add_argument("--shader-mods", action="store_true",
+                        help="package the OpenGL ES shader-mod engines (build_android.py --shader-mods) into "
+                             "build/android-game-shadermods/; does not replace build/android-game/heroes-v.apk")
     parser.add_argument("--dxvk", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-dxvk", "--no-vulkan-drivers", dest="no_dxvk", action="store_true",
                         help="omit the Mesa Turnip and PanVK drivers of the Vulkan (Turnip) and Vulkan (PanVK) modes")
@@ -424,11 +479,9 @@ def main():
             report = generated_root(edition, ROOT) / f"{row['name']}-x86/report.json"
             if not report.exists() or json.loads(report.read_text()).get("status") != "GENERATED":
                 raise SystemExit(f"Static generation is incomplete: {edition}/{row['name']}")
-    modes = [(flag, name) for flag, name, on in (("--global-regs", "globalregs", args.global_regs),
-                                                 ("--volatile-memory", "volatilemem", args.volatile_memory),
-                                                 ("--pgo-generate", "pgogen", args.pgo_generate),
-                                                 ("--thinlto", "thinlto", args.thinlto),
-                                                 ("--protocol-check", "check", args.protocol_check)) if on]
+    global OUT
+    OUT = variant_output(OUT, args.shader_mods)
+    modes = profile_modes(args)
     pgo_flags = ["--pgo-use", args.pgo_use] if args.pgo_use is not None else ["--no-pgo"] if args.no_pgo else []
     mismatch_flags = ["--pgo-allow-mismatch"] if args.pgo_allow_mismatch else []
     lto_flags = ["--thinlto-jobs", str(args.thinlto_jobs)] if args.thinlto_jobs is not None else []
@@ -444,17 +497,13 @@ def main():
                             *edition_pgo_flags, *lto_flags, *link_flags, *mismatch_flags], check=True)
     libraries, receipts = [], {}
     import common_lib
-    for edition in EDITION_IDS:
-        out = build_root(edition, [name for _, name in modes], ROOT)
-        library = (common_lib.engine_root(out) if args.common_lib else out) / ("lib" + edition_spec(edition, ROOT)["library"] + ".so")
-        if not library.is_file():
-            raise SystemExit(f"Native library does not exist: {library}; all three patched engines are required"
-                             + (" (linked with build_android.py --common-lib)" if args.common_lib else ""))
+    mode_names = [name for _, name in modes]
+    libraries = require_engine_libraries(mode_names, args.common_lib, ROOT)
+    for edition, library in zip(EDITION_IDS, libraries):
         try:
             receipts[edition] = {"native": validate_packaged_native(edition, library, root=ROOT)}
         except (ValueError, RuntimeError, OSError) as failure:
             raise SystemExit(f"{edition}: mandatory native patches are incomplete: {failure}") from failure
-        libraries.append(library)
     common = None
     if args.common_lib:
         try:

@@ -126,10 +126,10 @@
   "renderers": {
     "default": "gles",
     "modes": [
-      {"id": "gles", "kind": "gles", "gles": "3.2", "title": "OpenGL ES",
+      {"id": "gles", "kind": "gles", "gles": "3.0", "title": "OpenGL ES",
        "textureCache": "read",
-       "description": {"en": "OpenGL ES 3.2, works everywhere: the port's native renderer draws Direct3D 9 directly on OpenGL ES with the shaders translated when the port was built. DXT textures go to the driver as they are when it has S3TC; otherwise the converted textures are read, or DXT is decoded on the CPU.",
-                       "ru": "OpenGL ES 3.2, работает везде: нативный рендерер порта рисует Direct3D 9 напрямую на OpenGL ES, шейдеры переведены при сборке порта. DXT-текстуры передаются драйверу как есть, если он умеет S3TC; иначе читаются сконвертированные текстуры либо DXT декодируется на процессоре."}},
+       "description": {"en": "OpenGL ES 3.0 or newer: the port's native renderer draws Direct3D 9 directly on OpenGL ES with the shaders translated when the port was built. DXT textures go to the driver as they are when it has S3TC; otherwise the converted textures are read, or DXT is decoded on the CPU.",
+                       "ru": "OpenGL ES 3.0 и новее: нативный рендерер порта рисует Direct3D 9 напрямую на OpenGL ES, шейдеры переведены при сборке порта. DXT-текстуры передаются драйверу как есть, если он умеет S3TC; иначе читаются сконвертированные текстуры либо DXT декодируется на процессоре."}},
       {"id": "vulkan", "kind": "vulkan", "title": "Vulkan", "vulkan": "1.1", "probe": "version", "textureCache": "read",
        "vulkanRequires": ["androidSurface", "swapchain", "graphicsQueue"],
        "description": {"en": "The port's native Vulkan renderer on the system driver: Direct3D 9 drawn directly on Vulkan 1.1 or newer with the shaders translated when the port was built. DXT textures go to the driver as they are when it has BC1-3; otherwise the converted textures are read, or DXT is decoded on the CPU. If Vulkan cannot start, the game stops and the launcher offers another renderer.",
@@ -149,6 +149,20 @@
     ]
   },
   "options": [
+    {
+      "key": "mesa_gralloc_linear",
+      "type": "bool",
+      "default": "1",
+      "rendererSetting": true,
+      "title": {
+        "en": "PanVK: linear window buffers",
+        "ru": "PanVK: линейные буферы окна"
+      },
+      "hint": {
+        "en": "Fixes a blank or light-grey screen on Mali devices whose gralloc cannot display PanVK's compressed window buffers. Applies only to Vulkan (PanVK), at the next game start.",
+        "ru": "Исправляет пустой или светло-серый экран на устройствах Mali, где gralloc не может отобразить сжатые буферы окна PanVK. Применяется только к Vulkan (PanVK), при следующем запуске игры."
+      }
+    },
     {
       "key": "adpf",
       "type": "bool",

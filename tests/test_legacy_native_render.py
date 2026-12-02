@@ -248,7 +248,7 @@ class LegacyEngineBuildTest(unittest.TestCase):
 
     def test_every_launcher_card_offers_the_native_renderers(self):
         spec = json.loads((ROOT / "android/port.json").read_text(encoding="utf-8"))
-        renderers = ["vulkan", "vulkan-turnip", "vulkan-panvk", "gles"]
+        renderers = ["gles", "vulkan", "vulkan-turnip", "vulkan-panvk"]
         self.assertEqual({d["id"]: d["renderers"] for d in spec["distributions"]},
                          {edition: renderers for edition in EDITION_IDS})
         modes = {m["id"]: m for m in spec["renderers"]["modes"]}
