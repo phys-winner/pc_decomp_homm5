@@ -1,4 +1,4 @@
-/* OpenGL ES 3.x backend of the native renderers, started on 3.0 through 3.2 (Painkiller's pkr_gles.c,
+/* OpenGL ES 3.2 backend of the native renderers (Painkiller's pkr_gles.c,
  * wiki note 23, generalised for the Direct3D 9 surface Heroes V uses).
  *
  * Renderer state runs on the Direct3D caller. An optional submission
@@ -15,11 +15,12 @@
 #endif
 #include "h5r_internal.h"
 #include "h5r_spec.h"
-#include "h5r_gles_basevertex.h"
+#include "h5r_gl_black_guard.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <dlfcn.h>
-#include <sys/system_properties.h>
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
 #include <android/native_window.h>
 #include <errno.h>
 #include <sched.h>
@@ -45,12 +46,16 @@ typedef void (GL_APIENTRYP h5r_buffer_storage_fn)(GLenum target, GLsizeiptr size
 #define LOGGL(...) void_log("[h5r-gl] " __VA_ARGS__)
 
 typedef struct gl_tex {
+#ifndef HOMM5_LEGACY_UI
+    struct h5q_validation *validation;
+#endif
     GLuint name, rb;              /* texture, or a renderbuffer for a depth surface */
     GLenum target, internal, format, type;
     int compressed, depth;
     uint32_t width, height, levels;
     GLsizei samples;              /* the swap chain's: drawn multisampled (renderbuffer / render-to-texture) */
     uint64_t counted;             /* bytes in h5r_mem */
+    uint64_t sampled_frame;       /* G.frame + 1 when a draw last sampled it; 0 never */
 } gl_tex;
 
 /* GL_EXT_multisampled_render_to_texture */
@@ -225,7 +230,46 @@ static int gles_split_submit(const cpu_set_t *creator)
     return 1;
 }
 
+/* Raw GL callback: one queue reply for all 16 reads, on the context owner.
+ * Restore read/pack state, including a possible PBO and padded row settings. */
+typedef struct gl_black_read {
+    int x, y, w, h;
+    int *black;
+} gl_black_read;
+
+static void gl_black_read_run(void *data)
+{
+    gl_black_read *p = data;
+    GLint fb, pbo, pack[4], read_buffer;
+    static const GLenum names[] = { GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS };
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &fb);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pbo);
+    for (int i = 0; i < 4; ++i) glGetIntegerv(names[i], &pack[i]);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glGetIntegerv(GL_READ_BUFFER, &read_buffer);
+    glReadBuffer(GL_BACK);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    for (int i = 0; i < 4; ++i) glPixelStorei(names[i], i ? 0 : 1);
+    uint8_t pixels[16][4];
+    memset(pixels, 255, sizeof pixels); /* Failed reads cannot look black. */
+    for (int row = 0; row < 4; ++row) for (int col = 0; col < 4; ++col) {
+        int x = p->x + (int)((int64_t)(p->w - 1) * (3 + 8 * col) / 30);
+        int y = p->y + (int)((int64_t)(p->h - 1) * (3 + 8 * row) / 30);
+        glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels[row * 4 + col]);
+    }
+    *p->black = glGetError() == GL_NO_ERROR && h5r_gl_pixels_black(pixels);
+    for (int i = 0; i < 4; ++i) glPixelStorei(names[i], pack[i]);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pbo);
+    glReadBuffer((GLenum)read_buffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)fb);
+}
+
 #include "h5r_gles_submit.h"
+#ifndef HOMM5_LEGACY_UI
+/* Include after the proxies: renderer code runs on the producer; every GL
+ * operation, including binary upload/download, must reach the context owner. */
+#include "h5r_gl_program_cache.h"
+#endif
 
 int h5r_gles_submit_counters(uint64_t *replies, uint64_t *reply_ns, uint64_t *present_ns, uint64_t *busy_ns)
 {
@@ -240,6 +284,9 @@ int h5r_gles_submit_counters(uint64_t *replies, uint64_t *reply_ns, uint64_t *pr
 enum { GL_BUF_VERSIONS = 8 };
 typedef struct gl_buf_version { GLuint name; uint8_t *map; uint64_t used; } gl_buf_version;
 typedef struct gl_buf {
+#ifndef HOMM5_LEGACY_UI
+    h5q_validation *validation;
+#endif
     GLuint name;                  /* the current version's buffer */
     uint32_t size;
     int persistent, cur, count, dynamic, index;
@@ -259,6 +306,10 @@ typedef struct gl_stage {
     uint64_t variant;
     uint8_t ff[96];
     GLuint name;
+#ifndef HOMM5_LEGACY_UI
+    char *source;               /* final GLSL; compilation deferred until disk miss */
+    int compile_failed;
+#endif
     uint32_t uid;
     struct gl_stage *next;
 } gl_stage;
@@ -266,11 +317,15 @@ typedef struct gl_stage {
 typedef struct gl_program {
     uint32_t vs_uid, ps_uid;
     GLuint name;
-    GLint shadow_wrap_loc;       /* active only in the GLSL 300 PCF receiver */
     struct gl_program *next;
 } gl_program;
 
-typedef struct gl_query { GLuint name; GLsync fence; uint32_t type; int active, ended; } gl_query;
+typedef struct gl_query {
+    GLuint name; GLsync fence; uint32_t type; int active, ended;
+#ifndef HOMM5_LEGACY_UI
+    h5q_event *event;
+#endif
+} gl_query;
 
 enum { RING_CHUNKS = 16, RING_CHUNK = 1u << 20 };
 
@@ -280,6 +335,9 @@ typedef struct gl_ring {
     uint32_t size, used, align, chunk_size, chunk, chunks;
     uint8_t *ptr;
     GLsync fence[RING_CHUNKS];
+#ifndef HOMM5_LEGACY_UI
+    uint64_t fence_frame[RING_CHUNKS]; /* last draw frame when the worker leaves a chunk */
+#endif
 } gl_ring;
 
 typedef struct gl_raster {
@@ -299,9 +357,10 @@ typedef struct gl_state {
     uint32_t window_serial;
     uint64_t display_frame;
     int display_w, display_h, display_ok;
-    int gles_minor;             /* selected API/shader profile, not a forged GL version */
-    h5r_draw_base_fn draw_base;   /* NULL: attribute offset or index rebase */
-    int base_fallback_forced;
+    int gles_minor;
+    int simulate_black;
+    int stream_fast;             /* ToE Mali-G51 r18; userdata/gles-stream-legacy disables */
+    h5r_gl_black_guard black_guard;
     int has_aniso, has_astc, has_s3tc;
     float max_aniso;
     h5r_buffer_storage_fn buffer_storage;
@@ -318,7 +377,11 @@ typedef struct gl_state {
     struct gl_sampler { uint64_t key; GLuint name; } *samplers;   /* grows: every key the game uses */
     int sampler_count, sampler_cap;
     gl_buf *copies;               /* buffers holding more than one version */
-    struct { GLuint color; GLenum ctarget; uint32_t face, level; GLuint depth_rb; GLsizei samples; GLuint fbo; } fbos[64];
+    struct { GLuint color; GLenum ctarget; uint32_t face, level; GLuint depth_rb; GLsizei samples; GLuint fbo;
+#ifndef HOMM5_LEGACY_UI
+        h5q_validation *validation;
+#endif
+    } fbos[64];
     h5r_fb_tex_ms_fn fb_tex_ms;   /* the swap chain's multisampling (GL_EXT_multisampled_render_to_texture) */
     h5r_rb_ms_fn rb_ms;
     int fbo_count;
@@ -414,7 +477,7 @@ int h5r_gles_display_size(int *w, int *h)
     X(gen_framebuffers) X(delete_framebuffers) X(gen_renderbuffers) X(delete_renderbuffers) X(texture) X(renderbuffer) X(buffer) X(buffer_storage) X(framebuffer) X(attachment) X(invalidate) \
     X(read) X(wait) X(fence) X(draw) X(blit) X(clear) X(swap) X(upload) X(map) X(unmap) \
     X(stream_vertex) X(query_begin) X(query_end) X(query_read) X(bind_buffer) X(attrib) X(program) \
-    X(mipmap) X(flush) X(finish)
+    X(mipmap) X(flush) X(finish) X(texture_upload) X(texture_orphan)
 #define GL_AUDIT_ENUM(name) GL_AUDIT_##name,
 enum gl_audit_op { GL_AUDIT_OPS(GL_AUDIT_ENUM) GL_AUDIT_COUNT };
 #undef GL_AUDIT_ENUM
@@ -637,7 +700,7 @@ static int ring_create(gl_ring *r, GLenum target, uint32_t chunk_size, uint32_t 
 /* gl_draw can leave a chunk and still read it: stream vertices then indices, or
  * uniform binding 0 then binding 1, and a port block per part (h5r_xt_draw sets
  * parts to at most XT_LAYERS, 32). UP copies are at most H5R_STREAM_CHUNK (2 MiB)
- * plus a widened rebase, against 4 MiB stream chunks, so one draw crosses at most
+ * against 4 MiB stream chunks, so one draw crosses at most
  * two stream chunks. Uniform packs are at most 256*16+64*16 bytes twice, one
  * fixed-function block and 32 port blocks of 112 bytes; after one 1 MiB uniform
  * chunk switch the rest fits. Holds are one slot per chunk of both rings. A
@@ -669,13 +732,31 @@ static void held_fence_flush(void)
         gl_ring *r = held_leave[i].ring;
         uint32_t chunk = held_leave[i].chunk;
         if (!r || chunk >= r->chunks) continue;
+#ifndef HOMM5_LEGACY_UI
+        if (h5q_active) { r->fence_frame[chunk] = G.frame; continue; }
+#endif
         if (r->fence[chunk]) glDeleteSync(r->fence[chunk]);
         r->fence[chunk] = AUDIT_GL_RESULT(GLsync, fence, "glFenceSync", 0, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
     }
     held_leave_n = 0;
 }
 
-/* Leaving a chunk fences what was drawn from it; entering one waits for its previous fence.
+#ifndef HOMM5_LEGACY_UI
+static void ring_worker_reuse(gl_ring *r, uint32_t next)
+{
+    uint64_t serial = r->fence_frame[next];
+    uint64_t completed = atomic_load_explicit(&h5q_completed, memory_order_acquire);
+    /* A completed frame covers every draw that used this left chunk. If its
+     * frame is still pending (including the current unclosed frame), finish the
+     * FIFO before the CPU overwrites mapped bytes. Do not advance the global
+     * watermark: later draws can still be recorded with the same G.frame. */
+    if (serial > completed)
+        AUDIT_GL(finish, "glFinish (ring reuse)", 0, glFinish());
+    r->fence_frame[next] = 0;
+}
+#endif
+
+/* Leaving a chunk records what was drawn from it; entering waits for completion.
  * Returns 0 when the chunk cannot be left safely (the caller skips the upload). */
 static int ring_next_chunk(gl_ring *r)
 {
@@ -683,9 +764,19 @@ static int ring_next_chunk(gl_ring *r)
     int deferred = ring_leave_held(r, chunk, next);
     if (deferred < 0) return 0;
     if (!deferred) {
-        if (r->fence[chunk]) glDeleteSync(r->fence[chunk]);
-        r->fence[chunk] = AUDIT_GL_RESULT(GLsync, fence, "glFenceSync", 0, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
+#ifndef HOMM5_LEGACY_UI
+        if (h5q_active) r->fence_frame[chunk] = G.frame;
+        else
+#endif
+        {
+            if (r->fence[chunk]) glDeleteSync(r->fence[chunk]);
+            r->fence[chunk] = AUDIT_GL_RESULT(GLsync, fence, "glFenceSync", 0, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
+        }
     }
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_active) ring_worker_reuse(r, next);
+    else
+#endif
     if (r->fence[next]) {
         GLenum res = AUDIT_GL_RESULT(GLenum, wait, "glClientWaitSync", 0, glClientWaitSync(r->fence[next], GL_SYNC_FLUSH_COMMANDS_BIT, 0));
         if (res == GL_TIMEOUT_EXPIRED) {
@@ -741,21 +832,34 @@ static uint32_t ring_put(gl_ring *r, const void *data, uint32_t size)
     return ring_put_ordered(r, data, size, NULL, 0);
 }
 
-static uint8_t *base_scratch;
-static uint32_t base_scratch_bytes;
-
-static int gles_submit_enabled(int adreno, int override)
+static int gles_submit_enabled(int automatic, int override)
 {
-    (void)adreno;
-    /* All editions: worker on for every GPU unless an override turns it off. */
-    return override >= 0 ? override != 0 : 1;
+    return override >= 0 ? override != 0 : automatic != 0;
+}
+
+/* W65: at the sustained 1900.8 MHz game policy on Adreno 735, inline
+ * submission improves both adventure and battle throughput. Keep the existing
+ * automatic worker policy on other GPUs; explicit options/markers still win. */
+static int gles_inline_default(const char *renderer)
+{
+    return renderer && !strcmp(renderer, "Adreno (TM) 735");
+}
+
+static int gles_worker_default(const char *renderer)
+{
+#ifndef HOMM5_LEGACY_UI
+    /* ToE has pooled resource creation and worker-owned frame completion. */
+    return !gles_inline_default(renderer);
+#else
+    return renderer && strstr(renderer, "Adreno") && !gles_inline_default(renderer);
+#endif
 }
 
 static int gl_init(h5r_device *d)
 {
     /* Precedence, lowest to highest:
-       default (all editions: worker on for every GPU),
-       launcher option PORT_OPTION_GLES_SUBMIT_THREAD ("1"/"true" on, "0"/"false" off; every edition),
+       default (ToE: worker except Adreno 735; legacy: worker on other Adreno GPUs),
+       launcher option PORT_OPTION_GLES_SUBMIT_THREAD ("auto" default, "1"/"true" on, "0"/"false" off),
        environment HOMM5_GLES_SUBMIT=0/1 (developer),
        userdata/threaded-submit,
        userdata/inline-submit (developer markers win; inline-submit wins over threaded-submit). */
@@ -801,25 +905,20 @@ static int gl_init(h5r_device *d)
         h5r_start_error("eglChooseConfig: no OpenGL ES 3 RGB888 window configuration");
         return 0;
     }
-    /* A strict profile cap exercises GLSL 300, manual link bindings and the
-       base-vertex fallback even if EGL returns a newer actual context. */
-    char profile_prop[92] = "";
-    __system_property_get("debug.homm5.gles_profile", profile_prop);
-    int profile_cap = !strcmp(profile_prop, "300") ? 0 : 2;
     if (submit_dir) {
-        char profile_path[1024];
-        int len = snprintf(profile_path, sizeof profile_path, "%s/gles-profile-300", submit_dir);
-        if (len > 0 && (size_t)len < sizeof profile_path && access(profile_path, F_OK) == 0) profile_cap = 0;
+        char simulate_path[1024];
+        int len = snprintf(simulate_path, sizeof simulate_path, "%s/gles-simulate-black", submit_dir);
+        G.simulate_black = len > 0 && (size_t)len < sizeof simulate_path && access(simulate_path, F_OK) == 0;
     }
-    for (int minor = profile_cap; minor >= 0 && !G.context; --minor) {
+    for (int minor = 2; minor >= 1 && !G.context; --minor) {
         const EGLint ctx[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, minor, EGL_NONE };
         G.context = eglCreateContext(G.display, G.config, EGL_NO_CONTEXT, ctx);
         if (G.context) G.gles_minor = minor;
     }
     if (!G.context) {
         EGLint error = eglGetError();
-        LOGGL("OpenGL ES 3.0 context failed %04X", error);
-        h5r_start_error("eglCreateContext: no OpenGL ES 3.0, 3.1 or 3.2 context (EGL error %04X)", (unsigned)error);
+        LOGGL("OpenGL ES 3.1 context failed %04X", error);
+        h5r_start_error("eglCreateContext: no OpenGL ES 3.1 or 3.2 context (EGL error %04X)", (unsigned)error);
         return 0;
     }
     const EGLint pb[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
@@ -834,47 +933,24 @@ static int gl_init(h5r_device *d)
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     const char *version = (const char *)glGetString(GL_VERSION);
     LOGGL("%s / %s / %s", vendor, renderer, version);
-    /* 3.2 core, else an advertised EXT/OES entry. A pointer is never enough on its own.
-       debug.homm5.gles_base=fallback or userdata/gles-base-fallback runs the 3.1 path on this device. */
-    char base_prop[92] = "";
-    __system_property_get("debug.homm5.gles_base", base_prop);
-    int force_base = profile_cap == 0 || !strcmp(base_prop, "fallback");
-    if (!force_base && submit_dir) {
-        char base_path[1024];
-        int base_len = snprintf(base_path, sizeof base_path, "%s/gles-base-fallback", submit_dir);
-        if (base_len > 0 && (size_t)base_len < sizeof base_path && access(base_path, F_OK) == 0) force_base = 1;
+#ifndef HOMM5_LEGACY_UI
+    h5pc_init();
+    /* Opt-in only: 3x interleaved repeats on Mali-G51 r18 (relay gen36 o2) measured the
+       legacy path 1.5-7.5% faster, so the compact path needs userdata/gles-stream-fast. */
+    G.stream_fast = 0;
+    if (vendor && renderer && version && !strcmp(vendor, "ARM") &&
+        strstr(renderer, "Mali-G51") && strstr(version, "v1.r18p0")) {
+        char path[1024];
+        const char *dir = void_data_dir();
+        int len = dir ? snprintf(path, sizeof path, "%s/gles-stream-fast", dir) : -1;
+        if (len > 0 && (size_t)len < sizeof path && access(path, F_OK) == 0) G.stream_fast = 1;
     }
-    int ext_base = has_ext("GL_EXT_draw_elements_base_vertex");
-    int oes_base = has_ext("GL_OES_draw_elements_base_vertex");
-    h5r_draw_base_fn core_ptr = NULL, ext_ptr = NULL, oes_ptr = NULL;
-    if (G.gles_minor >= 2) {
-        core_ptr = (h5r_draw_base_fn)eglGetProcAddress("glDrawElementsBaseVertex");
-        if (!core_ptr) core_ptr = (h5r_draw_base_fn)dlsym(RTLD_DEFAULT, "glDrawElementsBaseVertex");
-    }
-    if (ext_base) ext_ptr = (h5r_draw_base_fn)eglGetProcAddress("glDrawElementsBaseVertexEXT");
-    if (oes_base) oes_ptr = (h5r_draw_base_fn)eglGetProcAddress("glDrawElementsBaseVertexOES");
-    G.base_fallback_forced = force_base;
-    G.draw_base = h5r_pick_draw_base(G.gles_minor, ext_base, oes_base, core_ptr, ext_ptr, oes_ptr, force_base);
-    h5q_draw_base_fn = G.draw_base;
-    GLint actual_major = 0, actual_minor = 0;
-    glGetIntegerv(GL_MAJOR_VERSION, &actual_major);
-    glGetIntegerv(GL_MINOR_VERSION, &actual_minor);
-    LOGGL("GL_VERSION %s (actual %d.%d; EGL requested 3.%d; selected profile 3.%d, GLSL %d%s)",
-        version ? version : "", actual_major, actual_minor, G.gles_minor, G.gles_minor,
-        G.gles_minor == 0 ? 300 : 310, profile_cap == 0 ? "; diagnostic cap" : "");
-    if (force_base)
-        LOGGL("base-vertex code path: forced fallback (debug.homm5.gles_profile=300, gles-profile-300, debug.homm5.gles_base=fallback or gles-base-fallback); advertised entry not used");
-    else if (G.draw_base && G.draw_base == core_ptr)
-        LOGGL("base-vertex code path: OpenGL ES 3.2 core");
-    else if (G.draw_base && G.draw_base == ext_ptr)
-        LOGGL("base-vertex code path: GL_EXT_draw_elements_base_vertex");
-    else if (G.draw_base)
-        LOGGL("base-vertex code path: GL_OES_draw_elements_base_vertex");
-    else
-        LOGGL("base-vertex code path: attribute offset or index rebase");
+#endif
+    LOGGL("stream path: %s", G.stream_fast ? "Mali compact pool + tight range draws + fenced uploads" : "legacy");
     /* This driver allocates large draw-time mappings for sparse indices into the guest geometry pool. */
     h5r_gles_compact_pool = vendor && renderer && version && !strcmp(vendor, "ARM") &&
         strstr(renderer, "Mali-G76") && strstr(version, "v1.r26p0");
+    if (G.stream_fast) h5r_gles_compact_pool = 1;
 #ifdef HOMM5_LEGACY_UI
     /* The r18 Mali-G51 driver also expands sparse pool draws at draw time.
      * Vanilla uses roughly 338 such draws/frame; copy only referenced vertices
@@ -885,20 +961,41 @@ static int gl_init(h5r_device *d)
         h5r_gles_compact_pool = 1;
 #endif
     if (h5r_gles_compact_pool) LOGGL("compacting sparse draws from the geometry pool");
-    /* Every edition keeps the worker on every GPU unless an override turned it off.
-       h5r_gles_adreno still feeds the submit split heuristics. */
+    /* Auto needs a context to identify the GPU before handing it back inline. */
     h5r_gles_adreno = renderer && strstr(renderer, "Adreno") != NULL;
     /* The isolated flush-skip trial was slower; keep the GPU kick, on the worker. */
-    if (h5q_active && !gles_submit_enabled(h5r_gles_adreno, submit_override)) {
-        /* Context creation was on the worker. Other GPUs resume their inline path. */
+    if (h5q_active && !gles_submit_enabled(gles_worker_default(renderer), submit_override)) {
+        /* Context creation was on the worker. Resume the selected inline path. */
         eglMakeCurrent(G.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         h5q_stop();
         eglMakeCurrent(G.display, G.surface != EGL_NO_SURFACE ? G.surface : G.pbuffer,
             G.surface != EGL_NO_SURFACE ? G.surface : G.pbuffer, G.context);
     }
-    LOGGL("driver-submit worker %s (%s, source %s)", h5q_active ? "on" : "off",
-        "default all GPUs",
+    LOGGL("driver-submit worker %s (auto %s (gpu=%s), source %s)", h5q_active ? "on" : "off",
+        gles_inline_default(renderer) ? "inline Adreno 735" :
+#ifndef HOMM5_LEGACY_UI
+        "ToE worker (async resources/completion)",
+#else
+        "Adreno-only",
+#endif
+        renderer ? renderer : "unknown",
         submit_source);
+    /* Upload coalescing is ToE inline Mali only. Preserve the existing
+     * worker FIFO/lifetimes and every other GPU's upload policy. */
+    h5r_upload_coalescing = 0;
+#ifndef HOMM5_LEGACY_UI
+    {
+        char path[1024];
+        int len = submit_dir ? snprintf(path, sizeof path, "%s/gles-upload-coalesce", submit_dir) : -1;
+        int coalesce = len > 0 && (size_t)len < sizeof path && access(path, F_OK) == 0;
+        h5r_upload_coalescing = !h5q_active && renderer && strstr(renderer, "Mali") && coalesce;
+    }
+#endif
+    LOGGL("texture uploads: %s", h5r_upload_coalescing ? "coalesced (inline Mali)" : "immediate");
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_active)
+        for (unsigned k = 0; k < H5Q_POOL_COUNT; ++k) h5q_pool_refill(k);
+#endif
     G.has_aniso = has_ext("GL_EXT_texture_filter_anisotropic");
     G.max_aniso = 1;
     if (G.has_aniso) glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &G.max_aniso);
@@ -922,15 +1019,6 @@ static int gl_init(h5r_device *d)
     GLint v = 0;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &v); d3d_gl_limits.max_texture = (uint32_t)v;
     glGetIntegerv(GL_MAX_3D_TEXTURE_SIZE, &v); d3d_gl_limits.max_3d_texture = (uint32_t)v;
-    GLint combined_units = 0, pixel_units = 0, vertex_units = 0;
-    glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &combined_units);
-    glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &pixel_units);
-    glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, &vertex_units);
-    LOGGL("texture units combined=%d fragment=%d vertex=%d (need 32/16/4)", combined_units, pixel_units, vertex_units);
-    if (combined_units < 32 || pixel_units < 16 || vertex_units < 4) {
-        h5r_start_error("OpenGL ES texture unit limits below renderer requirements (32/16/4)");
-        return 0;
-    }
     d3d_gl_limits.max_draw_buffers = 1;
     d3d_gl_limits.max_anisotropy = G.max_aniso;
     G.buffer_storage = has_ext("GL_EXT_buffer_storage") ? (h5r_buffer_storage_fn)eglGetProcAddress("glBufferStorageEXT") : NULL;
@@ -947,7 +1035,6 @@ static int gl_init(h5r_device *d)
     GLint align = 256;
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align);
     ring_create(&G.uniforms, GL_UNIFORM_BUFFER, RING_CHUNK, RING_CHUNKS, align > 0 ? (uint32_t)align : 256);
-    /* 8 x 4 MiB, still 32 MiB. H5R_STREAM_CHUNK stays 2 MiB for draw admission. */
     ring_create(&G.stream, GL_ARRAY_BUFFER, 2u * H5R_STREAM_CHUNK, 8u, 16);
     G.frame = 1;
     glGenVertexArrays(1, &G.vao);
@@ -979,18 +1066,32 @@ static int gl_init(h5r_device *d)
 static void gl_shutdown(h5r_device *d)
 {
     (void)d;
+    h5r_discard_uploads();
+    h5r_upload_coalescing = 0;
     if (G.display == EGL_NO_DISPLAY) return;
+#ifndef HOMM5_LEGACY_UI
+    h5q_async_cleanup();
+    for (int i = 0; i < G.fbo_count; ++i) h5q_validation_release(G.fbos[i].validation);
+#endif
     eglMakeCurrent(G.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     if (G.surface != EGL_NO_SURFACE) eglDestroySurface(G.display, G.surface);
     if (G.pbuffer != EGL_NO_SURFACE) eglDestroySurface(G.display, G.pbuffer);
     if (G.context != EGL_NO_CONTEXT) eglDestroyContext(G.display, G.context);
     if (G.window) ANativeWindow_release(G.window);
     h5q_stop();
+#ifndef HOMM5_LEGACY_UI
+    h5pc_report();
+    for (unsigned b = 0; b < 256; ++b) {
+        gl_stage *s = G.stages[b];
+        while (s) {
+            gl_stage *next = s->next;
+            free(s->source);
+            free(s);
+            s = next;
+        }
+    }
+#endif
     free(G.samplers);
-    free(base_scratch);
-    base_scratch = NULL;
-    base_scratch_bytes = 0;
-    h5q_draw_base_fn = NULL;
     h5r_gles_compact_pool = 0;
     h5r_gles_adreno = 0;
     h5r_gles_direct_ib = 0;
@@ -1077,6 +1178,10 @@ static int gl_image_create(h5r_device *d, h5r_image *img)
     (void)d;
     own_thread();
     gl_tex *t = (gl_tex *)calloc(1, sizeof *t);
+    if (!t) return 0;
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_active) t->validation = h5q_validation_new();
+#endif
     gl_format(img->gpu, &t->internal, &t->format, &t->type, &t->compressed);
     t->width = img->width; t->height = img->height; t->levels = img->levels;
     t->depth = img->depth_stencil;
@@ -1086,6 +1191,10 @@ static int gl_image_create(h5r_device *d, h5r_image *img)
         glBindRenderbuffer(GL_RENDERBUFFER, t->rb);
         if (t->samples) AUDIT_GL(renderbuffer, "glRenderbufferStorageMultisampleEXT", img->bytes * (uint64_t)t->samples, h5q_rb_ms(G.rb_ms, GL_RENDERBUFFER, t->samples, t->internal, (GLsizei)img->width, (GLsizei)img->height));
         else AUDIT_GL(renderbuffer, "glRenderbufferStorage", img->bytes, glRenderbufferStorage(GL_RENDERBUFFER, t->internal, (GLsizei)img->width, (GLsizei)img->height));
+#ifndef HOMM5_LEGACY_UI
+        if (t->validation) h5q_validate(t->validation, 0, "depth surface create");
+        else
+#endif
         gl_check("depth surface");
         img->backend = t;
         t->counted = img->bytes * (t->samples ? (uint64_t)t->samples : 1u);
@@ -1104,10 +1213,22 @@ static int gl_image_create(h5r_device *d, h5r_image *img)
     glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_B, gl_swizzle(img->swizzle[2]));
     glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_A, gl_swizzle(img->swizzle[3]));
     glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, levels - 1);
-    GLenum e = glGetError();
+    GLenum e;
+#ifndef HOMM5_LEGACY_UI
+    if (t->validation) {
+        char label[96];
+        snprintf(label, sizeof label, "texture %ux%u levels %u %s", img->width, img->height, img->levels, h5r_gpu_name(img->gpu));
+        h5q_validate(t->validation, 0, label);
+        e = GL_NO_ERROR;
+    } else
+#endif
+    e = glGetError();
     if (e) {
         LOGGL("texture %ux%u levels %u %s: GL error %04X", img->width, img->height, img->levels, h5r_gpu_name(img->gpu), e);
         AUDIT_GL(delete_textures, "glDeleteTextures", 1, glDeleteTextures(1, &t->name));
+#ifndef HOMM5_LEGACY_UI
+        h5q_validation_release(t->validation);
+#endif
         free(t);
         return 0;
     }
@@ -1123,6 +1244,9 @@ static void forget_texture(GLuint name, GLuint rb)
         if ((name && G.fbos[i].color == name) || (rb && G.fbos[i].depth_rb == rb)) {
             if (G.cur_fbo == G.fbos[i].fbo) { AUDIT_GL(framebuffer, "glBindFramebuffer", 0, glBindFramebuffer(GL_FRAMEBUFFER, 0)); G.cur_fbo = (GLuint)-1; }
             AUDIT_GL(delete_framebuffers, "glDeleteFramebuffers", 1, glDeleteFramebuffers(1, &G.fbos[i].fbo));
+#ifndef HOMM5_LEGACY_UI
+            h5q_validation_release(G.fbos[i].validation);
+#endif
             G.fbos[i] = G.fbos[--G.fbo_count];
             --i;
         }
@@ -1140,8 +1264,21 @@ static void gl_image_destroy(h5r_device *d, h5r_image *img)
     if (t->name) AUDIT_GL(delete_textures, "glDeleteTextures", 1, glDeleteTextures(1, &t->name));
     if (t->rb) AUDIT_GL(delete_renderbuffers, "glDeleteRenderbuffers", 1, glDeleteRenderbuffers(1, &t->rb));
     --h5r_mem.images; h5r_mem.image_bytes -= t->counted;
+#ifndef HOMM5_LEGACY_UI
+    h5q_validation_release(t->validation);
+#endif
     free(t);
     img->backend = NULL;
+}
+
+/* Renaming only a fully replaced, single-level 2D image needs no content
+ * preservation. GL retains the old storage for submitted draws after deletion. */
+static int gl_upload_can_orphan(const h5r_image *img, const gl_tex *t, uint32_t level,
+    uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t depth)
+{
+    return h5r_upload_coalescing && t->sampled_frame && t->sampled_frame - 1u > G.completed &&
+        t->target == GL_TEXTURE_2D && img->levels == 1 && !img->render_target && !img->depth_stencil &&
+        img->bytes <= (8u << 20) && !level && !x && !y && w == img->width && h == img->height && depth == 1;
 }
 
 static void gl_image_upload(h5r_device *d, h5r_image *img, uint32_t face, uint32_t level, uint32_t x, uint32_t y,
@@ -1150,9 +1287,32 @@ static void gl_image_upload(h5r_device *d, h5r_image *img, uint32_t face, uint32
     (void)d; (void)slice;
     gl_tex *t = (gl_tex *)img->backend;
     if (!t || !t->name) return;
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_validation_failed(t->validation)) return;
+#endif
     own_thread();
+    if (gl_upload_can_orphan(img, t, level, x, y, w, h, depth)) {
+        h5r_image next = *img;
+        next.backend = NULL;
+        /* Allocate first: failure leaves the old image usable. Deleting its
+         * GL name retires storage after submitted draws, without a CPU wait. */
+        if (gl_image_create(d, &next)) {
+            gl_image_destroy(d, img);
+            img->backend = next.backend;
+            t = (gl_tex *)img->backend;
+            if (gl_audit.frames) {
+                ++gl_audit.counts[GL_AUDIT_texture_orphan];
+                gl_audit.amounts[GL_AUDIT_texture_orphan] += img->bytes;
+            }
+        }
+    }
     bind_scratch(t);
     GLenum target = t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : t->target;
+    if (gl_audit.frames) {
+        ++gl_audit.counts[GL_AUDIT_texture_upload];
+        gl_audit.amounts[GL_AUDIT_texture_upload] += (uint64_t)h5r_gpu_pitch(img, w) *
+            h5r_gpu_rows(img, h) * (depth ? depth : 1);
+    }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     int large = (uint64_t)h5r_gpu_pitch(img, w) * h5r_gpu_rows(img, h) * (depth ? depth : 1) >= (1u << 20);
     if (large) void_blocking_begin();
@@ -1184,9 +1344,32 @@ static void gl_image_upload(h5r_device *d, h5r_image *img, uint32_t face, uint32
     }
 }
 
+/* Copy DXT blocks before Unlock releases guest storage. Bind/pixel-store commands,
+ * decode/upload, later mip generation and deletion all use the same FIFO. */
+static int gl_try_image_upload_guest(h5r_device *d, h5r_image *img, uint32_t face, uint32_t level,
+    uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *data, uint32_t pitch)
+{
+    (void)d;
+    gl_tex *t = (gl_tex *)img->backend;
+    if (!h5q_active || !t || !t->name || img->native || !img->fmt || !data || !w || !h ||
+        img->kind == H5R_TEX_3D || (img->gpu != H5R_GPU_RGBA8 && img->gpu != H5R_GPU_ETC2_RGBA)) return 0;
+    int conv = img->fmt->conv;
+    if (conv != CONV_DXT1 && conv != CONV_DXT3 && conv != CONV_DXT5) return 0;
+    uint64_t row = ((uint64_t)w + 3u) / 4u * (conv == CONV_DXT1 ? 8u : 16u);
+    if (pitch < row || (uint64_t)w * h > INT32_MAX / 4u) return 0;
+    own_thread();
+    bind_scratch(t);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    GLenum target = t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : t->target;
+    return h5q_upload_dxt(target, (GLint)level, (GLint)x, (GLint)y, w, h, conv,
+        img->gpu == H5R_GPU_ETC2_RGBA, t->internal, data, pitch);
+}
+
 static void gl_image_mips(h5r_device *d, h5r_image *img)
 {
     (void)d;
+    h5r_image_flush_uploads(img);
     gl_tex *t = (gl_tex *)img->backend;
     if (!t || !t->name || t->compressed) return;
     own_thread();
@@ -1206,6 +1389,9 @@ static GLuint fbo_for(GLuint color, GLenum ctarget, uint32_t face, uint32_t leve
     if (G.fbo_count == 64) {
         if (G.cur_fbo == G.fbos[0].fbo) { AUDIT_GL(framebuffer, "glBindFramebuffer", 0, glBindFramebuffer(GL_FRAMEBUFFER, 0)); G.cur_fbo = (GLuint)-1; }
         AUDIT_GL(delete_framebuffers, "glDeleteFramebuffers", 1, glDeleteFramebuffers(1, &G.fbos[0].fbo));
+#ifndef HOMM5_LEGACY_UI
+        h5q_validation_release(G.fbos[0].validation);
+#endif
         G.fbos[0] = G.fbos[--G.fbo_count];
     }
     GLuint fbo;
@@ -1226,7 +1412,15 @@ static GLuint fbo_for(GLuint color, GLenum ctarget, uint32_t face, uint32_t leve
     if (depth_rb) AUDIT_GL(attachment, "glFramebufferRenderbuffer", depth_rb, glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth_rb));
     GLenum draw = color ? GL_COLOR_ATTACHMENT0 : GL_NONE;
     glDrawBuffers(1, &draw);
-    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    GLenum status;
+#ifndef HOMM5_LEGACY_UI
+    G.fbos[G.fbo_count].validation = h5q_active ? h5q_validation_new() : NULL;
+    if (G.fbos[G.fbo_count].validation) {
+        h5q_validate(G.fbos[G.fbo_count].validation, 1, "framebuffer create");
+        status = GL_FRAMEBUFFER_COMPLETE;
+    } else
+#endif
+    status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (status != GL_FRAMEBUFFER_COMPLETE) LOGGL("framebuffer incomplete %04X (color %u face %u depth %u)", status, color, face, depth_rb);
     G.fbos[G.fbo_count].color = color; G.fbos[G.fbo_count].ctarget = ctarget; G.fbos[G.fbo_count].face = face;
     G.fbos[G.fbo_count].level = level; G.fbos[G.fbo_count].depth_rb = depth_rb; G.fbos[G.fbo_count].samples = samples;
@@ -1239,6 +1433,8 @@ static GLuint fbo_for(GLuint color, GLenum ctarget, uint32_t face, uint32_t leve
 /* The framebuffer of a colour target and an optional depth surface; the target's size. */
 static GLuint target_fbo(const h5r_target *c, const h5r_target *z, uint32_t *w, uint32_t *h)
 {
+    if (c && c->img) h5r_image_flush_uploads(c->img);
+    if (z && z->img) h5r_image_flush_uploads(z->img);
     gl_tex *ct = c && c->img ? (gl_tex *)c->img->backend : NULL;
     gl_tex *zt = z && z->img ? (gl_tex *)z->img->backend : NULL;
     GLuint color = ct ? ct->name : 0, depth = zt ? zt->rb : 0;
@@ -1287,6 +1483,13 @@ static void bind_targets(h5r_device *d, h5r_target c[4], h5r_target *z)
 /* ------------------------------------------------------------- frame fences */
 static void frames_poll(void)
 {
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_active) {
+        uint64_t completed = atomic_load_explicit(&h5q_completed, memory_order_acquire);
+        if (completed > G.completed) G.completed = completed;
+        return;
+    }
+#endif
     for (int i = 0; i < 8; ++i) {
         if (!G.frame_fence[i]) continue;
         GLenum r = AUDIT_GL_RESULT(GLenum, wait, "glClientWaitSync", 0, glClientWaitSync(G.frame_fence[i], 0, 0));
@@ -1302,6 +1505,15 @@ static void frames_wait(uint64_t serial)
 {
     frames_poll();
     if (serial <= G.completed) return;
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_active) {
+        /* Fence all queued work, including a current, not-yet-closed frame.
+         * CPU writes to persistent storage must still wait for GPU completion. */
+        h5q_frame_close(G.frame, 1);
+        G.completed = G.frame++;
+        return;
+    }
+#endif
     if (serial >= G.frame) {
         GLsync s = AUDIT_GL_RESULT(GLsync, fence, "glFenceSync", 0, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
         void_blocking_begin();
@@ -1325,6 +1537,9 @@ static void frames_wait(uint64_t serial)
 
 static void frames_close(void)
 {
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_active) { frames_poll(); h5q_frame_close(G.frame++, 0); return; }
+#endif
     frames_poll();
     int slot = -1;
     uint64_t oldest = UINT64_MAX;
@@ -1468,6 +1683,11 @@ static void *gl_buffer_create(h5r_device *d, h5r_buffer *b)
     AUDIT_GL(gen_buffers, "glGenBuffers", 1, glGenBuffers(1, &g->name));
     AUDIT_GL(bind_buffer, "glBindBuffer", 0, glBindBuffer(GL_COPY_WRITE_BUFFER, g->name));
     AUDIT_GL(buffer, "glBufferData", b->size, glBufferData(GL_COPY_WRITE_BUFFER, b->size, NULL, g->dynamic ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW));
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_active) g->validation = h5q_validation_new();
+    if (g->validation) h5q_validate(g->validation, 0, "buffer create");
+    else
+#endif
     gl_check("buffer create");
     ++h5r_mem.versions; h5r_mem.version_bytes += g->size;
     return g;
@@ -1492,6 +1712,9 @@ static void gl_buffer_write(h5r_device *d, h5r_buffer *b, uint32_t offset, uint3
 {
     (void)d;
     gl_buf *g = (gl_buf *)b->backend;
+#ifndef HOMM5_LEGACY_UI
+    if (g && h5q_validation_failed(g->validation)) return;
+#endif
     if (!g) return;
     own_thread();
     if (ib_ring_write(g, offset, size, data, mode)) return;
@@ -1558,23 +1781,28 @@ static void gl_buffer_destroy(h5r_device *d, h5r_buffer *b)
         for (gl_buf **link = &G.copies; *link; link = &(*link)->next_copies)
             if (*link == g) { *link = g->next_copies; break; }
     --h5r_mem.buffers; h5r_mem.versions -= (uint32_t)n; h5r_mem.version_bytes -= (uint64_t)n * g->size;
+#ifndef HOMM5_LEGACY_UI
+    h5q_validation_release(g->validation);
+#endif
     free(g);
     b->backend = NULL;
 }
 
-static void *base_scratch_get(uint32_t bytes)
+/* ------------------------------------------------------------- programs */
+static const char *program_source(GLenum type, const char *src)
 {
-    if (bytes <= base_scratch_bytes) return base_scratch;
-    uint8_t *grown = (uint8_t *)realloc(base_scratch, bytes);
-    if (!grown) return NULL;
-    base_scratch = grown;
-    base_scratch_bytes = bytes;
-    return base_scratch;
+    /* Uniform-free opaque black fragments exercise the startup detector. */
+    if (type == GL_FRAGMENT_SHADER && G.simulate_black &&
+        src && !strncmp(src, "#version 310 es", 15))
+        src = "#version 310 es\nprecision highp float;layout(location=0) out vec4 h5r_black;"
+              "void main(){h5r_black=vec4(0.0,0.0,0.0,1.0);}";
+    return src;
 }
 
-/* ------------------------------------------------------------- programs */
 static GLuint compile(GLenum type, const char *src)
 {
+    src = program_source(type, src);
+    if (!src) return 0;
     GLuint sh = glCreateShader(type);
     glShaderSource(sh, 1, &src, NULL);
     void_blocking_begin();
@@ -1601,7 +1829,11 @@ static gl_stage *stage_get(int pixel, const h5r_lib_shader *lib, uint64_t varian
     for (gl_stage *s = G.stages[bucket]; s; s = s->next) {
         if (s->pixel != pixel || s->lib != lib || s->variant != variant) continue;
         if (!lib && memcmp(s->ff, ff, ff_size)) continue;
+#ifndef HOMM5_LEGACY_UI
+        return s->compile_failed ? NULL : s;
+#else
         return s->name ? s : NULL;
+#endif
     }
     static char defines[8192];
     const char *body;
@@ -1618,59 +1850,35 @@ static gl_stage *stage_get(int pixel, const h5r_lib_shader *lib, uint64_t varian
             h5r_shader_defines(defines + n, sizeof defines - n, 0, modes, 0, 0, 0, 0);
         }
     }
-    char *src = h5r_gles_program_text(body, defines, G.gles_minor);
+    char *src = h5r_gles_program_text(body, defines);
+#ifndef HOMM5_LEGACY_UI
+    if (!src) return NULL;
+    const char *final = program_source(pixel ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER, src);
+    if (final != src) { free(src); src = strdup(final); }
+    if (!src) return NULL;
+#endif
     if (h5r_trace_frame) LOGGL("%s %s source:\n%s", lib ? lib->name : "fixed-function", pixel ? "pixel" : "vertex", src);
+#ifdef HOMM5_LEGACY_UI
     GLuint name = compile(pixel ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER, src);
     free(src);
+#endif
     gl_stage *s = (gl_stage *)calloc(1, sizeof *s);
+#ifndef HOMM5_LEGACY_UI
+    if (!s) { free(src); return NULL; }
+    s->source = src;
+#else
+    s->name = name;
+#endif
     s->pixel = pixel; s->lib = lib; s->variant = variant;
     if (!lib) memcpy(s->ff, ff, ff_size);
-    s->name = name;
     s->uid = ++G.next_uid;
     s->next = G.stages[bucket];
     G.stages[bucket] = s;
+#ifndef HOMM5_LEGACY_UI
+    return s;
+#else
     return name ? s : NULL;
-}
-
-/* ES 300 lacks sampler/UBO layout(binding). These are the declarations of
- * h5r_translate.c and the shared FF/route shaders, with the same indexed UBO
- * and sampler units as 310. Reflection skips inactive declarations normally.
- * Proxies serialize all operations on the GL owner. Restore the actual cached
- * program after sampler writes so linking never invalidates G.cur_program. */
-static void bind_program_300(GLuint prog)
-{
-    if (G.gles_minor != 0) return;
-    static const char *blocks[] = { "H5R_VS_CONST", "H5R_PS_CONST", "H5R_FF", "H5R_PORT", "H5R_ROUTE" };
-    static const GLuint bindings[] = { 0, 1, 2, 3, 0 };
-    for (unsigned i = 0; i < sizeof bindings / sizeof bindings[0]; ++i) {
-        GLuint index = glGetUniformBlockIndex(prog, blocks[i]);
-        if (index != GL_INVALID_INDEX) glUniformBlockBinding(prog, index, bindings[i]);
-    }
-    GLuint saved = G.cur_program;
-    glUseProgram(prog);
-    for (unsigned i = 0; i < 20; ++i) {
-        char name[32];
-        snprintf(name, sizeof name, "%s_s%u", i < 16 ? "ps" : "vs", i < 16 ? i : i - 16);
-        GLint loc = glGetUniformLocation(prog, name);
-        if (loc >= 0) glUniform1i(loc, (GLint)(4 + i));
-    }
-    static const char *kinds[] = { "2d", "cube", "vol" };
-    for (unsigned i = 0; i < 8; ++i) for (unsigned k = 0; k < 3; ++k) {
-        char name[32];
-        snprintf(name, sizeof name, "ff_%s%u", kinds[k], i);
-        GLint loc = glGetUniformLocation(prog, name);
-        if (loc >= 0) glUniform1i(loc, (GLint)(4 + i));
-    }
-    glUseProgram(saved);
-}
-
-static void shadow_address(h5r_device *d, const gl_program *p)
-{
-    if (p->shadow_wrap_loc < 0) return;
-    uint32_t scratch[14];
-    const uint32_t *ss = h5r_stage_states(d, 1, scratch);
-    /* sampler_for maps out-of-range enums to REPEAT (D3DTADDRESS_WRAP). */
-    glUniform2i(p->shadow_wrap_loc, (GLint)(ss[1] < 6 ? ss[1] : 1), (GLint)(ss[2] < 6 ? ss[2] : 1));
+#endif
 }
 
 static gl_program *program_get(h5r_device *d, const h5r_draw *draw)
@@ -1687,8 +1895,22 @@ static gl_program *program_get(h5r_device *d, const h5r_draw *draw)
     for (gl_program *p = G.programs[slot]; p; p = p->next)
         if (p->vs_uid == vs->uid && p->ps_uid == ps->uid) return p->name ? p : NULL;
     gl_program *p = (gl_program *)calloc(1, sizeof *p);
+    if (!p) return NULL;
     p->vs_uid = vs->uid; p->ps_uid = ps->uid;
-    GLuint prog = glCreateProgram();
+    GLuint prog;
+#ifndef HOMM5_LEGACY_UI
+    h5pc_hash key = h5pc_key(vs->source, ps->source);
+    prog = h5pc_load(key);
+    if (!prog) {
+        if (!vs->name) vs->name = compile(GL_VERTEX_SHADER, vs->source);
+        if (!ps->name) ps->name = compile(GL_FRAGMENT_SHADER, ps->source);
+        vs->compile_failed = !vs->name; ps->compile_failed = !ps->name;
+        if (!vs->name || !ps->name) { free(p); return NULL; }
+#endif
+    prog = glCreateProgram();
+#ifndef HOMM5_LEGACY_UI
+    if (h5pc.enabled) glProgramParameteri(prog, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+#endif
     glAttachShader(prog, vs->name);
     glAttachShader(prog, ps->name);
     void_blocking_begin();
@@ -1703,8 +1925,10 @@ static gl_program *program_get(h5r_device *d, const h5r_draw *draw)
         glDeleteProgram(prog);
         prog = 0;
     }
-    if (prog) bind_program_300(prog);
-    p->shadow_wrap_loc = prog && G.gles_minor == 0 ? glGetUniformLocation(prog, "h5r_shadow_wrap") : -1;
+#ifndef HOMM5_LEGACY_UI
+    if (prog) h5pc_store(key, prog);
+    }
+#endif
     p->name = prog;
     p->next = G.programs[slot];
     G.programs[slot] = p;
@@ -1748,54 +1972,34 @@ static int gl_vertex_format(uint8_t type, GLint *size, GLenum *gltype, GLboolean
     }
 }
 
-/* Binding of one declared input before a base-vertex shift. 0 when this location is not fetched. */
-static int attr_binding(h5r_device *d, const h5r_draw *draw, uint32_t loc, uint32_t up,
-    GLuint *buffer, uint32_t *stride, int64_t *raw, GLint *size, GLenum *type, GLboolean *norm)
-{
-    uint32_t inputs = draw->vs ? draw->vs->input_mask : H5R_FF_INPUTS;
-    if (!(inputs & (1u << loc))) return 0;
-    const d3d_vertex_element *e = h5r_input_element(d, draw->vs, loc);
-    if (!e || !gl_vertex_format(e->type, size, type, norm)) return 0;
-    if (draw->up_vertices) {
-        if (e->stream) return 0;
-        *buffer = G.stream.name;
-        *stride = draw->up_stride;
-        *raw = (int64_t)up + (int64_t)e->offset;
-        return 1;
-    }
-    h5r_buffer *b = e->stream < 16 ? (h5r_buffer *)d->st.streams[e->stream] : NULL;
-    gl_buf *g = b ? (gl_buf *)b->backend : NULL;
-    if (!g) return 0;
-    buf_mark_used(g);
-    *buffer = g->name;
-    *stride = d->st.stream_stride[e->stream];
-    *raw = (int64_t)d->st.stream_offset[e->stream] + (int64_t)e->offset;
-    return 1;
-}
-
-/* 1 when `base` can be added to every fetched attribute without a negative pointer. */
-static int base_shift_ok(h5r_device *d, const h5r_draw *draw, uint32_t up, int32_t base)
-{
-    for (uint32_t loc = 0; loc < 16; ++loc) {
-        GLuint buffer; uint32_t stride; int64_t raw; GLint size; GLenum type; GLboolean norm;
-        uintptr_t offset;
-        if (!attr_binding(d, draw, loc, up, &buffer, &stride, &raw, &size, &type, &norm)) continue;
-        if (!h5r_base_attrib_offset(raw, stride, base, &offset)) return 0;
-    }
-    return 1;
-}
-
-/* Every input location of the vertex half from its declaration element; `up` the UP data's ring offset.
- * `base_shift` moves the binding (the 3.1 attribute fallback). It is zero when the draw uses the core
- * entry or rewritten indices. */
+/* Every input location of the vertex half from its declaration element; `up` the UP data's ring offset. */
 static void setup_vertices(h5r_device *d, const h5r_draw *draw, int32_t base_shift, uint32_t up)
 {
     uint32_t wanted = 0;
+    uint32_t inputs = draw->vs ? draw->vs->input_mask : H5R_FF_INPUTS;
     for (uint32_t loc = 0; loc < 16; ++loc) {
-        GLuint buffer; uint32_t stride; int64_t raw; GLint size; GLenum type; GLboolean norm;
-        if (!attr_binding(d, draw, loc, up, &buffer, &stride, &raw, &size, &type, &norm)) continue;
+        if (!(inputs & (1u << loc))) continue;
+        const d3d_vertex_element *e = h5r_input_element(d, draw->vs, loc);
+        if (!e) continue;
+        GLint size; GLenum type; GLboolean norm;
+        if (!gl_vertex_format(e->type, &size, &type, &norm)) continue;
+        GLuint buffer;
+        uint32_t stride;
         uintptr_t offset;
-        if (!h5r_base_attrib_offset(raw, stride, base_shift, &offset)) continue;
+        if (draw->up_vertices) {
+            if (e->stream) continue;
+            buffer = G.stream.name;
+            stride = draw->up_stride;
+            offset = up + e->offset;
+        } else {
+            h5r_buffer *b = e->stream < 16 ? (h5r_buffer *)d->st.streams[e->stream] : NULL;
+            gl_buf *g = b ? (gl_buf *)b->backend : NULL;
+            if (!g) continue;
+            buf_mark_used(g);
+            buffer = g->name;
+            stride = d->st.stream_stride[e->stream];
+            offset = d->st.stream_offset[e->stream] + e->offset + (uintptr_t)((int64_t)base_shift * stride);
+        }
         wanted |= 1u << loc;
         if (G.attr[loc].buf != buffer || G.attr[loc].size != size || G.attr[loc].type != type ||
             G.attr[loc].norm != norm || G.attr[loc].stride != (GLsizei)stride || G.attr[loc].offset != offset) {
@@ -1872,6 +2076,9 @@ static void bind_textures(h5r_device *d, const h5r_draw *draw, const h5r_target 
         GLuint unit = 4 + i;
         h5r_image *img = h5r_stage_image(d, stage);
         gl_tex *g = img ? (gl_tex *)img->backend : NULL;
+#ifndef HOMM5_LEGACY_UI
+        if (g && h5q_validation_failed(g->validation)) g = NULL;
+#endif
         uint32_t want_kind;
         if (pixel && draw->ps) want_kind = (draw->ps->sampler_types >> (2 * i)) & 3u;
         else if (!pixel && draw->vs) want_kind = (draw->vs->sampler_types >> (2 * (i - 16))) & 3u;
@@ -1881,6 +2088,7 @@ static void bind_textures(h5r_device *d, const h5r_draw *draw, const h5r_target 
             bind_unit_texture(unit, want, G.dummy[want_kind > 2 ? 0 : want_kind]);
             continue;
         }
+        if (h5r_upload_coalescing) g->sampled_frame = (uint64_t)G.frame + 1u;
         bind_unit_texture(unit, g->target, g->name);
         uint32_t states[14];
         GLuint sampler = sampler_for(h5r_stage_states(d, stage, states), img->levels);
@@ -1912,8 +2120,6 @@ static GLenum gl_blend_op(uint32_t op)
     return ops[op < 6 ? op : 1];
 }
 
-/* D3D9 specifies normalized depth bias; GL uses units of the actual depth format.
- * Floating depth retains the previous D24-based approximation. */
 static float gl_depth_bias_scale(GLenum internal)
 {
     return internal == GL_DEPTH_COMPONENT16 ? 65535.0f : 16777215.0f;
@@ -2107,30 +2313,12 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
     if (!p) return;
     hold_ring_fences = 1;
     if (G.cur_program != p->name) { AUDIT_GL(program, "glUseProgram", 0, glUseProgram(p->name)); G.cur_program = p->name; }
-    shadow_address(d, p);
     uint32_t up = 0, up_index = 0;
-    if (draw->up_vertices) {
-        up = ring_put_ordered(&G.stream, draw->up_vertices, draw->up_vertex_bytes,
+    if (draw->up_vertices || draw->up_indices) {
+        if (draw->up_vertices) up = ring_put_ordered(&G.stream, draw->up_vertices, draw->up_vertex_bytes,
             draw->up_vertex_order, draw->up_stride);
-        if (up == UINT32_MAX) {
-            static int logged;
-            if (logged++ < 8) LOGGL("draw of %u vertex and %u index bytes is larger than a stream chunk: skipped",
-                draw->up_vertex_bytes, draw->up_index_bytes);
-            held_fence_flush();
-            return;
-        }
-    }
-    /* Core 3.2 (or an advertised extension) keeps the indexed draw's base. Otherwise shift attribute
-       bindings when that stays non-negative, else rewrite indices. The draw's base_vertex is unchanged. */
-    int32_t shift = 0;
-    int rebase = 0;
-    if (draw->indexed && draw->base_vertex && !G.draw_base) {
-        if (base_shift_ok(d, draw, up, draw->base_vertex)) shift = draw->base_vertex;
-        else rebase = 1;
-    }
-    if (draw->up_indices && !rebase) {
-        up_index = ring_put(&G.stream, draw->up_indices, draw->up_index_bytes);
-        if (up_index == UINT32_MAX) {
+        if (up != UINT32_MAX && draw->up_indices) up_index = ring_put(&G.stream, draw->up_indices, draw->up_index_bytes);
+        if (up == UINT32_MAX || up_index == UINT32_MAX) {
             static int logged;
             if (logged++ < 8) LOGGL("draw of %u vertex and %u index bytes is larger than a stream chunk: skipped",
                 draw->up_vertex_bytes, draw->up_index_bytes);
@@ -2142,7 +2330,7 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
         ++gl_audit.counts[GL_AUDIT_stream_vertex];
         gl_audit.amounts[GL_AUDIT_stream_vertex] += draw->up_vertex_bytes;
     }
-    setup_vertices(d, draw, shift, up);
+    setup_vertices(d, draw, 0, up);
     static uint8_t constants[256 * 16 + 64 * 16];
     if (draw->vs) upload_block(0, constants, h5r_pack_constants(draw->vs, &d->st, constants, sizeof constants));
     if (draw->ps) upload_block(1, constants, h5r_pack_constants(draw->ps, &d->st, constants, sizeof constants));
@@ -2162,30 +2350,23 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
     int parts = draw->parts > 1 ? draw->parts : 1;
     uint32_t per = draw->count / (uint32_t)parts;
     if (draw->indexed) {
-        GLuint ebo = 0;
-        GLenum type = GL_UNSIGNED_SHORT;
-        uintptr_t offset = 0;
+        GLuint ebo;
+        GLenum type;
+        uintptr_t offset;
         int32_t base = draw->base_vertex;
         uint32_t isize;
-        const uint8_t *cpu = NULL;
-        uint64_t cpu_bytes = 0;
-        int cpu32 = 0;
         if (draw->up_indices) {
             ebo = G.stream.name;
             type = draw->up_index32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
             isize = draw->up_index32 ? 4u : 2u;
             offset = up_index;
             base = draw->base_vertex;          /* 0 for UP data; the pool's streamed indices keep theirs */
-            cpu = (const uint8_t *)draw->up_indices;
-            cpu_bytes = draw->up_index_bytes;
-            cpu32 = draw->up_index32;
         } else if (h5r_gles_direct_ib && d->st.indices &&
                    (((h5r_buffer *)d->st.indices)->usage & D3DUSAGE_DYNAMIC)) {
             h5r_buffer *ib = (h5r_buffer *)d->st.indices;
             gl_buf *g = ib ? (gl_buf *)ib->backend : NULL;
             if (!g) { held_fence_flush(); return; }
             isize = ib->format == 102 ? 4u : 2u;
-            cpu32 = isize == 4u;
             if ((uint64_t)per > UINT64_MAX / isize || (uint64_t)per * isize > UINT64_MAX / (uint32_t)parts
                 || (uint64_t)draw->start > UINT64_MAX / isize) { held_fence_flush(); return; }
             uint64_t span = (uint64_t)per * isize * (uint32_t)parts;
@@ -2196,28 +2377,22 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
             if (covered) {
                 ebo = G.ib.name;
                 type = isize == 4u ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-                offset = g->ib_at + (uint32_t)from;
+                offset = g->ib_at + from;
                 base = draw->base_vertex;
-                if (G.ib.ptr) { cpu = G.ib.ptr + g->ib_at + (uint32_t)from; cpu_bytes = g->ib_hi - (uint32_t)from; }
-            } else if (ib->shadow && from + span <= ib->size) {
+            } else if (ib->shadow && (uint64_t)from + bytes <= ib->size) {
                 /* The mirror missed this draw. Copy just these indices, leaving the mirror's
-                   base alone so a later lock still owns its slot. A rebase writes its own copy. */
-                cpu = (const uint8_t *)GPTR(ib->shadow) + (uint32_t)from;
-                cpu_bytes = ib->size - (uint32_t)from;
-                if (!rebase) {
-                    uint32_t at = ring_put(&G.stream, cpu, bytes);
-                    if (at == UINT32_MAX) { held_fence_flush(); return; }
-                    ebo = G.stream.name;
-                    offset = at;
-                }
+                   base alone so a later lock still owns its slot. */
+                uint32_t at = ring_put(&G.stream, (const uint8_t *)GPTR(ib->shadow) + from, bytes);
+                if (at == UINT32_MAX) { held_fence_flush(); return; }
+                ebo = G.stream.name;
                 type = isize == 4u ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+                offset = at;
                 base = draw->base_vertex;
             } else {
                 buf_mark_used(g);
                 ebo = g->name;
                 type = isize == 4u ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-                offset = (uintptr_t)from;
-                if (ib->shadow && from <= ib->size) { cpu = (const uint8_t *)GPTR(ib->shadow) + (uint32_t)from; cpu_bytes = ib->size - (uint32_t)from; }
+                offset = (uintptr_t)draw->start * isize;
             }
         } else {
             h5r_buffer *ib = (h5r_buffer *)d->st.indices;
@@ -2227,47 +2402,24 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
             ebo = g->name;
             type = ib->format == 102 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
             isize = ib->format == 102 ? 4u : 2u;
-            cpu32 = isize == 4u;
-            if ((uint64_t)draw->start > UINT64_MAX / isize) { held_fence_flush(); return; }
-            uint64_t from = (uint64_t)draw->start * isize;
-            if (from > UINT32_MAX) { held_fence_flush(); return; }
-            offset = (uintptr_t)from;
-            if (ib->shadow && from <= ib->size) { cpu = (const uint8_t *)GPTR(ib->shadow) + (uint32_t)from; cpu_bytes = ib->size - (uint32_t)from; }
+            offset = (uintptr_t)draw->start * isize;
         }
-        if (!rebase && G.cur_ebo != ebo) { AUDIT_GL(bind_buffer, "glBindBuffer", 0, glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo)); G.cur_ebo = ebo; }
+        if (G.cur_ebo != ebo) { AUDIT_GL(bind_buffer, "glBindBuffer", 0, glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo)); G.cur_ebo = ebo; }
         for (int part = 0; part < parts; ++part) {
             if (part) { h5r_port_block_part(draw, part, &port); upload_block(3, &port, sizeof port); }
-            if (rebase) {
-                int range_ok = isize && per <= UINT32_MAX / 4u && (uint64_t)per <= UINT64_MAX / isize;
-                uint64_t part_off = range_ok ? (uint64_t)part * (uint64_t)per * isize : UINT64_MAX;
-                uint64_t part_bytes = range_ok ? (uint64_t)per * isize : UINT64_MAX;
-                range_ok = range_ok && cpu && part_off <= cpu_bytes && part_bytes <= cpu_bytes - part_off;
-                const uint8_t *slice = range_ok ? cpu + part_off : NULL;
-                uint32_t scratch_bytes = range_ok ? per * 4u : 0;
-                void *scratch = slice ? base_scratch_get(scratch_bytes) : NULL;
-                int out32 = 0;
-                uint32_t at = UINT32_MAX;
-                if (scratch && h5r_rebase_indices(slice, cpu32, per, base, scratch, scratch_bytes, &out32))
-                    at = ring_put(&G.stream, scratch, per * (out32 ? 4u : 2u));
-                if (at == UINT32_MAX) {
-                    static int logged;
-                    if (logged++ < 8) LOGGL("base vertex %d has no 3.1 index rebase for %u indices: draw skipped", base, per);
-                    continue;
-                }
-                if (G.cur_ebo != G.stream.name) {
-                    AUDIT_GL(bind_buffer, "glBindBuffer", 0, glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, G.stream.name));
-                    G.cur_ebo = G.stream.name;
-                }
-                AUDIT_GL(draw, "glDrawElements", (GLsizei)per, glDrawElements(prim, (GLsizei)per,
-                    out32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, (const void *)(uintptr_t)at));
-                continue;
-            }
             const void *at = (const void *)(offset + (uintptr_t)part * per * isize);
-            int32_t call_base = base - shift;
-            if (call_base) {
-                h5q_draw_base_fn = G.draw_base;
-                AUDIT_GL(draw, "glDrawElementsBaseVertex", (GLsizei)per, glDrawElementsBaseVertex(prim, (GLsizei)per, type, at, call_base));
-            } else AUDIT_GL(draw, "glDrawElements", (GLsizei)per, glDrawElements(prim, (GLsizei)per, type, at));
+            /* Range is in index space, before base_vertex. Compact uploads reset
+             * min_index and num_vertices in stream_dynamic; pool indices retain
+             * the original D3D9 range. Unknown/overflowing ranges keep the old call. */
+            uint64_t end = (uint64_t)draw->min_index + draw->num_vertices;
+            if (G.stream_fast && draw->up_vertices && draw->num_vertices && end <= (uint64_t)UINT32_MAX + 1u) {
+                if (base) AUDIT_GL(draw, "glDrawRangeElementsBaseVertex", (GLsizei)per,
+                    glDrawRangeElementsBaseVertex(prim, draw->min_index, (GLuint)(end - 1u), (GLsizei)per, type, at, base));
+                else AUDIT_GL(draw, "glDrawRangeElements", (GLsizei)per,
+                    glDrawRangeElements(prim, draw->min_index, (GLuint)(end - 1u), (GLsizei)per, type, at));
+            }
+            else if (base) AUDIT_GL(draw, "glDrawElementsBaseVertex", (GLsizei)per, glDrawElementsBaseVertex(prim, (GLsizei)per, type, at, base));
+            else AUDIT_GL(draw, "glDrawElements", (GLsizei)per, glDrawElements(prim, (GLsizei)per, type, at));
         }
     } else {
         GLint first = draw->up_vertices ? 0 : (GLint)draw->start;
@@ -2285,6 +2437,8 @@ static int gl_blit(h5r_device *d, const h5r_target *src, const uint32_t *sr, con
 {
     (void)d;
     own_thread();
+    h5r_image_flush_uploads(src->img);
+    h5r_image_flush_uploads(dst->img);
     gl_tex *s = (gl_tex *)src->img->backend, *t = (gl_tex *)dst->img->backend;
     if (!s || !t || s->compressed || t->compressed || s->depth != t->depth) return 0;
     if (s->depth && (s->samples || t->samples)) return 0;   /* multisampled depth: no scaled blits */
@@ -2308,6 +2462,7 @@ static int gl_blit(h5r_device *d, const h5r_target *src, const uint32_t *sr, con
 static int gl_image_read(h5r_device *d, h5r_image *img, uint32_t face, uint32_t level, const uint32_t *rect, void *out, uint32_t pitch)
 {
     (void)d;
+    h5r_image_flush_uploads(img);
     gl_tex *t = (gl_tex *)img->backend;
     if (!t || !t->name || t->compressed || t->depth) return 0;
     own_thread();
@@ -2332,9 +2487,19 @@ static int gl_image_read(h5r_device *d, h5r_image *img, uint32_t face, uint32_t 
 /* ------------------------------------------------------------- present */
 static GLuint link_program(const char *vs_src, const char *fs_src)
 {
+#ifndef HOMM5_LEGACY_UI
+    vs_src = program_source(GL_VERTEX_SHADER, vs_src);
+    fs_src = program_source(GL_FRAGMENT_SHADER, fs_src);
+    h5pc_hash key = h5pc_key(vs_src, fs_src);
+    GLuint cached = h5pc_load(key);
+    if (cached) return cached;
+#endif
     GLuint vs = compile(GL_VERTEX_SHADER, vs_src), fs = compile(GL_FRAGMENT_SHADER, fs_src);
     GLuint prog = vs && fs ? glCreateProgram() : 0;
     if (prog) {
+#ifndef HOMM5_LEGACY_UI
+        if (h5pc.enabled) glProgramParameteri(prog, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+#endif
         glAttachShader(prog, vs);
         glAttachShader(prog, fs);
         glLinkProgram(prog);
@@ -2348,9 +2513,11 @@ static GLuint link_program(const char *vs_src, const char *fs_src)
             prog = 0;
         }
     }
-    if (prog) bind_program_300(prog);
     if (vs) glDeleteShader(vs);
     if (fs) glDeleteShader(fs);
+#ifndef HOMM5_LEGACY_UI
+    if (prog) h5pc_store(key, prog);
+#endif
     return prog;
 }
 
@@ -2361,9 +2528,9 @@ static int gamma_present(h5r_device *d, gl_tex *bb, int32_t x, int32_t y, int32_
 {
     if (d->gamma_identity || G.gamma_failed) return 0;
     if (!G.gamma_program) {
-        static const char *vs_src = "#version 300 es\nout highp vec2 uv;\n"
+        static const char *vs_src = "#version 310 es\nout highp vec2 uv;\n"
             "void main(){vec2 p=vec2(gl_VertexID&1,gl_VertexID>>1)*2.0;uv=vec2(p.x,1.0-p.y);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
-        static const char *fs_src = "#version 300 es\nprecision highp float;\nin highp vec2 uv;\n"
+        static const char *fs_src = "#version 310 es\nprecision highp float;\nin highp vec2 uv;\n"
             "uniform highp sampler2D image;uniform highp sampler2D lut;layout(location=0)out vec4 color;\n"
             "float ramp(float v,int c){float x=clamp(v,0.0,1.0)*255.0;float i=floor(x);\n"
             " float a=texelFetch(lut,ivec2(int(i),0),0)[c],b=texelFetch(lut,ivec2(min(int(i)+1,255),0),0)[c];return mix(a,b,x-i);}\n"
@@ -2422,8 +2589,8 @@ static void route_present(int32_t x, int32_t y, int32_t w, int32_t h, EGLint sw,
     if (!G.route_program) {
         const h5r_lib_builtin *bv = &h5r_shader_library.builtins[H5R_BUILTIN_ROUTE_VS];
         const h5r_lib_builtin *bf = &h5r_shader_library.builtins[H5R_BUILTIN_ROUTE_PS];
-        char *vt = h5r_gles_program_text(h5r_shader_library.text + bv->gles, "", G.gles_minor);
-        char *ft = h5r_gles_program_text(h5r_shader_library.text + bf->gles, "", G.gles_minor);
+        char *vt = h5r_gles_program_text(h5r_shader_library.text + bv->gles, "");
+        char *ft = h5r_gles_program_text(h5r_shader_library.text + bf->gles, "");
         GLuint prog = link_program(vt, ft);
         free(vt);
         free(ft);
@@ -2452,9 +2619,63 @@ static void route_present(int32_t x, int32_t y, int32_t w, int32_t h, EGLint sw,
     gl_check("combat route");
 }
 
+/* Probe the system driver without changing this start's renderer or loading Mesa. */
+static int black_guard_vulkan_available(void)
+{
+    void *lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return 0;
+    PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+    PFN_vkCreateInstance create = get ? (PFN_vkCreateInstance)get(VK_NULL_HANDLE, "vkCreateInstance") : NULL;
+    VkInstance instance = VK_NULL_HANDLE;
+    VkInstanceCreateInfo info = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    int available = 0;
+    if (create && create(&info, NULL, &instance) == VK_SUCCESS) {
+        PFN_vkEnumeratePhysicalDevices enumerate = (PFN_vkEnumeratePhysicalDevices)get(instance, "vkEnumeratePhysicalDevices");
+        PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)get(instance, "vkDestroyInstance");
+        uint32_t count = 0;
+        available = enumerate && enumerate(instance, &count, NULL) == VK_SUCCESS && count > 0;
+        if (destroy) destroy(instance, NULL);
+    }
+    dlclose(lib);
+    return available;
+}
+
+static void black_guard_switch(h5r_device *d)
+{
+    (void)d;
+    G.black_guard.done = 1;
+    LOGGL("black-frame guard: %d black samples with draws (frame %u)",
+        G.black_guard.black_samples, d->frame);
+    if (!black_guard_vulkan_available()) {
+        LOGGL("black-frame guard: system Vulkan unavailable; keeping GLES");
+        return;
+    }
+    /* Launcher choices are Java Properties under a cross-process Java file lock,
+     * not SharedPreferences. The native host cannot safely update that store.
+     * Persist the allowed edition-local marker for the next-start renderer decision. */
+    const char *dir = void_data_dir();
+    char path[1024];
+    int n = dir ? snprintf(path, sizeof path, "%s/gles-black", dir) : -1;
+    FILE *f = n > 0 && (size_t)n < sizeof path ? fopen(path, "w") : NULL;
+    if (f) {
+        int written = fputs("black-frame guard: Vulkan available; select Vulkan for this edition on next start\n", f) >= 0;
+        int closed = fclose(f) == 0;
+        if (written && closed)
+            LOGGL("black-frame guard: Vulkan available; persisted %s (edition-local next-start request)", path);
+        else LOGGL("black-frame guard: could not persist gles-black flag");
+    } else LOGGL("black-frame guard: could not create gles-black flag: %s", strerror(errno));
+}
+
 static void gl_present(h5r_device *d)
 {
     own_thread();
+    h5r_flush_uploads();
+#ifndef HOMM5_LEGACY_UI
+    /* Cache bookkeeping stays on the renderer producer; GL calls use h5q. */
+    static time_t cache_report_at;
+    time_t cache_now = time(NULL);
+    if (cache_now - cache_report_at >= 5) { h5pc_report(); cache_report_at = cache_now; }
+#endif
     /* Present N waits for swap N-1 before this frame's fence replies, so the
      * swap stall is not buried in those replies and swap N stays in flight. */
     if (h5q_active) h5q_retire_open_swap();
@@ -2492,6 +2713,15 @@ static void gl_present(h5r_device *d)
         AUDIT_GL(blit, "glBlitFramebuffer", 0, glBlitFramebuffer(0, 0, (GLint)bb->width, (GLint)bb->height, x, y + h, x + w, y, GL_COLOR_BUFFER_BIT,
             abs(w - (int32_t)bb->width) <= 1 && abs(h - (int32_t)bb->height) <= 1 ? GL_NEAREST : GL_LINEAR));
     route_present(x, y, w, h, sw, sh);
+    int black = 0;
+    if (h5r_gl_black_due(&G.black_guard, d->frame_draws) && d->frame_draws && w > 0 && h > 0) {
+        gl_black_read args = { x, y, w, h, &black };
+        if (h5q_active) {
+            gl_black_read *p = h5q_begin(gl_black_read_run, sizeof *p);
+            *p = args;
+            h5q_end(p, 1);
+        } else gl_black_read_run(&args);
+    }
     int swap = d->pp[13] != 0x80000000u && void_port_vsync_paced();
     if (swap != G.swap_applied && eglSwapInterval(G.display, swap)) G.swap_applied = swap;
     frames_close();
@@ -2500,12 +2730,16 @@ static void gl_present(h5r_device *d)
         /* Queues swap N and returns. Its EGL error is applied at present N+1. */
         AUDIT_GL_RESULT(EGLBoolean, swap, "eglSwapBuffers", 0, eglSwapBuffers(G.display, G.surface));
         gl_audit_frame(1);
+        if (h5r_gl_black_present(&G.black_guard, d->frame_draws, black)) black_guard_switch(d);
     } else
     {
         void_blocking_begin();
         EGLBoolean swapped = AUDIT_GL_RESULT(EGLBoolean, swap, "eglSwapBuffers", 0, eglSwapBuffers(G.display, G.surface));
         void_blocking_end();
-        if (swapped) h5r_renderer_presented();
+        if (swapped) {
+            h5r_renderer_presented();
+            if (h5r_gl_black_present(&G.black_guard, d->frame_draws, black)) black_guard_switch(d);
+        }
         else if (eglGetError() == EGL_CONTEXT_LOST) h5r_renderer_failed(1, "eglSwapBuffers: EGL_CONTEXT_LOST");
         gl_audit_frame(swapped);
     }
@@ -2521,6 +2755,9 @@ static void *gl_query_create(h5r_device *d, uint32_t type)
     own_thread();
     gl_query *q = (gl_query *)calloc(1, sizeof *q);
     q->type = type;
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_active && type == 8) q->event = h5q_event_new();
+#endif
     if (type == 9) glGenQueries(1, &q->name);
     return q;
 }
@@ -2532,6 +2769,15 @@ static void gl_query_issue(h5r_device *d, h5r_query *hq, uint32_t flags)
     own_thread();
     if (q->type == 8) {
         if (flags & 1u) {
+#ifndef HOMM5_LEGACY_UI
+            if (q->event) {
+                h5q_event_issue(q->event);
+                ++d->query_event_flushes;
+                G.occlusion_needs_flush = 0;
+                q->ended = 1;
+                return;
+            }
+#endif
             if (q->fence) glDeleteSync(q->fence);
             q->fence = AUDIT_GL_RESULT(GLsync, fence, "glFenceSync", 0, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
             AUDIT_GL(flush, "glFlush", 0, glFlush());
@@ -2561,6 +2807,13 @@ static int gl_query_result(h5r_device *d, h5r_query *hq, uint32_t *value)
     if (!q || !q->ended) { *value = q && q->type == 8 ? 1u : d->st.viewport[2] * d->st.viewport[3]; return 1; }
     own_thread();
     if (q->type == 8) {
+#ifndef HOMM5_LEGACY_UI
+        if (q->event) {
+            if (!h5q_event_ready(q->event)) return 0;
+            *value = 1;
+            return 1;
+        }
+#endif
         if (q->fence) {
             /* The fence was submitted at Issue(END). */
             GLenum r = AUDIT_GL_RESULT(GLenum, wait, "glClientWaitSync", 0, glClientWaitSync(q->fence, 0, 0));
@@ -2596,6 +2849,9 @@ static void gl_query_destroy(h5r_device *d, h5r_query *hq)
     if (q->active) AUDIT_GL(query_end, "glEndQuery", 0, glEndQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE));
     if (q->name) glDeleteQueries(1, &q->name);
     if (q->fence) glDeleteSync(q->fence);
+#ifndef HOMM5_LEGACY_UI
+    h5q_event_destroy(q->event);
+#endif
     free(q);
     hq->backend = NULL;
 }
@@ -2617,8 +2873,8 @@ static GLuint filter_program(int kind)
     const h5r_lib_builtin *bf = h5r_shader_library.builtins ? &h5r_shader_library.builtins[ps[kind]] : NULL;
     GLuint prog = 0;
     if (bv && bf && bv->gles != 0xFFFFFFFFu && bf->gles != 0xFFFFFFFFu) {
-        char *vt = h5r_gles_program_text(h5r_shader_library.text + bv->gles, "", G.gles_minor);
-        char *ft = h5r_gles_program_text(h5r_shader_library.text + bf->gles, "", G.gles_minor);
+        char *vt = h5r_gles_program_text(h5r_shader_library.text + bv->gles, "");
+        char *ft = h5r_gles_program_text(h5r_shader_library.text + bf->gles, "");
         prog = link_program(vt, ft);
         free(vt);
         free(ft);
@@ -2665,6 +2921,9 @@ static int filter_pass(h5r_device *d, gl_tex *src, h5r_image *dst, int kind, flo
 static int gl_filter(h5r_device *d, h5r_image *src, h5r_image *dst, h5r_image *tmp, int mode, float con)
 {
     own_thread();
+    h5r_image_flush_uploads(src);
+    h5r_image_flush_uploads(dst);
+    if (tmp) h5r_image_flush_uploads(tmp);
     gl_tex *s = (gl_tex *)src->backend, *t = (gl_tex *)dst->backend, *m = tmp ? (gl_tex *)tmp->backend : NULL;
     if (!s || !t || s->depth || t->depth || s->compressed || (mode != 1 && mode != 2)) return 0;
     int kind = mode == 1 ? 0 : 1;
@@ -2694,6 +2953,7 @@ static void gl_finish(h5r_device *d)
 {
     (void)d;
     own_thread();
+    h5r_flush_uploads();
     AUDIT_GL(finish, "glFinish", 0, glFinish());
 }
 
@@ -2703,4 +2963,5 @@ const h5r_backend h5r_gles_backend = {
     gl_query_create, gl_query_issue, gl_query_result, gl_query_destroy, gl_backbuffer, gl_mem_report,
     NULL,                         /* depth_copy: blits copy single-sample depth; a multisampled one cannot be read */
     gl_finish,
+    gl_try_image_upload_guest,
 };

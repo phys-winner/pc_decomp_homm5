@@ -161,6 +161,8 @@ struct h5r_texture {                  /* IDirect3DTexture9 / CubeTexture9 / Volu
     uint32_t lod, autogen_filter;
     int mips_dirty;
     int native_logged;
+    struct h5r_pending_upload *uploads; /* owned dirty rows, inline Mali GLES only */
+    h5r_texture *upload_next;          /* linked only while uploads is nonempty */
     /* port_battle_blur (h5r_blur.c): the backing of a transition target (back-buffer size, mips) and its
        depth; xt_dirty: drawn since its mips were made */
     h5r_image xt_img, xt_depth;
@@ -327,6 +329,11 @@ typedef struct h5r_backend {
        bits, multisampled depth: sample 0); stencil is cleared. 0 when it cannot (NULL: never). */
     int (*depth_copy)(h5r_device *d, const h5r_target *src, const uint32_t *sr, h5r_image *dst, const uint32_t *dr);
     void (*finish)(h5r_device *d);                    /* waits until the GPU did everything recorded so far */
+    /* Optional guest-layout upload. Success consumes input before returning (copied or finished);
+     * 0 uses image_upload. Queued work must not retain image/backend/guest objects.
+     * Only 2D/cube rects reach this hook; native blocks and volumes keep their existing path. */
+    int (*try_image_upload_guest)(h5r_device *d, h5r_image *img, uint32_t face, uint32_t level,
+        uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *data, uint32_t pitch);
 } h5r_backend;
 
 extern const h5r_backend h5r_gles_backend;
@@ -399,6 +406,11 @@ int h5r_surface_target(h5r_surface *s, h5r_target *out);
 void h5r_surface_upload_rect(h5r_surface *s, uint32_t mem, const uint32_t *rect);
 int h5r_surface_write_rgba(h5r_surface *s, const uint32_t *rect, const float *rgba);
 void h5r_texture_generate_mips(h5r_texture *t);
+extern int h5r_upload_coalescing;
+void h5r_texture_flush_uploads(h5r_texture *t);
+void h5r_image_flush_uploads(h5r_image *img);
+void h5r_flush_uploads(void);
+void h5r_discard_uploads(void);
 void h5r_update_surface(h5r_surface *src, uint32_t src_rect, h5r_surface *dst, uint32_t dst_point);
 void h5r_update_texture(h5r_texture *src, h5r_texture *dst);
 int h5r_read_surface(h5r_surface *src, uint32_t dst_mem, uint32_t dst_pitch, uint32_t dst_format);
@@ -497,7 +509,7 @@ uint64_t h5r_decode_modes(h5r_device *d, const h5r_lib_shader *vs, int vulkan, u
 #define H5R_FF_INPUTS 0x3FF9u
 int h5r_ff_input_location(uint8_t usage, uint8_t usage_index);
 /* GLSL for OpenGL ES: version, the variant #defines, the body. malloc'ed. */
-char *h5r_gles_program_text(const char *body, const char *defines, int profile_minor);
+char *h5r_gles_program_text(const char *body, const char *defines);
 void h5r_shader_defines(char *out, size_t cap, int pixel, const uint8_t modes[16], int alpha_func, int fog, int fog_depth,
     int ui_filter);
 extern int h5r_trace_frame;

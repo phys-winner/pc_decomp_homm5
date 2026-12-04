@@ -9,6 +9,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/system_properties.h>
 
 int h5r_trace_frame;
@@ -30,6 +31,7 @@ h5r_image *h5r_stage_image(h5r_device *d, uint32_t stage)
     if (stage >= 20) return NULL;
     h5r_texture *t = (h5r_texture *)d->st.textures[stage];
     if (!t || !t->has_gpu) return NULL;
+    h5r_texture_flush_uploads(t);
     h5r_image *backing = t->xt_img.backend ? h5r_xt_sample(d, t) : NULL;
     if (backing) return backing;
     if (t->mips_dirty) h5r_texture_generate_mips(t);
@@ -463,11 +465,11 @@ uint64_t h5r_decode_modes(h5r_device *d, const h5r_lib_shader *vs, int vulkan, u
     return key;
 }
 
-char *h5r_gles_program_text(const char *body, const char *defines, int profile_minor)
+char *h5r_gles_program_text(const char *body, const char *defines)
 {
     size_t n = strlen(body) + strlen(defines) + 32;
     char *out = (char *)malloc(n);
-    snprintf(out, n, "#version %d es\n%s%s", profile_minor == 0 ? 300 : 310, defines, body);
+    snprintf(out, n, "#version 310 es\n%s%s", defines, body);
     return out;
 }
 

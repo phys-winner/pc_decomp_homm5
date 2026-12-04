@@ -10,6 +10,7 @@ class NativeVulkanTests(unittest.TestCase):
     def test_resident_pool_policy_is_limited_to_verified_system_devices(self):
         vk = (ROOT / "android/render/h5r_vulkan.c").read_text(encoding="utf-8")
         policy = re.search(r'    V.prefer_pool_indices = .*?;', vk, re.S)[0]
+        adreno_735 = function(vk, "static int adreno_735(")
         harness = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -18,8 +19,10 @@ class NativeVulkanTests(unittest.TestCase):
 static int driver;
 static int h5r_vk_driver_kind(void) { return driver; }
 static struct { struct { uint32_t vendorID; const char *deviceName; } props; int prefer_pool_indices; } V;
+/* ADRENO_735 */
 static int policy(uint32_t vendor, const char *name, int kind) {
     V.props.vendorID = vendor; V.props.deviceName = name; driver = kind;
+    int gpu735 = adreno_735(V.props.vendorID, V.props.deviceName);
     /* POLICY */
     return V.prefer_pool_indices;
 }
@@ -34,9 +37,16 @@ int main(void) {
     assert(!policy(0x1010, "PowerVR D-Series DXT-48-1536 MC1", 1));
     assert(policy(0x5143, "Adreno (TM) 650", 0));
     assert(policy(0x5143, "Adreno (TM) 618", 0));
+    assert(!policy(0x5143, "Adreno (TM) 650", 1));
+    /* Adreno 735 streams pool indices on every driver (system or Turnip). */
+    assert(policy(0x5143, "Adreno (TM) 735", 0));
+    assert(policy(0x5143, "Adreno (TM) 735", 1));
+    assert(policy(0x5143, "Turnip Adreno (TM) 735", 1));
+    assert(!policy(0x5143, "Adreno (TM) 740", 0));
+    assert(!policy(0x13B5, "Adreno (TM) 735", 0));
     return 0;
 }
-'''.replace("/* POLICY */", policy)
+'''.replace("/* POLICY */", policy).replace("/* ADRENO_735 */", adreno_735)
         compile_probe("native_vulkan_pool_policy", harness, {})
 
     def test_mali_g76_uses_the_existing_compact_geometry_path(self):
@@ -189,7 +199,8 @@ int main(void) {
     def test_uniform_writes_do_not_cross_shader_stage_bindings(self):
         vk = (ROOT / "android/render/h5r_vulkan.c").read_text(encoding="utf-8")
         draw = function(vk, "static void vk_draw(")
-        writes = draw[draw.index("VkDescriptorBufferInfo bufs[4]"):draw.index("V.cur_set = set;")]
+        # The set is bound in draw_bind_set since the uniform-reuse work; the writes end at the update call.
+        writes = draw[draw.index("VkDescriptorBufferInfo bufs[4]"):draw.index("++vk_descriptor_updates;")]
         harness = r'''
 #include <assert.h>
 #include <stdint.h>

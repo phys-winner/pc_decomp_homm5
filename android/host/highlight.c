@@ -14,6 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+void void_town_preload_init(void);
+void void_town_preload_frame(void);
+
 static void_fn original_update;
 static struct { uint32_t self, renderer, first, second, frames; uint8_t *entries; size_t capacity; } last;
 
@@ -25,6 +28,9 @@ static int same_entries(uint32_t a, uint32_t first, uint32_t b, uint32_t second)
 
 static void selection_update(void)
 {
+    /* Adventure selection updates run on the guest thread under its machine
+     * lock, including frames with empty highlight lists. */
+    void_town_preload_frame();
     uint32_t self = g_ecx;
     if (!void_vm_readable(self, 0x2C)) { original_update(); return; }
     uint32_t a = MEM32(self + 0x14), a_end = MEM32(self + 0x18), b = MEM32(self + 0x20), b_end = MEM32(self + 0x24);
@@ -84,6 +90,7 @@ static void selection_update(void)
 
 void void_highlight_init(void)
 {
+    void_town_preload_init();
     if (original_update) return;
     original_update = void_dispatch_find(0x005A0DB0u);
     if (original_update) void_dispatch_add(0x005A0DB0u, selection_update);

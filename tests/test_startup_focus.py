@@ -59,7 +59,7 @@ public class GameActivity extends ActivityBase {
  PerfMonitor perf=new PerfMonitor();
  static String text(int n){assert n==0;return "Loading";}
  void hideSystemUi(){hideCalls++;}void requestHighRefresh(){refreshCalls++;}void releaseAll(){releases++;}
- void rendererFallbackNotice(){}void offerModTextures(){}
+ void rendererFallbackNotice(){}void offerModTextures(){}void offerRenderScaleRestore(){}
  /* ACTUAL */
  void runReady(boolean focused){
   window=focused;loadingTick.run();assert loading!=null&&!firstFrameShown&&touch.requests==0&&handler.posts==1;

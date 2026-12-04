@@ -226,7 +226,8 @@ public class RuntimeCheck {
     @unittest.skipUnless(LAUNCHER is not None and PLATFORM_JAR.is_file(), "the launcher base and android-37.2 are required")
     def test_production_java_callers_compile(self):
         prepared = prepare(self.out / "launcher")
-        javac(self.out / "android", [*sorted(JAVA_SOURCE.glob("*.java")), *map(Path, prepared["sources"])])
+        # Same source set as tools/build_game_apk.py (rglob: org.homm5.port.launcher.* included).
+        javac(self.out / "android", [*sorted(JAVA_SOURCE.rglob("*.java")), *map(Path, prepared["sources"])])
 
 
 if __name__ == "__main__":

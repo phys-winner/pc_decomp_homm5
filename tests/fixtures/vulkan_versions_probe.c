@@ -60,6 +60,7 @@ typedef struct h5r_buffer {
 } h5r_buffer;
 static struct { uint32_t versions, buffers; uint64_t version_bytes; } h5r_mem;
 static int h5r_keep_memory;
+static int vk_host_versions;
 static struct {
     unsigned dev, queue, cur, ts_ok, tpool; uint32_t serial, completed, scene_completed;
     vk_slot slots[FRAMES]; vk_buf *copies;
@@ -236,35 +237,33 @@ static void test_generation(unsigned index) {
     /* New draw hides the older pending use in maxLastUse before the first write. */
     record(&hb, 0, 4); assert(b->v[b->cur].used == V.serial);
     unsigned before = full_copies, before_submits = submits;
-    upload(&hb, 0, 4, 0x22, H5R_WRITE_NOOVERWRITE);
-#ifdef UNSAFE_NOOVERWRITE
-    assert(b->v[b->cur].buf == original && corrupt());
-    puts("PASS negative control: old NOOVERWRITE corrupts a deferred GPU read"); return;
-#else
-    assert(b->count == 2 && b->v[b->cur].buf != original && full_copies == before + 1);
-    assert(allocations[original].bytes[0] == 0x11);
-    assert(b->v[b->cur].mem.map[0] == 0x22 && b->v[b->cur].mem.map[1023] == 0x11);
-    record(&hb, 0, 4);
-    unsigned fresh = b->v[b->cur].buf, fresh_binds = vb_binds + ib_binds;
+    /* In flight, NOOVERWRITE stays on this allocation. The live read is bytes 0..4. */
+    upload(&hb, 16, 4, 0x22, H5R_WRITE_NOOVERWRITE);
+    assert(b->count == 1 && b->v[b->cur].buf == original && full_copies == before);
+    assert(allocations[original].bytes[0] == 0x11 && allocations[original].bytes[16] == 0x22);
+    record(&hb, 16, 4);
+    unsigned fresh_binds = vb_binds + ib_binds;
     for (unsigned i = 1; i <= 500; ++i) {
-        upload(&hb, 4u * i, 4, (uint8_t)i, H5R_WRITE_NOOVERWRITE); record(&hb, 4u * i, 4);
-        assert(b->v[b->cur].buf == fresh && b->count == 2);
+        upload(&hb, 16u + 4u * i, 4, (uint8_t)i, H5R_WRITE_NOOVERWRITE); record(&hb, 16u + 4u * i, 4);
+        assert(b->v[b->cur].buf == original && b->count == 1);
     }
-    assert(full_copies == before + 1 && submits == before_submits && vb_binds + ib_binds == fresh_binds);
-    /* A mid-frame submit changes generation even though device.frame stays fixed. */
+    assert(full_copies == before && submits == before_submits && vb_binds + ib_binds == fresh_binds);
+    /* A mid-frame submit does not give NOOVERWRITE a new version. */
     slot_wait((int)((V.cur + 1u) % FRAMES)); submit_only();
-    record(&hb, 0, 4); upload(&hb, 0, 4, 0x33, H5R_WRITE_NOOVERWRITE);
-    /* original was also rebound in serial 2; completing serial 1 cannot retire it. */
-    assert(b->v[b->cur].buf != fresh && b->v[b->cur].buf != original);
-    assert(full_copies == before + 2 && b->count == 3); record(&hb, 0, 4);
-    assert(allocations[fresh].bytes[0] == 0x22); guard();
-    /* Release defers all physical allocations, including the open interval. */
+    record(&hb, 0, 4); upload(&hb, 8, 4, 0x33, H5R_WRITE_NOOVERWRITE);
+    assert(b->v[b->cur].buf == original && b->count == 1 && full_copies == before);
+    /* PLAIN in flight still renames and copies the guest shadow. */
+    unsigned plain_before = full_copies;
+    upload(&hb, 4, 4, 0x44, H5R_WRITE_PLAIN);
+    assert(b->count == 2 && b->v[b->cur].buf != original && full_copies == plain_before + 1);
+    assert(b->v[b->cur].mem.map[16] == 0x22 && b->v[b->cur].mem.map[8] == 0x33);
+    assert(allocations[original].bytes[4] == 0x11);
+    record(&hb, 4, 4); guard();
     unsigned deferred_before = (unsigned)V.deferred_count;
-    release(&hb); assert((unsigned)V.deferred_count == deferred_before + 3);
-    deferred_run(0); assert(allocations[fresh].alive && allocations[original].alive);
-    finish(); assert(!allocations[fresh].alive && !allocations[original].alive);
+    release(&hb); assert((unsigned)V.deferred_count == deferred_before + 2);
+    deferred_run(0); assert(allocations[original].alive);
+    finish(); assert(!allocations[original].alive);
     V.copies = NULL;
-#endif
 }
 static void test_modes_and_reuse(void) {
     h5r_buffer hb = make_buffer(64, 0); vk_buf *b = hb.backend;
@@ -305,28 +304,36 @@ static void test_failure(int memory, int mode) {
     unsigned s = submits, w = waits, resets = begins;
     hb.shadow[0] = 0x51; hb.dirty_lo = 0; hb.dirty_hi = 1;
     hb.overwrite_pending = mode == H5R_WRITE_PLAIN; hb.discard_pending = mode == H5R_WRITE_DISCARD;
+    if (mode == H5R_WRITE_NOOVERWRITE) { hb.dirty_lo = 8; hb.dirty_hi = 9; hb.shadow[8] = 0x51; }
     buffer_flush_all(&hb);
-    assert(b->count == 1 && b->v[b->cur].mem.map[0] == 0x51);
     assert(hb.dirty_lo == UINT32_MAX && !hb.dirty_hi && !hb.discard_pending && !hb.overwrite_pending);
-    assert(submits == s + 1 && waits == w + 1 && begins == resets + 1);
-    assert(!V.cur_ib && !V.cur_vb[0] && !V.dyn_valid);
-    assert(b->v[b->cur].write_serial == V.serial && b->v[b->cur].used <= V.completed);
+    if (mode == H5R_WRITE_NOOVERWRITE) {
+        assert(b->count == 1 && b->v[b->cur].mem.map[8] == 0x51 && b->v[b->cur].mem.map[0] == 0x11);
+        assert(submits == s && waits == w && begins == resets);
+    } else {
+        assert(b->count == 1 && b->v[b->cur].mem.map[0] == 0x51);
+        assert(submits == s + 1 && waits == w + 1 && begins == resets + 1);
+        assert(!V.cur_ib && !V.cur_vb[0] && !V.dyn_valid);
+        assert(b->v[b->cur].write_serial == V.serial && b->v[b->cur].used <= V.completed);
+    }
     fail_create = fail_memory = 0; release(&hb); finish();
 }
 static void test_retired_reuse(void) {
     h5r_buffer hb = make_buffer(64, 0); vk_buf *b = hb.backend;
     unsigned old = b->v[b->cur].buf; record(&hb, 0, 4); submit_only();
-    upload(&hb, 0, 4, 0x23, H5R_WRITE_NOOVERWRITE); record(&hb, 0, 4);
+    upload(&hb, 8, 4, 0x23, H5R_WRITE_NOOVERWRITE); record(&hb, 8, 4);
+    assert(b->v[b->cur].buf == old && b->count == 1);
     slot_wait((int)((V.cur + 1u) % FRAMES));
     unsigned allocations_before = next_handle, copies_before = full_copies;
     upload(&hb, 0, 4, 0x24, H5R_WRITE_PLAIN);
-    assert(next_handle == allocations_before && b->v[b->cur].buf == old);
+    assert(next_handle == allocations_before + 1 && b->v[b->cur].buf != old);
     assert(b->v[b->cur].write_serial == V.serial && full_copies == copies_before + 1);
+    unsigned renamed = b->v[b->cur].buf;
     record(&hb, 0, 4); upload(&hb, 5, 1, 0x25, H5R_WRITE_NOOVERWRITE);
-    assert(b->v[b->cur].buf == old && full_copies == copies_before + 1); guard();
+    assert(b->v[b->cur].buf == renamed && full_copies == copies_before + 1); guard();
     /* Resetting command bindings alone never certifies pending allocations as safe. */
     reset_bound_state(); record(&hb, 0, 4); upload(&hb, 7, 1, 0x26, H5R_WRITE_NOOVERWRITE);
-    assert(b->v[b->cur].buf == old); release(&hb); finish();
+    assert(b->v[b->cur].buf == renamed); release(&hb); finish();
 }
 static void test_shadow_then_range(void) {
     h5r_buffer hb = make_buffer(64, 1); vk_buf *b = hb.backend;
@@ -334,9 +341,9 @@ static void test_shadow_then_range(void) {
     unsigned original = b->v[b->cur].buf; hb.shadow[20] = 0x55;
     uint8_t range = 0x66;
     vk_buffer_write(&device, &hb, 5, 1, &range, H5R_WRITE_NOOVERWRITE);
-    assert(b->v[b->cur].buf != original && b->v[b->cur].mem.map[5] == 0x66);
-    assert(b->v[b->cur].mem.map[20] == 0x55 && hb.shadow[5] == 0x11);
-    assert(allocations[original].bytes[20] == 0x11); record(&hb, 5, 1);
+    assert(b->v[b->cur].buf == original && b->count == 1 && b->v[b->cur].mem.map[5] == 0x66);
+    assert(b->v[b->cur].mem.map[20] == 0x11 && hb.shadow[5] == 0x11 && hb.shadow[20] == 0x55);
+    record(&hb, 5, 1);
     release(&hb); finish();
 }
 static void test_readback_and_create_failure(void) {
@@ -375,7 +382,7 @@ static void test_pages(void) {
     hb.shadow[4 * BUFFER_PAGE_SIZE + 16] = 0x73;
     unsigned before = full_copies; uint64_t bytes = device.upload_bytes;
     h5r_buffer_flush(&hb, BUFFER_PAGE_SIZE + 3, hb.size);
-    assert(full_copies == before + 1 && !hb.dirty_page_count && hb.dirty_lo == UINT32_MAX);
+    assert(full_copies == before && !hb.dirty_page_count && hb.dirty_lo == UINT32_MAX);
     assert(device.upload_bytes - bytes == 2 * BUFFER_PAGE_SIZE + 17);
     assert(!memcmp(b->v[b->cur].mem.map, hb.shadow, hb.size));
     assert(b->v[b->cur].mem.map[3 * BUFFER_PAGE_SIZE + 50] == 0x11);
@@ -391,7 +398,7 @@ static void test_loss(void) {
     record(&hb, 0, 4); submit_only(); record(&hb, 0, 4);
     fail_create = lose_submit = 1;
     if (!setjmp(loss)) {
-        upload(&hb, 0, 1, 0xFE, H5R_WRITE_NOOVERWRITE); assert(0);
+        upload(&hb, 0, 1, 0xFE, H5R_WRITE_PLAIN); assert(0);
     }
     assert(failures == 1 && b->v[b->cur].mem.map[0] == 0x11); guard();
     lose_submit = fail_create = 0; failed_submit_serial = 0;
@@ -404,6 +411,15 @@ static void test_failed_submit(int fallback, int memory, int mode, VkResult erro
     if (fallback) { submit_only(); record(&hb, 0, 4); }
     hb.shadow[0] = 0xFE; hb.dirty_lo = 0; hb.dirty_hi = 1;
     hb.overwrite_pending = mode == H5R_WRITE_PLAIN; hb.discard_pending = mode == H5R_WRITE_DISCARD;
+    if (fallback && mode == H5R_WRITE_NOOVERWRITE) {
+        hb.dirty_lo = 8; hb.dirty_hi = 9; hb.shadow[8] = 0xFE;
+        unsigned s = submits;
+        buffer_flush_all(&hb);
+        assert(submits == s && b->count == 1 && b->v[b->cur].mem.map[8] == 0xFE && b->v[b->cur].mem.map[0] == 0x11);
+        assert(hb.dirty_lo == UINT32_MAX && !hb.dirty_hi);
+        fail_memory = fail_create = 0; finish(); release(&hb); finish();
+        return;
+    }
     if (fallback) { fail_memory = memory; fail_create = !memory; }
     unsigned s = submits, w = waits, resets = begins, f = failures, bad_waits = failed_wait_attempts, copied = copies;
     uint32_t serial = V.serial, completed = V.completed, scene_completed = V.scene_completed;

@@ -458,9 +458,17 @@ int main(void) {
         """Since 2026-11-22 (TECHDEBT-LEGACY.md T21) every edition runs the native output driver: fmod.dll is the
         same code in all three (libhomm5_common.so) and none of the EXEs imports dsound.dll; dsound.c stays for
         debug.homm5.audio=dsound. A big deflate or WriteFile releases the machine in every edition."""
-        for name in ("fmod_output.c", "video_sound.c", "zlib_native.c"):
+        for name in ("fmod_output.c", "video_sound.c"):
             text = (ROOT / "android/host" / name).read_text(encoding="utf-8")
             self.assertNotIn("HOMM5_LEGACY_UI", text, name)
+        # zlib_native.c has ToE-only inflateBack replay cache/trace blocks (TECHDEBT-LEGACY.md); the
+        # deflate path that releases the machine is the same in every edition.
+        zlib_source = (ROOT / "android/host/zlib_native.c").read_bytes()
+        zlib_toe = legacy_ui_branch(zlib_source, False).decode()
+        zlib_legacy = legacy_ui_branch(zlib_source, True).decode()
+        deflate = function(zlib_toe, "static void native_deflate_run(")
+        self.assertIn("if (release) void_blocking_begin();", deflate)
+        self.assertEqual(deflate, function(zlib_legacy, "static void native_deflate_run("))
         # Loading queue capacity and diagnostic waits may differ; the native
         # output and file-I/O contracts still run in every edition.
         for name, entries in (("audio_native.c", ("uint32_t void_audio_open(", "int void_audio_wait(", "void void_audio_commit(")),

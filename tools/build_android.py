@@ -77,6 +77,20 @@ NATIVE_OVERRIDES = ("sub_1102BC0B", "sub_110277DD", "sub_1102B103",
                     # The NUbi network log line flush and the LAN game checksum
                     # tables (android/host/nubi_log.c).
                     "sub_008CD870", "sub_0081F500", "sub_0081F670")
+# ToE-only native wrappers (no legacy address mapping; their host code sits under
+# #ifndef HOMM5_LEGACY_UI). The combat AI position evaluation (android/host/ai_eval_cache.c),
+# the NGScene dynamic-light relight kernels (android/host/relight_native.c) and the small-block
+# allocator fast paths (android/host/alloc_native.c).
+TOE_NATIVE_OVERRIDES = ("sub_00BFC2A0", "sub_00BCB7B0", "sub_00B4D0B0", "sub_00CF8C20", "sub_00CF96C0",
+                        "sub_008791F0", "sub_00879240")
+
+
+# Native overrides whose host code honours the lifted body's call summary (see call_protocol()).
+SUMMARY_KEEPING_OVERRIDES = ("sub_00A46BC0", "sub_008791F0", "sub_00879240")
+
+
+def edition_native_overrides(edition):
+    return NATIVE_OVERRIDES + TOE_NATIVE_OVERRIDES if edition == "toe" else NATIVE_OVERRIDES
 
 # --shared links an engine against libhomm5_common.so (tools/common_lib.py) into <build>/common/
 # unless --monolithic asks for the whole engine in <build>/; PGO training and coverage builds stay whole.
@@ -514,9 +528,12 @@ def call_protocol():
     global _protocol
     if _protocol is None:
         # The UI wrapper changes only host state; its lifted body keeps the exact guest register effects.
+        # The allocator fast paths (alloc_native.c) read only eax/ecx/edx and the stack, write only
+        # eax/ecx/edx/esp and the flags the original leaves, never read input flags, and fall back
+        # to the lifted bodies, so their callers keep the lifted summary (check mode compares all GPRs).
         from port_patches import native_overrides
-        full = (tuple(name for name in NATIVE_OVERRIDES if name != "sub_00A46BC0") if EDITION == "toe"
-                else native_overrides(EDITION, NATIVE_OVERRIDES))
+        full = (tuple(name for name in edition_native_overrides(EDITION) if name not in SUMMARY_KEEPING_OVERRIDES)
+                if EDITION == "toe" else native_overrides(EDITION, NATIVE_OVERRIDES))
         _protocol = Protocol(protocol_root(EDITION) / "summary.json", full=full, edition=EDITION)
     return _protocol
 
@@ -1017,7 +1034,7 @@ def main():
     from port_patches import (validate_native_inputs, native_overrides,
                               adapt_host_source, finalize_native_receipt)
     validate_native_inputs(EDITION)
-    ACTIVE_NATIVE_OVERRIDES = native_overrides(EDITION, NATIVE_OVERRIDES)
+    ACTIVE_NATIVE_OVERRIDES = native_overrides(EDITION, edition_native_overrides(EDITION))
     descriptor, include = edition_descriptor(OUT, EDITION)
     os.chdir(ROOT)
     OUT.mkdir(parents=True, exist_ok=True)

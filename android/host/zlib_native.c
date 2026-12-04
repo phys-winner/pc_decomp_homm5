@@ -3,6 +3,8 @@
  * lifted DLL. A 32-bit z_stream is 56 bytes; native pointers/longs cannot be stored in it. */
 #include "host.h"
 #include <stdio.h>
+#include <time.h>
+#include <unistd.h>
 #include <zlib.h>
 #include "native_mode.h"
 #include "zlib_deflate_native.h"
@@ -75,17 +77,113 @@ static void native_back_init(void)
 typedef struct {
     back_stream *stream;
     uint32_t input, in_desc, output, out_desc;
+#ifndef HOMM5_LEGACY_UI
+    uint64_t bytes;
+    uint32_t hash;
+    int input_called, recording;
+    uint8_t *rec;                       /* the output bytes in callback order (recording) */
+    uint32_t rec_len, rec_cap;
+    uint32_t *chunks;                   /* (window offset, length) per output callback */
+    uint32_t chunk_count, chunk_cap;
+#endif
 } back_callbacks;
+
+#ifndef HOMM5_LEGACY_UI
+/* <data>/zlib_trace (read once): one log line per native inflateBack with its wall time, output size and an
+ * FNV-1a hash of the output, to tell repeated loads of the same resource from first loads (ToE). */
+static int back_trace = -1;
+
+/* Replay cache (ToE). In battle the resource loader (0x00B6AC60 > 0x0047BC70 > 0x008C7CF0) inflates the same
+ * zip entries again and again (Pixel 10a spell battles: ~10.6k inflates in 300 s, two thirds of the inflate time
+ * spent on content inflated before, up to 37 times). The whole compressed entry is in guest memory when
+ * inflateBack starts, so the key is the exact compressed input (length + hash, then a byte compare against
+ * the stored copy). An entry is stored the second time its input is seen, when the run took no input
+ * callback and ended with Z_STREAM_END; the stored output keeps the callback order and the (window offset,
+ * length) of every output call. A hit writes the same bytes into the stream's window and calls the guest's
+ * output function with the same arguments in the same order, then publishes next_in/avail_in/msg as the
+ * inflate did: the guest observes the same calls, window contents and stream fields.
+ * <data>/zlib_cache_off: off; <data>/zlib_cache_check: hits inflate too and compare (log MISMATCH). */
+#define BACK_CACHE_BUDGET (64u << 20)
+#define BACK_CACHE_MAX_OUT (16u << 20)
+#define BACK_CACHE_MAX_IN (16u << 20)
+typedef struct back_cached {
+    struct back_cached *next;
+    uint64_t key;
+    uint32_t in_len, consumed, out_len, chunk_count, window_size;
+    int result;
+    uint8_t *in, *out;
+    uint32_t *chunks;
+} back_cached;
+static back_cached *back_cache;          /* most recently used first */
+static size_t back_cache_bytes;
+static uint64_t back_seen[4096];
+static int back_cache_mode = -1;         /* 0 off, 1 on, 2 check */
+static struct { uint64_t calls, hits, stores, evictions, mismatches, replay_failures, saved_bytes; } back_cache_stats;
+static time_t back_cache_report;
+
+static uint64_t back_key(const uint8_t *p, uint32_t n)
+{
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ ((uint64_t)n * 0xC2B2AE3D27D4EB4Full), w;
+    uint32_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        memcpy(&w, p + i, 8);
+        h ^= w * 0x87C37B91114253D5ull;
+        h = ((h << 31) | (h >> 33)) * 0x4CF5AD432745937Full;
+    }
+    for (; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+    h ^= h >> 33; h *= 0xFF51AFD7ED558CCDull; h ^= h >> 33;
+    return h;
+}
+
+/* The counters, at most every 10 s: after a hit (replayed, or compared in check mode). */
+static void back_cache_log(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec < back_cache_report) return;
+    back_cache_report = now.tv_sec + 10;
+    void_log("[zlib-cache] calls %llu hits %llu stores %llu evictions %llu bytes %zu saved %llu MB mismatches %llu replay failures %llu",
+             (unsigned long long)back_cache_stats.calls, (unsigned long long)back_cache_stats.hits,
+             (unsigned long long)back_cache_stats.stores, (unsigned long long)back_cache_stats.evictions,
+             back_cache_bytes, (unsigned long long)(back_cache_stats.saved_bytes >> 20),
+             (unsigned long long)back_cache_stats.mismatches,
+             (unsigned long long)back_cache_stats.replay_failures);
+}
+
+static void back_cached_free(back_cached *e)
+{
+    back_cache_bytes -= (size_t)e->in_len + e->out_len + (size_t)e->chunk_count * 8u;
+    free(e->in); free(e->out); free(e->chunks); free(e);
+}
+
+static int back_record_grow(void **p, uint32_t *cap, uint32_t need, uint32_t unit)
+{
+    if (need <= *cap) return 1;
+    uint32_t n = *cap ? *cap : 4096u;
+    while (n < need) { if (n > 0x7FFFFFFFu / 2u) return 0; n *= 2u; }
+    void *q = realloc(*p, (size_t)n * unit);
+    if (!q) return 0;
+    *p = q; *cap = n;
+    return 1;
+}
+#endif
 
 static unsigned back_input(void *opaque, z_const unsigned char **buffer)
 {
     back_callbacks *c = opaque;
+#ifndef HOMM5_LEGACY_UI
+    c->input_called = 1;
+#endif
+    /* inflateBack runs without the machine. The callback cell, VM tables and
+     * void_call_guest all require our thread's registers to be loaded first. */
+    void_blocking_end();
     uint32_t cell = c->stream->token + 4;
     MEM32(cell) = 0;
     const uint32_t args[] = {c->in_desc, cell};
     uint32_t count = void_call_guest(c->input, 2, args, 0), pointer = MEM32(cell);
-    if (count && (!pointer || !void_vm_readable(pointer, count))) { *buffer = NULL; return 0; }
+    if (count && (!pointer || !void_vm_readable(pointer, count))) { pointer = 0; count = 0; }
     *buffer = pointer ? GPTR(pointer) : NULL;
+    void_blocking_begin();
     return count;
 }
 
@@ -94,8 +192,32 @@ static int back_output(void *opaque, unsigned char *buffer, unsigned count)
     back_callbacks *c = opaque;
     uintptr_t offset = (uintptr_t)buffer - (uintptr_t)GPTR(c->stream->window);
     if (offset > c->stream->window_size || count > c->stream->window_size - offset) return 1;
+#ifndef HOMM5_LEGACY_UI
+    if (back_trace > 0) {
+        uint32_t h = c->hash;
+        for (unsigned i = 0; i < count; ++i) h = (h ^ buffer[i]) * 0x01000193u;
+        c->hash = h;
+        c->bytes += count;
+    }
+    if (c->recording) {
+        if (c->rec_len + (uint64_t)count > BACK_CACHE_MAX_OUT ||
+            !back_record_grow((void **)&c->rec, &c->rec_cap, c->rec_len + count, 1u) ||
+            !back_record_grow((void **)&c->chunks, &c->chunk_cap, c->chunk_count * 2u + 2u, 4u)) {
+            c->recording = 0;
+        } else {
+            memcpy(c->rec + c->rec_len, buffer, count);
+            c->rec_len += count;
+            c->chunks[c->chunk_count * 2u] = (uint32_t)offset;
+            c->chunks[c->chunk_count * 2u + 1u] = count;
+            ++c->chunk_count;
+        }
+    }
+#endif
     const uint32_t args[] = {c->out_desc, c->stream->window + (uint32_t)offset, count};
-    return (int)void_call_guest(c->output, 3, args, 0);
+    void_blocking_end();
+    int result = (int)void_call_guest(c->output, 3, args, 0);
+    void_blocking_begin();
+    return result;
 }
 
 static void native_back(void)
@@ -104,20 +226,140 @@ static void native_back(void)
     back_stream *s = back_find(guest);
     if (!s) { original_back(); return; }
     back_callbacks c = {s, MEM32(g_esp + 8), MEM32(g_esp + 12), MEM32(g_esp + 16), MEM32(g_esp + 20)};
+#ifndef HOMM5_LEGACY_UI
+    c.bytes = 0;
+    c.hash = 0x811C9DC5u;
+    if (back_trace < 0) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/zlib_trace", void_data_dir());
+        back_trace = access(path, F_OK) == 0;
+        if (back_trace) void_log("[zlib-trace] on");
+    }
+    struct timespec t0, t1;
+    if (back_trace > 0) clock_gettime(CLOCK_MONOTONIC, &t0);
+#endif
     if (s->busy || !void_vm_writable(guest, 56) || MEM32(guest + 28) != s->token ||
         !void_dispatch_find(c.input) || !void_dispatch_find(c.output) ||
         !void_vm_writable(s->window, s->window_size)) { back_return(Z_STREAM_ERROR); return; }
     uint32_t input = MEM32(guest), count = MEM32(guest + 4);
     if (input && count && !void_vm_readable(input, count)) { back_return(Z_STREAM_ERROR); return; }
+#ifndef HOMM5_LEGACY_UI
+    if (back_cache_mode < 0) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/zlib_cache_off", void_data_dir());
+        if (!access(path, F_OK)) back_cache_mode = 0;
+        else {
+            snprintf(path, sizeof path, "%s/zlib_cache_check", void_data_dir());
+            back_cache_mode = access(path, F_OK) ? 1 : 2;
+        }
+        void_log("[zlib-cache] %s", back_cache_mode == 0 ? "off (zlib_cache_off)" : back_cache_mode == 2 ? "on (check mode)" : "on");
+    }
+    back_cached *hit = NULL;
+    uint64_t key = 0;
+    if (back_cache_mode > 0 && input && count && count <= BACK_CACHE_MAX_IN) {
+        ++back_cache_stats.calls;
+        const uint8_t *in = GPTR(input);
+        key = back_key(in, count);
+        back_cached **link = &back_cache;
+        for (back_cached *e = back_cache; e; link = &e->next, e = e->next) {
+            if (e->key == key && e->in_len == count && e->window_size == s->window_size && !memcmp(e->in, in, count)) {
+                *link = e->next; e->next = back_cache; back_cache = e;   /* most recently used */
+                hit = e;
+                break;
+            }
+        }
+        if (hit && back_cache_mode == 1) {
+            int result = hit->result;
+            uint32_t pos = 0;
+            for (uint32_t i = 0; i < hit->chunk_count; ++i) {
+                const uint32_t off = hit->chunks[2u * i], len = hit->chunks[2u * i + 1u];
+                memcpy(GPTR(s->window + off), hit->out + pos, len);
+                pos += len;
+                const uint32_t args[] = {c.out_desc, s->window + off, len};
+                if (void_call_guest(c.output, 3, args, 0)) {   /* the inflate would have stopped here too */
+                    result = Z_BUF_ERROR;
+                    ++back_cache_stats.replay_failures;
+                    void_log("[zlib-cache] replay: output callback failed at chunk %u/%u", i, hit->chunk_count);
+                    break;
+                }
+            }
+            ++back_cache_stats.hits;
+            back_cache_stats.saved_bytes += hit->out_len;
+            MEM32(guest) = input + hit->consumed;
+            MEM32(guest + 4) = count - hit->consumed;
+            MEM32(guest + 24) = 0;   /* inflateBack clears msg; Z_STREAM_END leaves it NULL */
+            back_cache_log();
+            back_return(result);
+            return;
+        }
+        uint64_t *seen = &back_seen[key & 4095u];
+        if (hit || *seen == key) c.recording = 1;
+        else *seen = key;
+    }
+#endif
     s->native.next_in = input ? GPTR(input) : NULL;
     s->native.avail_in = input ? count : 0;
     s->busy = 1;
+    /* As native deflate, only caller-owned buffers and native zlib state are
+     * accessed while released. busy pins s (including its window/token) until
+     * we reacquire; callbacks temporarily reacquire before any guest work.
+     * Input can arrive entirely via callbacks, so its initial size is no
+     * useful threshold. Keep the existing native registration/fallback policy. */
+    void_blocking_begin();
     int result = inflateBack(&s->native, back_input, &c, back_output, &c);
+    void_blocking_end();
     s->busy = 0;
     /* Only these fields are part of inflateBack's public output contract. */
     MEM32(guest) = s->native.next_in ? (uint32_t)((uintptr_t)s->native.next_in - (uintptr_t)GPTR(0)) : 0;
     MEM32(guest + 4) = s->native.avail_in;
     MEM32(guest + 24) = back_message(s->native.msg);
+#ifndef HOMM5_LEGACY_UI
+    if (back_trace > 0) {
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        void_log("[zlib-trace] t %lld.%03ld us %lld out %llu hash %08X result %d",
+                 (long long)t1.tv_sec, t1.tv_nsec / 1000000L,
+                 (long long)((t1.tv_sec - t0.tv_sec) * 1000000LL + (t1.tv_nsec - t0.tv_nsec) / 1000),
+                 (unsigned long long)c.bytes, c.hash, result);
+    }
+    if (c.recording) {
+        const uint32_t consumed = s->native.next_in ? (uint32_t)(s->native.next_in - (const Bytef *)GPTR(input)) : 0;
+        if (hit) {   /* check mode: the stored replay against this inflate */
+            ++back_cache_stats.hits;
+            if (result != hit->result || consumed != hit->consumed || c.rec_len != hit->out_len ||
+                c.chunk_count != hit->chunk_count || memcmp(c.rec, hit->out, c.rec_len) ||
+                memcmp(c.chunks, hit->chunks, (size_t)c.chunk_count * 8u)) {
+                if (back_cache_stats.mismatches++ < 32)
+                    void_log("[zlib-cache] MISMATCH in %u: result %d/%d consumed %u/%u out %u/%u chunks %u/%u",
+                             count, result, hit->result, consumed, hit->consumed, c.rec_len, hit->out_len,
+                             c.chunk_count, hit->chunk_count);
+            }
+            back_cache_log();
+        } else if (result == Z_STREAM_END && !c.input_called && consumed <= count) {
+            back_cached *e = calloc(1, sizeof *e);
+            uint8_t *in = e ? malloc(count) : NULL;
+            if (e && in) {
+                memcpy(in, GPTR(input), count);
+                e->key = key; e->in_len = count; e->consumed = consumed; e->out_len = c.rec_len;
+                e->chunk_count = c.chunk_count; e->window_size = s->window_size; e->result = result;
+                e->in = in; e->out = c.rec; e->chunks = c.chunks;
+                c.rec = NULL; c.chunks = NULL;
+                e->next = back_cache; back_cache = e;
+                back_cache_bytes += (size_t)count + e->out_len + (size_t)e->chunk_count * 8u;
+                ++back_cache_stats.stores;
+                while (back_cache_bytes > BACK_CACHE_BUDGET && back_cache->next) {
+                    back_cached **tail = &back_cache;
+                    while ((*tail)->next) tail = &(*tail)->next;
+                    back_cached *old = *tail;
+                    *tail = NULL;
+                    back_cached_free(old);
+                    ++back_cache_stats.evictions;
+                }
+            } else { free(e); free(in); }
+        }
+    }
+    free(c.rec);
+    free(c.chunks);
+#endif
     back_return(result);
 }
 

@@ -205,8 +205,15 @@ class UiResolutionTest(unittest.TestCase):
             build_android.call_protocol()
             full = protocol.call_args.kwargs["full"]
             self.assertIn("sub_00A46BC0", build_android.NATIVE_OVERRIDES)
-            self.assertNotIn("sub_00A46BC0", full)
-            self.assertEqual(set(full), set(build_android.NATIVE_OVERRIDES) - {"sub_00A46BC0"})
+            # Overrides whose host replacements honour the lifted register/flag summary
+            # (quad UI; allocator pair in alloc_native.c) must stay out of the full-protocol set.
+            keeping = {"sub_00A46BC0", "sub_008791F0", "sub_00879240"}
+            self.assertEqual(set(build_android.SUMMARY_KEEPING_OVERRIDES), keeping)
+            overrides = set(build_android.edition_native_overrides(build_android.EDITION))
+            for name in keeping:
+                self.assertNotIn(name, full)
+            self.assertLessEqual({"sub_008791F0", "sub_00879240"}, overrides)
+            self.assertEqual(set(full), overrides - keeping)
 
     def test_native_resolution_ui_edges_with_gles(self):
         import ctypes as C

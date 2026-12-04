@@ -29,14 +29,8 @@ class VulkanVersionTests(unittest.TestCase):
                    "index_stamp.h": index_stamp, "readback.h": readback}
         flags = ("/wd4100", "/wd4189", "/wd4505")
         compile_probe("vulkan_versions", harness, headers, extra_flags=flags)
-        # Restore the old NOOVERWRITE fall-through in the actual production body.
-        # The same deferred-read guard must observe its corruption.
-        needle = "(mode == H5R_WRITE_NOOVERWRITE && c->write_serial != V.serial)"
-        self.assertEqual(buffers.count(needle), 1)
-        headers["buffers.h"] = buffers.replace(needle, "0", 1)
-        compile_probe("vulkan_versions_unsafe", harness, headers,
-                      extra_flags=flags + ("/DUNSAFE_NOOVERWRITE",))
-        headers["buffers.h"] = buffers
+        self.assertIn("mode == H5R_WRITE_PLAIN && c->used > V.completed", buffers)
+        self.assertNotIn("H5R_WRITE_NOOVERWRITE && c->write_serial", buffers)
         checked = function(vk, "static void queue_submit(")
         # All submissions (including both Present batches) must use the checked helper.
         self.assertEqual(vk.count("vkQueueSubmit("), 1)

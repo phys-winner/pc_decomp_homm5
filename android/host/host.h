@@ -40,6 +40,8 @@ void void_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 _Noreturn void void_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void void_dump_state(const char *why);
 void void_lift_trap(uint32_t address, const char *instruction);
+int void_in_image(uint32_t address);
+void void_heap_quarantine_report(void);
 extern int void_verbose;
 #define VLOG(...) do { if (void_verbose) void_log(__VA_ARGS__); } while (0)
 
@@ -69,6 +71,8 @@ void void_initial_seed_entropy(uint32_t material);
 int void_vm_claim(uint32_t address, uint32_t size, uint32_t protect);
 uint32_t void_vm_map_file(int fd, uint64_t offset, uint32_t size, int writable, int shared);
 int void_vm_unmap_file(uint32_t address);
+/* Machine-owned entry/exit; src must be caller-owned host bytes until return. */
+uint32_t void_vm_copy_view(const void *src, uint32_t size);
 
 /* Win32 heaps over dlmalloc mspaces in the guest window. */
 uint32_t void_heap_create(uint32_t initial, uint32_t maximum);

@@ -20,7 +20,8 @@
  * circle of the projected points is not enough: the slab's top corners are offset along the
  * light by ~13 units, and that circle changed its size by up to 19% within a turn.
  * The engine's refit flag is replaced by this decision: the static texture is drawn again
- * when the square moves or resizes, when the engine forces a refit (counter
+ * when the camera region changes (even inside the square's slack), when the square moves
+ * or resizes, when the engine forces a refit (counter
  * 0x00F2D3A8, its caller's flag), or when the engine loads deferred textures. Rows, bounds and the engine's
  * hysteresis state are written where the engine writes them, so the caster and receiver
  * constants (0x009B8F60: c24..c27) and the cloud mapping follow unchanged.
@@ -44,6 +45,11 @@ static struct {
 } pass;
 
 static shadow_square square;
+/* Projection hysteresis is not texture validity: the engine gathers casters for the
+ * current clipped camera region, not for every point inside our larger square. */
+static float rendered_points[SHADOW_FIT_POINTS * 3];
+static uint32_t rendered_count;
+static float rendered_rows[8];
 static void_native_mode_cache engine_mode = VOID_NATIVE_MODE_CACHE_INIT;
 
 static int shadow_textures_changed;   /* DDS and fit hooks both hold the guest machine lock */
@@ -66,6 +72,10 @@ void void_shadow_fit_begin(uint32_t fit, uint32_t esp)
         return;
     }
     if (!MEM8(0x00F44E06u)) return;     /* the logarithmic warp mapping keeps the engine's fit */
+    /* A load can recreate the guest projection at the same fit address. Do not let
+     * the host cache hide that reset even when the new camera has identical corners. */
+    if (square.valid && memcmp(rendered_rows, GPTR(0x00FD285Cu), sizeof rendered_rows))
+        square.valid = 0;
     if (!void_vm_readable(esp, 0x20) || !void_vm_writable(fit, 0x84)) return;
     uint32_t light = MEM32(esp + 8);
     if (!void_vm_readable(light, 12)) return;
@@ -117,15 +127,27 @@ void void_shadow_fit_end(void)
     put_float(0x00F2D3B0u, out.v0 + out.side);
     put_row(0x00FD286Cu, out.row_u);
     put_row(0x00FD285Cu, out.row_v);
+    memcpy(rendered_rows, GPTR(0x00FD285Cu), sizeof rendered_rows);
     put_row(fit + 0x40, out.row_u);
     put_row(fit + 0x50, out.row_v);
     put_float(fit + 0x60, out.u0);
     put_float(fit + 0x64, out.u0 + out.side);
     put_float(fit + 0x68, out.v0);
     put_float(fit + 0x6C, out.v0 + out.side);
-    int redraw = out.changed != 0;
+    /* A camera jump can change the caster region without moving the snapped square.
+     * Overwriting the engine's dirty flag with out.changed alone then retains the old
+     * (possibly empty) static atlas until a subsequent scroll crosses the square edge.
+     * Compare the actual world-space corners, so jumps/loads and touch/keyboard motion
+     * share this path. This adds only a bounded compare/copy to the existing fit; it does
+     * not force a resize or another solve. Stationary cameras still reuse the atlas. */
+    size_t point_bytes = (size_t)pass.count * 3 * sizeof(float);
+    int redraw = out.changed != 0 || rendered_count != pass.count ||
+                 memcmp(rendered_points, pass.points, point_bytes) != 0;
+    memcpy(rendered_points, pass.points, point_bytes);
+    rendered_count = pass.count;
     /* The first pass can see opaque placeholders while the foliage DDS data is pending. */
     redraw |= shadow_textures_changed;
+    redraw |= pass.forced;
     shadow_textures_changed = 0;
     MEM8(fit + 0x80) = (uint8_t)redraw;
     /* Menus and combat force a refit every frame and their cameras keep moving: log each new

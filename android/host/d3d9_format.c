@@ -234,6 +234,7 @@ const void *d3d_format_convert(const d3d_format *f, const uint8_t *src, uint32_t
     uint8_t *out = (uint8_t *)malloc(size ? size : 1);
     *owned = out;
     *gl_size = size;
+    if (!out) return NULL;
     switch (conv) {
     case CONV_DXT1: case CONV_DXT3: case CONV_DXT5:
         decode_blocks(conv, src, width, height, pitch, out, 4);

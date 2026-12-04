@@ -79,6 +79,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private static native void nativeTouchMetrics(float xdpi, float ydpi);
     private static native void nativeSafeArea(int width, int height, int left, int top, int right, int bottom);
     private static native void nativeRenderScale(float scale);
+    /** Queue the accepted Turnip suggestion on the guest window thread, including profile save. */
+    private static native void nativeRestoreRenderScale();
     private static native void nativeCameraSensitivity(float value);
     private static native void nativeNewCreatureFramework(boolean enabled);
     private static native void nativeRefreshRates(float[] rates);
@@ -138,6 +140,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private static volatile String language;
     private Object backCallback;
     private boolean firstFrameShown;
+    private float effectiveRenderScale = Float.NaN;
+    private boolean renderScalePromptShown;
     private boolean startupFocusPending;
     private GestureProbe gestureProbe;
     /* Wi-Fi chips drop broadcast and multicast frames to save power unless an
@@ -475,7 +479,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         /* The saved scales seed the game's port variables before it registers them. */
         combatOverlay.setUiScale(savedFloat("ui_scale", 1));
         nativeUiScale(savedFloat("ui_scale", 1));
-        nativeRenderScale(savedFloat("render_scale", 1));
+        // All editions default to full resolution. Old saved values have no user/auto provenance;
+        // preserve them and offer the Turnip correction using the effective native profile value.
+        nativeRenderScale(savedFloat("render_scale", 1.0f));
         nativeCameraSensitivity(savedFloat("camera_sensitivity", 1));
         /* MMH5.5's New Creature Framework patches exist for the 3.1 engine only (android/host/ncf.c). */
         if ("toe".equals(gameEdition())) nativeNewCreatureFramework(optionOn("new_creature_framework"));
@@ -546,6 +552,39 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private float savedFloat(String key, float fallback) {
         try { return preferences.getFloat(key, fallback); }
         catch (ClassCastException ignored) { return fallback; }
+    }
+
+    /** Native settings report the effective profile value, which can override Java's startup seed. */
+    private void renderScaleChanged(float value) {
+        runOnUiThread(() -> {
+            if (currentActivity.get() != this) return;
+            effectiveRenderScale = value;
+            offerRenderScaleRestore();
+        });
+    }
+
+    static boolean shouldOfferRenderScaleRestore(boolean vulkan, int driver, float scale, boolean test) {
+        return vulkan && (driver == 1 || test) && Float.isFinite(scale) && scale > 0 && scale < 1.0f;
+    }
+
+    private void offerRenderScaleRestore() {
+        if (!firstFrameShown || renderScalePromptShown || isFinishing() || isDestroyed()) return;
+        // Debug QA on PanVK/system Vulkan: create /sdcard/HeroesV/turnip-prompt-test
+        // or <edition userdata>/turnip-prompt-test. GLES is always excluded. Remove after testing.
+        boolean test = new File(baseDir(), "turnip-prompt-test").isFile()
+            || new File(new File(baseDir(), Games.userdata(gameEdition())), "turnip-prompt-test").isFile();
+        if (!shouldOfferRenderScaleRestore(nativeBackend == NATIVE_VULKAN,
+                VulkanDrivers.kind(launch != null ? launch.renderer() : null), effectiveRenderScale, test)) return;
+        renderScalePromptShown = true;
+        showStartupDialog(new android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle(text(T_RENDER_SCALE))
+            .setMessage(text(T_TURNIP_SCALE))
+            .setPositiveButton(text(T_RESTORE_SCALE), (dialog, which) -> {
+                preferences.edit().putFloat("render_scale", 1.0f).apply();
+                effectiveRenderScale = 1.0f;
+                nativeRestoreRenderScale();
+            })
+            .setNegativeButton(text(T_KEEP_SCALE), null));
     }
 
     /* Refresh rates of the display's modes at its current resolution. */
@@ -652,6 +691,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 : which == 3 ? "fps_limit" : null;
         if (key == null || which == 3 && (value < 10 || value > 240)) return;
         activity.preferences.edit().putFloat(key, value).apply();
+        if (which == 1) activity.renderScaleChanged(value);
         if (which == 3) activity.runOnUiThread(() -> {
             if (currentActivity.get() != activity || value < 10 || value > 240) return;
             activity.frameRate = value;
@@ -985,6 +1025,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                         startupFocusPending = true;
                         restoreStartupFocus();
                         nativeMenuReady();
+                        offerRenderScaleRestore();
                         if (armyActions != null) armyActions.offerForMouse();
                     }
                 });
@@ -1003,7 +1044,16 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private static final int T_LOADING = 0, T_SWITCH_GAME = 1, T_OPEN_LAUNCHER = 2, T_CANCEL = 3, T_CURRENT_GAME = 4,
-        T_PREPARING = 5, T_FILES_MISSING = 6, T_RUNTIME_MISSING = 7, T_UNSUPPORTED_ORIGINAL = 8, T_LAUNCH_ANYWAY = 9;
+        T_PREPARING = 5, T_FILES_MISSING = 6, T_RUNTIME_MISSING = 7, T_UNSUPPORTED_ORIGINAL = 8, T_LAUNCH_ANYWAY = 9,
+        T_RENDER_SCALE = 10, T_TURNIP_SCALE = 11, T_RESTORE_SCALE = 12, T_KEEP_SCALE = 13;
+    /** Called by the engine's native income row; follows the launcher selection,
+     * including the same Russian default and uk/be grouping as other port words. */
+    public static String resourceIncomeLabel() {
+        if ("de".equals(language)) return "Einkommen pro Tag";
+        if ("pl".equals(language)) return "Dochód dzienny";
+        return russianWords() ? "Доход в день" : "Income per day";
+    }
+
     /** Whether this activity's words (prompts, hints over the game) are Russian: the language the player picked
      *  in the launcher, else the game's own text language, Russian in the supported releases — a player on an
      *  English phone reads Russian menus and should not get English hints over them. */
@@ -1028,6 +1078,11 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         case T_UNSUPPORTED_ORIGINAL: return ru ? "Файл %1$s не соответствует поддерживаемой версии %2$s %3$s. Можно попробовать запустить игру, но стабильность не гарантируется."
             : "File %1$s does not match the supported %2$s %3$s version. You can try launching the game, but stability is not guaranteed.";
         case T_LAUNCH_ANYWAY: return ru ? "Всё равно запустить" : "Launch anyway";
+        case T_RENDER_SCALE: return ru ? "Масштаб рендеринга" : "Render scale";
+        case T_TURNIP_SCALE: return ru ? "Для Mesa Turnip рекомендуется масштаб рендеринга 1.0, чтобы избежать возможных проблем с графикой в бою. Восстановить 1.0?"
+            : "For Mesa Turnip, render scale 1.0 is recommended to avoid possible graphics problems in battle. Restore 1.0?";
+        case T_RESTORE_SCALE: return ru ? "Восстановить 1.0" : "Restore 1.0";
+        case T_KEEP_SCALE: return ru ? "Оставить текущий" : "Keep current";
         default: return "";
         }
     }

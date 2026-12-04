@@ -1,5 +1,5 @@
 /* Single-producer driver command ring. The guest owns all renderer/guest state;
- * only GL/EGL calls execute on the worker. Pointer arguments either live until a
+ * GL/EGL calls and private DXT conversion execute on the worker. Pointer arguments either live until a
  * synchronous reply or are copied into the command. Persistent mapped geometry
  * is populated before Draw returns and protected by the renderer's existing fences.
  * ToE: eglSwapBuffers does not reply. The worker stores the EGL error, and the
@@ -274,6 +274,8 @@ static void h5q_stop(void)
     }
 }
 
+
+#include "h5r_gles_async.h"
 
 typedef struct { EGLDisplay dpy; const EGLint *attrib_list; EGLConfig *configs; EGLint config_size; EGLint *num_config; EGLBoolean result; } h5q_args_eglChooseConfig;
 static void h5q_run_eglChooseConfig(void *data) { h5q_args_eglChooseConfig *p = data; p->result = eglChooseConfig(p->dpy, p->attrib_list, p->configs, p->config_size, p->num_config); }
@@ -630,7 +632,11 @@ static void h5q_glBufferData(GLenum target, GLsizeiptr size, const void *data, G
     p->size = size;
     p->data = data;
     p->usage = usage;
+#ifndef HOMM5_LEGACY_UI
+    h5q_end(p, data != NULL);
+#else
     h5q_end(p, 1);
+#endif
 }
 
 typedef struct { GLenum target; GLintptr offset; GLsizeiptr size; const void *data;  } h5q_args_glBufferSubData;
@@ -851,6 +857,17 @@ static void h5q_glDeleteRenderbuffers(GLsizei n, const GLuint *renderbuffers)
     h5q_end(p, 0);
 }
 
+typedef struct { GLsizei count; const GLuint *samplers;  } h5q_args_glDeleteSamplers;
+static void h5q_run_glDeleteSamplers(void *data) { h5q_args_glDeleteSamplers *p = data; glDeleteSamplers(p->count, p->samplers); }
+static void h5q_glDeleteSamplers(GLsizei count, const GLuint *samplers)
+{
+    if (!h5q_active) { glDeleteSamplers(count, samplers); return; }
+    h5q_args_glDeleteSamplers *p = h5q_begin(h5q_run_glDeleteSamplers, sizeof *p);
+    p->count = count;
+    p->samplers = samplers;
+    h5q_end(p, 1);
+}
+
 typedef struct { GLuint shader;  } h5q_args_glDeleteShader;
 static void h5q_run_glDeleteShader(void *data) { h5q_args_glDeleteShader *p = data; glDeleteShader(p->shader); }
 static void h5q_glDeleteShader(GLuint shader)
@@ -883,6 +900,17 @@ static void h5q_glDeleteTextures(GLsizei n, const GLuint *textures)
     if (extra) memcpy(p + 1, textures, extra);
     p->textures = (const void *)(p + 1);
     h5q_end(p, 0);
+}
+
+typedef struct { GLsizei n; const GLuint *arrays;  } h5q_args_glDeleteVertexArrays;
+static void h5q_run_glDeleteVertexArrays(void *data) { h5q_args_glDeleteVertexArrays *p = data; glDeleteVertexArrays(p->n, p->arrays); }
+static void h5q_glDeleteVertexArrays(GLsizei n, const GLuint *arrays)
+{
+    if (!h5q_active) { glDeleteVertexArrays(n, arrays); return; }
+    h5q_args_glDeleteVertexArrays *p = h5q_begin(h5q_run_glDeleteVertexArrays, sizeof *p);
+    p->n = n;
+    p->arrays = arrays;
+    h5q_end(p, 1);
 }
 
 typedef struct { GLenum func;  } h5q_args_glDepthFunc;
@@ -975,23 +1003,44 @@ static void h5q_glDrawElements(GLenum mode, GLsizei count, GLenum type, const vo
     h5q_end(p, 0);
 }
 
-/* The worker calls the function pointer captured when the draw was queued.
- * A NULL pointer draws nothing. This is not the OpenGL ES 3.2 entry point. */
-typedef struct { h5r_draw_base_fn fn; GLenum mode; GLsizei count; GLenum type; const void *indices; GLint basevertex; } h5q_args_glDrawElementsBaseVertex;
-static h5r_draw_base_fn h5q_draw_base_fn;
-static void h5q_run_glDrawElementsBaseVertex(void *data)
-{
-    h5q_args_glDrawElementsBaseVertex *p = data;
-    if (p->fn) p->fn(p->mode, p->count, p->type, p->indices, p->basevertex);
-}
+typedef struct { GLenum mode; GLsizei count; GLenum type; const void *indices; GLint basevertex;  } h5q_args_glDrawElementsBaseVertex;
+static void h5q_run_glDrawElementsBaseVertex(void *data) { h5q_args_glDrawElementsBaseVertex *p = data; glDrawElementsBaseVertex(p->mode, p->count, p->type, p->indices, p->basevertex); }
 static void h5q_glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint basevertex)
 {
-    h5r_draw_base_fn fn = h5q_draw_base_fn;
-    if (!fn) return;
-    if (!h5q_active) { fn(mode, count, type, indices, basevertex); return; }
+    if (!h5q_active) { glDrawElementsBaseVertex(mode, count, type, indices, basevertex); return; }
     h5q_args_glDrawElementsBaseVertex *p = h5q_begin(h5q_run_glDrawElementsBaseVertex, sizeof *p);
-    p->fn = fn;
     p->mode = mode;
+    p->count = count;
+    p->type = type;
+    p->indices = indices;
+    p->basevertex = basevertex;
+    h5q_end(p, 0);
+}
+
+typedef struct { GLenum mode; GLuint start; GLuint end; GLsizei count; GLenum type; const void *indices;  } h5q_args_glDrawRangeElements;
+static void h5q_run_glDrawRangeElements(void *data) { h5q_args_glDrawRangeElements *p = data; glDrawRangeElements(p->mode, p->start, p->end, p->count, p->type, p->indices); }
+static void h5q_glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices)
+{
+    if (!h5q_active) { glDrawRangeElements(mode, start, end, count, type, indices); return; }
+    h5q_args_glDrawRangeElements *p = h5q_begin(h5q_run_glDrawRangeElements, sizeof *p);
+    p->mode = mode;
+    p->start = start;
+    p->end = end;
+    p->count = count;
+    p->type = type;
+    p->indices = indices;
+    h5q_end(p, 0);
+}
+
+typedef struct { GLenum mode; GLuint start; GLuint end; GLsizei count; GLenum type; const void *indices; GLint basevertex;  } h5q_args_glDrawRangeElementsBaseVertex;
+static void h5q_run_glDrawRangeElementsBaseVertex(void *data) { h5q_args_glDrawRangeElementsBaseVertex *p = data; glDrawRangeElementsBaseVertex(p->mode, p->start, p->end, p->count, p->type, p->indices, p->basevertex); }
+static void h5q_glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices, GLint basevertex)
+{
+    if (!h5q_active) { glDrawRangeElementsBaseVertex(mode, start, end, count, type, indices, basevertex); return; }
+    h5q_args_glDrawRangeElementsBaseVertex *p = h5q_begin(h5q_run_glDrawRangeElementsBaseVertex, sizeof *p);
+    p->mode = mode;
+    p->start = start;
+    p->end = end;
     p->count = count;
     p->type = type;
     p->indices = indices;
@@ -1092,6 +1141,9 @@ static void h5q_run_glGenBuffers(void *data) { h5q_args_glGenBuffers *p = data; 
 static void h5q_glGenBuffers(GLsizei n, GLuint *buffers)
 {
     if (!h5q_active) { glGenBuffers(n, buffers); return; }
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_pool_take(H5Q_POOL_BUFFER, n, buffers)) return;
+#endif
     h5q_args_glGenBuffers *p = h5q_begin(h5q_run_glGenBuffers, sizeof *p);
     p->n = n;
     p->buffers = buffers;
@@ -1103,6 +1155,9 @@ static void h5q_run_glGenFramebuffers(void *data) { h5q_args_glGenFramebuffers *
 static void h5q_glGenFramebuffers(GLsizei n, GLuint *framebuffers)
 {
     if (!h5q_active) { glGenFramebuffers(n, framebuffers); return; }
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_pool_take(H5Q_POOL_FRAMEBUFFER, n, framebuffers)) return;
+#endif
     h5q_args_glGenFramebuffers *p = h5q_begin(h5q_run_glGenFramebuffers, sizeof *p);
     p->n = n;
     p->framebuffers = framebuffers;
@@ -1114,6 +1169,9 @@ static void h5q_run_glGenQueries(void *data) { h5q_args_glGenQueries *p = data; 
 static void h5q_glGenQueries(GLsizei n, GLuint *ids)
 {
     if (!h5q_active) { glGenQueries(n, ids); return; }
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_pool_take(H5Q_POOL_QUERY, n, ids)) return;
+#endif
     h5q_args_glGenQueries *p = h5q_begin(h5q_run_glGenQueries, sizeof *p);
     p->n = n;
     p->ids = ids;
@@ -1125,6 +1183,9 @@ static void h5q_run_glGenRenderbuffers(void *data) { h5q_args_glGenRenderbuffers
 static void h5q_glGenRenderbuffers(GLsizei n, GLuint *renderbuffers)
 {
     if (!h5q_active) { glGenRenderbuffers(n, renderbuffers); return; }
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_pool_take(H5Q_POOL_RENDERBUFFER, n, renderbuffers)) return;
+#endif
     h5q_args_glGenRenderbuffers *p = h5q_begin(h5q_run_glGenRenderbuffers, sizeof *p);
     p->n = n;
     p->renderbuffers = renderbuffers;
@@ -1136,6 +1197,9 @@ static void h5q_run_glGenSamplers(void *data) { h5q_args_glGenSamplers *p = data
 static void h5q_glGenSamplers(GLsizei count, GLuint *samplers)
 {
     if (!h5q_active) { glGenSamplers(count, samplers); return; }
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_pool_take(H5Q_POOL_SAMPLER, count, samplers)) return;
+#endif
     h5q_args_glGenSamplers *p = h5q_begin(h5q_run_glGenSamplers, sizeof *p);
     p->count = count;
     p->samplers = samplers;
@@ -1147,6 +1211,9 @@ static void h5q_run_glGenTextures(void *data) { h5q_args_glGenTextures *p = data
 static void h5q_glGenTextures(GLsizei n, GLuint *textures)
 {
     if (!h5q_active) { glGenTextures(n, textures); return; }
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_pool_take(H5Q_POOL_TEXTURE, n, textures)) return;
+#endif
     h5q_args_glGenTextures *p = h5q_begin(h5q_run_glGenTextures, sizeof *p);
     p->n = n;
     p->textures = textures;
@@ -1158,6 +1225,9 @@ static void h5q_run_glGenVertexArrays(void *data) { h5q_args_glGenVertexArrays *
 static void h5q_glGenVertexArrays(GLsizei n, GLuint *arrays)
 {
     if (!h5q_active) { glGenVertexArrays(n, arrays); return; }
+#ifndef HOMM5_LEGACY_UI
+    if (h5q_pool_take(H5Q_POOL_VAO, n, arrays)) return;
+#endif
     h5q_args_glGenVertexArrays *p = h5q_begin(h5q_run_glGenVertexArrays, sizeof *p);
     p->n = n;
     p->arrays = arrays;
@@ -1203,6 +1273,20 @@ static void h5q_glGetIntegerv(GLenum pname, GLint *data)
     h5q_args_glGetIntegerv *p = h5q_begin(h5q_run_glGetIntegerv, sizeof *p);
     p->pname = pname;
     p->data = data;
+    h5q_end(p, 1);
+}
+
+typedef struct { GLuint program; GLsizei bufSize; GLsizei *length; GLenum *binaryFormat; void *binary;  } h5q_args_glGetProgramBinary;
+static void h5q_run_glGetProgramBinary(void *data) { h5q_args_glGetProgramBinary *p = data; glGetProgramBinary(p->program, p->bufSize, p->length, p->binaryFormat, p->binary); }
+static void h5q_glGetProgramBinary(GLuint program, GLsizei bufSize, GLsizei *length, GLenum *binaryFormat, void *binary)
+{
+    if (!h5q_active) { glGetProgramBinary(program, bufSize, length, binaryFormat, binary); return; }
+    h5q_args_glGetProgramBinary *p = h5q_begin(h5q_run_glGetProgramBinary, sizeof *p);
+    p->program = program;
+    p->bufSize = bufSize;
+    p->length = length;
+    p->binaryFormat = binaryFormat;
+    p->binary = binary;
     h5q_end(p, 1);
 }
 
@@ -1291,18 +1375,6 @@ static const GLubyte * h5q_glGetStringi(GLenum name, GLuint index)
     return p->result;
 }
 
-typedef struct { GLuint program; const GLchar *uniformBlockName; GLuint result; } h5q_args_glGetUniformBlockIndex;
-static void h5q_run_glGetUniformBlockIndex(void *data) { h5q_args_glGetUniformBlockIndex *p = data; p->result = glGetUniformBlockIndex(p->program, p->uniformBlockName); }
-static GLuint h5q_glGetUniformBlockIndex(GLuint program, const GLchar *uniformBlockName)
-{
-    if (!h5q_active) { return glGetUniformBlockIndex(program, uniformBlockName);  }
-    h5q_args_glGetUniformBlockIndex *p = h5q_begin(h5q_run_glGetUniformBlockIndex, sizeof *p);
-    p->program = program;
-    p->uniformBlockName = uniformBlockName;
-    h5q_end(p, 1);
-    return p->result;
-}
-
 typedef struct { GLuint program; const GLchar *name; GLint result; } h5q_args_glGetUniformLocation;
 static void h5q_run_glGetUniformLocation(void *data) { h5q_args_glGetUniformLocation *p = data; p->result = glGetUniformLocation(p->program, p->name); }
 static GLint h5q_glGetUniformLocation(GLuint program, const GLchar *name)
@@ -1373,6 +1445,41 @@ static void h5q_glPolygonOffset(GLfloat factor, GLfloat units)
     h5q_args_glPolygonOffset *p = h5q_begin(h5q_run_glPolygonOffset, sizeof *p);
     p->factor = factor;
     p->units = units;
+    h5q_end(p, 0);
+}
+
+typedef struct { GLuint program; GLenum binaryFormat; const void *binary; GLsizei length;  } h5q_args_glProgramBinary;
+static void h5q_run_glProgramBinary(void *data) { h5q_args_glProgramBinary *p = data; glProgramBinary(p->program, p->binaryFormat, p->binary, p->length); }
+static void h5q_glProgramBinary(GLuint program, GLenum binaryFormat, const void *binary, GLsizei length)
+{
+    if (!h5q_active) { glProgramBinary(program, binaryFormat, binary, length); return; }
+    h5q_args_glProgramBinary *p = h5q_begin(h5q_run_glProgramBinary, sizeof *p);
+    p->program = program;
+    p->binaryFormat = binaryFormat;
+    p->binary = binary;
+    p->length = length;
+    h5q_end(p, 1);
+}
+
+typedef struct { GLuint program; GLenum pname; GLint value;  } h5q_args_glProgramParameteri;
+static void h5q_run_glProgramParameteri(void *data) { h5q_args_glProgramParameteri *p = data; glProgramParameteri(p->program, p->pname, p->value); }
+static void h5q_glProgramParameteri(GLuint program, GLenum pname, GLint value)
+{
+    if (!h5q_active) { glProgramParameteri(program, pname, value); return; }
+    h5q_args_glProgramParameteri *p = h5q_begin(h5q_run_glProgramParameteri, sizeof *p);
+    p->program = program;
+    p->pname = pname;
+    p->value = value;
+    h5q_end(p, 0);
+}
+
+typedef struct { GLenum src;  } h5q_args_glReadBuffer;
+static void h5q_run_glReadBuffer(void *data) { h5q_args_glReadBuffer *p = data; glReadBuffer(p->src); }
+static void h5q_glReadBuffer(GLenum src)
+{
+    if (!h5q_active) { glReadBuffer(src); return; }
+    h5q_args_glReadBuffer *p = h5q_begin(h5q_run_glReadBuffer, sizeof *p);
+    p->src = src;
     h5q_end(p, 0);
 }
 
@@ -1604,30 +1711,6 @@ static void h5q_glUniform2f(GLint location, GLfloat v0, GLfloat v1)
     h5q_end(p, 0);
 }
 
-typedef struct { GLint location; GLint v0; GLint v1;  } h5q_args_glUniform2i;
-static void h5q_run_glUniform2i(void *data) { h5q_args_glUniform2i *p = data; glUniform2i(p->location, p->v0, p->v1); }
-static void h5q_glUniform2i(GLint location, GLint v0, GLint v1)
-{
-    if (!h5q_active) { glUniform2i(location, v0, v1); return; }
-    h5q_args_glUniform2i *p = h5q_begin(h5q_run_glUniform2i, sizeof *p);
-    p->location = location;
-    p->v0 = v0;
-    p->v1 = v1;
-    h5q_end(p, 0);
-}
-
-typedef struct { GLuint program; GLuint uniformBlockIndex; GLuint uniformBlockBinding;  } h5q_args_glUniformBlockBinding;
-static void h5q_run_glUniformBlockBinding(void *data) { h5q_args_glUniformBlockBinding *p = data; glUniformBlockBinding(p->program, p->uniformBlockIndex, p->uniformBlockBinding); }
-static void h5q_glUniformBlockBinding(GLuint program, GLuint uniformBlockIndex, GLuint uniformBlockBinding)
-{
-    if (!h5q_active) { glUniformBlockBinding(program, uniformBlockIndex, uniformBlockBinding); return; }
-    h5q_args_glUniformBlockBinding *p = h5q_begin(h5q_run_glUniformBlockBinding, sizeof *p);
-    p->program = program;
-    p->uniformBlockIndex = uniformBlockIndex;
-    p->uniformBlockBinding = uniformBlockBinding;
-    h5q_end(p, 0);
-}
-
 typedef struct { GLenum target; GLboolean result; } h5q_args_glUnmapBuffer;
 static void h5q_run_glUnmapBuffer(void *data) { h5q_args_glUnmapBuffer *p = data; p->result = glUnmapBuffer(p->target); }
 static GLboolean h5q_glUnmapBuffer(GLenum target)
@@ -1702,7 +1785,11 @@ static void h5q_buffer_storage(h5r_buffer_storage_fn fn, GLenum target, GLsizeip
     p->size = size;
     p->data = data;
     p->flags = flags;
+#ifndef HOMM5_LEGACY_UI
+    h5q_end(p, data != NULL);
+#else
     h5q_end(p, 1);
+#endif
 }
 
 typedef struct { h5r_fb_tex_ms_fn fn; GLenum target; GLenum attachment; GLenum textarget; GLuint texture; GLint level; GLsizei samples;  } h5q_args_h5q_fb_tex_ms;
@@ -1784,6 +1871,62 @@ static int h5q_upload(GLenum target, GLint level, GLint x, GLint y, GLsizei w, G
     h5q_end(p,0);
     return 1;
 }
+/* No image/backend/guest objects cross the queue: only immutable upload facts and
+ * tight DXT block rows. The worker's expanded pixels never return to the producer. */
+typedef struct h5q_dxt {
+    GLenum target, internal;
+    GLint level, x, y;
+    uint32_t w, h, row;
+    int conv, etc2;
+    const uint8_t *borrowed;       /* oversize only: synchronous reply protects lifetime */
+} h5q_dxt;
+static void h5q_run_dxt(void *data)
+{
+    h5q_dxt *p = data;
+    const uint8_t *blocks = p->borrowed ? p->borrowed : (const uint8_t *)(p + 1);
+    d3d_format f = {0};
+    f.conv = p->conv; f.gl_bits = 32;
+    void *rgba = NULL;
+    size_t bytes = 0;
+    const void *pixels = d3d_format_convert(&f, blocks, p->w, p->h, p->row, &rgba, &bytes, 0);
+    uint8_t *encoded = NULL;
+    if (!pixels) goto failed;
+    if (p->etc2) {
+        size_t size = ((size_t)p->w + 3u) / 4u * (((size_t)p->h + 3u) / 4u) * 16u;
+        encoded = (uint8_t *)malloc(size);
+        if (!encoded || !h5r_store_etc2_rgba(pixels, p->w, p->h, p->w * 4u, encoded)) goto failed;
+        glCompressedTexSubImage2D(p->target,p->level,p->x,p->y,p->w,p->h,p->internal,(GLsizei)size,encoded);
+    } else {
+        glTexSubImage2D(p->target,p->level,p->x,p->y,p->w,p->h,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+    }
+    free(encoded);
+    free(rgba);
+    GLenum e = glGetError();
+    static unsigned logged;
+    if (e && logged++ < 24) void_log("[h5r-gl] GL error %04X uploading queued DXT level %d", e, p->level);
+    return;
+failed:
+    free(encoded);
+    free(rgba);
+    void_log("[h5r-gl] queued DXT conversion failed (%ux%u level %d)", p->w, p->h, p->level);
+}
+static int h5q_upload_dxt(GLenum target, GLint level, GLint x, GLint y, uint32_t w, uint32_t h,
+    int conv, int etc2, GLenum internal, const uint8_t *data, uint32_t pitch)
+{
+    if (!h5q_active) return 0;
+    uint32_t row = (uint32_t)(((uint64_t)w + 3u) / 4u * (conv == CONV_DXT1 ? 8u : 16u));
+    uint32_t rows = (uint32_t)(((uint64_t)h + 3u) / 4u);
+    uint64_t bytes = (uint64_t)row * rows;
+    /* A record larger than the ring borrows the caller's blocks until its reply.
+     * Decode still runs on the worker. Include source padding in its pitch then. */
+    int reply = bytes > H5Q_BYTES - 1024u;
+    h5q_dxt *p = h5q_begin(h5q_run_dxt, sizeof *p + (reply ? 0 : (size_t)bytes));
+    *p = (h5q_dxt){target,internal,level,x,y,w,h,reply ? pitch : row,conv,etc2,reply ? data : NULL};
+    for (uint32_t r = 0; !reply && r < rows; ++r)
+        memcpy((uint8_t *)(p + 1) + (size_t)r * row, data + (size_t)r * pitch, row);
+    h5q_end(p, reply);
+    return 1;
+}
 
 
 #define eglChooseConfig h5q_eglChooseConfig
@@ -1832,9 +1975,11 @@ static int h5q_upload(GLenum target, GLint level, GLint x, GLint y, GLsizei w, G
 #define glDeleteProgram h5q_glDeleteProgram
 #define glDeleteQueries h5q_glDeleteQueries
 #define glDeleteRenderbuffers h5q_glDeleteRenderbuffers
+#define glDeleteSamplers h5q_glDeleteSamplers
 #define glDeleteShader h5q_glDeleteShader
 #define glDeleteSync h5q_glDeleteSync
 #define glDeleteTextures h5q_glDeleteTextures
+#define glDeleteVertexArrays h5q_glDeleteVertexArrays
 #define glDepthFunc h5q_glDepthFunc
 #define glDepthMask h5q_glDepthMask
 #define glDepthRangef h5q_glDepthRangef
@@ -1844,6 +1989,8 @@ static int h5q_upload(GLenum target, GLint level, GLint x, GLint y, GLsizei w, G
 #define glDrawBuffers h5q_glDrawBuffers
 #define glDrawElements h5q_glDrawElements
 #define glDrawElementsBaseVertex h5q_glDrawElementsBaseVertex
+#define glDrawRangeElements h5q_glDrawRangeElements
+#define glDrawRangeElementsBaseVertex h5q_glDrawRangeElementsBaseVertex
 #define glEnable h5q_glEnable
 #define glEnableVertexAttribArray h5q_glEnableVertexAttribArray
 #define glEndQuery h5q_glEndQuery
@@ -1863,6 +2010,7 @@ static int h5q_upload(GLenum target, GLint level, GLint x, GLint y, GLsizei w, G
 #define glGetError h5q_glGetError
 #define glGetFloatv h5q_glGetFloatv
 #define glGetIntegerv h5q_glGetIntegerv
+#define glGetProgramBinary h5q_glGetProgramBinary
 #define glGetProgramInfoLog h5q_glGetProgramInfoLog
 #define glGetProgramiv h5q_glGetProgramiv
 #define glGetQueryObjectuiv h5q_glGetQueryObjectuiv
@@ -1870,13 +2018,15 @@ static int h5q_upload(GLenum target, GLint level, GLint x, GLint y, GLsizei w, G
 #define glGetShaderiv h5q_glGetShaderiv
 #define glGetString h5q_glGetString
 #define glGetStringi h5q_glGetStringi
-#define glGetUniformBlockIndex h5q_glGetUniformBlockIndex
 #define glGetUniformLocation h5q_glGetUniformLocation
 #define glInvalidateFramebuffer h5q_glInvalidateFramebuffer
 #define glLinkProgram h5q_glLinkProgram
 #define glMapBufferRange h5q_glMapBufferRange
 #define glPixelStorei h5q_glPixelStorei
 #define glPolygonOffset h5q_glPolygonOffset
+#define glProgramBinary h5q_glProgramBinary
+#define glProgramParameteri h5q_glProgramParameteri
+#define glReadBuffer h5q_glReadBuffer
 #define glReadPixels h5q_glReadPixels
 #define glRenderbufferStorage h5q_glRenderbufferStorage
 #define glSamplerParameterf h5q_glSamplerParameterf
@@ -1894,8 +2044,6 @@ static int h5q_upload(GLenum target, GLint level, GLint x, GLint y, GLsizei w, G
 #define glUniform1f h5q_glUniform1f
 #define glUniform1i h5q_glUniform1i
 #define glUniform2f h5q_glUniform2f
-#define glUniform2i h5q_glUniform2i
-#define glUniformBlockBinding h5q_glUniformBlockBinding
 #define glUnmapBuffer h5q_glUnmapBuffer
 #define glUseProgram h5q_glUseProgram
 #define glVertexAttrib4f h5q_glVertexAttrib4f

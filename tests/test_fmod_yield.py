@@ -205,7 +205,17 @@ def production_fixture(harness=HARNESS):
     fixture=harness.replace("/* ACTUAL_REG_TYPE */",typ)
     fixture=fixture.replace("/* ACTUAL_REG_SAVE_LOAD */",body(core,"void void_regs_save(")+"\n"+body(core,"void void_regs_load("))
     fixture=fixture.replace("/* ACTUAL_MACHINE */","\n".join(body(threads,s) for s in ["static void machine_acquire(","static void machine_release(","static int machine_contended("]))
-    fixture=fixture.replace("/* ACTUAL_BLOCKING_AND_YIELD */","\n".join(body(threads,s) for s in ["void void_blocking_begin(","void void_blocking_end(","static void yield_hook("]))
+    # yield_hook re-arms the optional `lock-stress` debug quantum first. Keep the production code;
+    # without a data directory the flag file is absent, as in a normal run, and the quantum stays 0.
+    # Harnesses shim <stdatomic.h> names themselves, so the cached quantum uses the clang builtins.
+    stress=threads[threads.index("static _Atomic int stress_quantum"):threads.index("static void yield_hook(")]
+    stress=(stress.replace("atomic_load_explicit(","__c11_atomic_load(").replace("atomic_store_explicit(","__c11_atomic_store(")
+                  .replace("memory_order_relaxed","__ATOMIC_RELAXED"))
+    stress=("static const char *void_data_dir(void){return NULL;}\n"
+            "static void void_log(const char *format,...){(void)format;}\n"+stress)
+    fixture=fixture.replace("/* ACTUAL_BLOCKING_AND_YIELD */","\n".join(body(threads,s) for s in ["void void_blocking_begin(","void void_blocking_end("])
+                            +"\nstatic void lock_stress_rearm(void);\n"+body(threads,"static void yield_hook("))
+    edge=edge+"\n"+stress
     fixture=fixture.replace("/* ACTUAL_SLEEP */",body(threads,"static void sleep_ms("))
     return fixture.replace("/* ACTUAL_LOCAL_REG_MACROS */",macros).replace("/* ACTUAL_BACKEDGE_MACRO */",edge)
 

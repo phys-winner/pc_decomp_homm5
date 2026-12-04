@@ -10,6 +10,7 @@
  * read. Everything runs on the thread that calls Direct3D: the backends need
  * no render thread. */
 #include "h5r_internal.h"
+#include "h5r_upload_rect.h"
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
@@ -223,6 +224,130 @@ static uint32_t surface_storage(h5r_surface *s, int *persistent)
 }
 
 /* ------------------------------------------------------------ uploads */
+/* Pending copies belong to the texture, never to a LockRect allocation.
+ * Only inline Mali GLES opts in. Other backends and the submit FIFO retain
+ * their immediate paths. Each texture is linked only while it has dirty levels. */
+typedef struct h5r_pending_upload {
+    struct h5r_pending_upload *next;
+    uint32_t face, level;
+    h5r_upload_rect rows;
+} h5r_pending_upload;
+
+int h5r_upload_coalescing;
+static h5r_texture *upload_textures;
+static size_t upload_staged_bytes;
+
+static void
+texture_upload_rect_now(h5r_texture *t, uint32_t face, uint32_t level,
+    uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *data, uint32_t pitch);
+
+static size_t upload_size(h5r_texture *t, const h5r_pending_upload *p)
+{
+    if (t->img.native) return d3d_native_size(t->img.native, p->rows.rect[2], p->rows.rect[3]);
+    return (size_t)p->rows.pitch * d3d_format_rows(t->fmt, p->rows.rect[3] - p->rows.rect[1]);
+}
+
+static void texture_pending_finish(h5r_texture *t, int flush)
+{
+    if (!t->uploads) return;
+    h5r_texture **link = &upload_textures;
+    while (*link && *link != t) link = &(*link)->upload_next;
+    if (*link) *link = t->upload_next;
+    t->upload_next = NULL;
+    h5r_pending_upload *p = t->uploads;
+    t->uploads = NULL; /* detach before upload, including any backend callbacks */
+    while (p) {
+        h5r_pending_upload *next = p->next;
+        upload_staged_bytes -= upload_size(t, p);
+        uint32_t *r = p->rows.rect;
+        if (flush) texture_upload_rect_now(t, p->face, p->level, r[0], r[1], r[2] - r[0], r[3] - r[1],
+            p->rows.data, p->rows.pitch);
+        free(p->rows.data);
+        free(p);
+        p = next;
+    }
+}
+
+void h5r_texture_flush_uploads(h5r_texture *t) { texture_pending_finish(t, 1); }
+
+/* Called before a backend reads OR writes an image. Writes must follow older
+ * CPU updates too, otherwise a later Present could overwrite a GPU copy/draw. */
+void h5r_image_flush_uploads(h5r_image *img)
+{
+    for (h5r_texture *t = upload_textures; t; t = t->upload_next)
+        if (&t->img == img) { h5r_texture_flush_uploads(t); return; }
+}
+
+void h5r_flush_uploads(void)
+{
+    while (upload_textures) h5r_texture_flush_uploads(upload_textures);
+}
+
+void h5r_discard_uploads(void)
+{
+    while (upload_textures) texture_pending_finish(upload_textures, 0);
+}
+
+static int texture_defer_upload(h5r_texture *t, uint32_t face, uint32_t level, uint32_t x, uint32_t y,
+    uint32_t w, uint32_t h, const uint8_t *data, uint32_t pitch)
+{
+    if (!h5r_upload_coalescing || t->rtype == D3DRTYPE_VOLUMETEXTURE) return 0;
+    uint32_t lw, lh;
+    h5r_level_size(&t->img, level, &lw, &lh, NULL);
+    uint32_t r[4] = { x, y, x + w, y + h };
+    /* Converted ETC2/ASTC slots contain a whole level, not guest-layout rows. */
+    uint32_t native_size = t->img.native ? d3d_native_size(t->img.native, lw, lh) : 0;
+    if (t->img.native && (x || y || w != lw || h != lh ||
+        native_size > d3d_format_pitch(t->fmt, lw) * d3d_format_rows(t->fmt, lh))) return 0;
+    /* Bound staging during loading; huge individual levels keep the old path. */
+    size_t incoming = native_size ? native_size : (size_t)d3d_format_pitch(t->fmt, w) * d3d_format_rows(t->fmt, h);
+    if (incoming > (8u << 20)) { h5r_texture_flush_uploads(t); return 0; }
+    if (upload_staged_bytes + incoming > (32u << 20)) h5r_flush_uploads();
+    h5r_pending_upload *p;
+    for (p = t->uploads; p; p = p->next) if (p->face == face && p->level == level) break;
+    int fresh = !p;
+    if (fresh) {
+        p = (h5r_pending_upload *)calloc(1, sizeof *p);
+        if (!p) { h5r_texture_flush_uploads(t); return 0; }
+        p->face = face; p->level = level;
+    }
+    size_t old_size = fresh ? 0 : upload_size(t, p);
+    int ok;
+    if (t->img.native) {
+        uint8_t *copy = (uint8_t *)malloc(native_size);
+        ok = copy != NULL;
+        if (copy) {
+            memcpy(copy, data, native_size);
+            free(p->rows.data); p->rows.data = copy; p->rows.pitch = pitch;
+            memcpy(p->rows.rect, r, sizeof r);
+        }
+    } else {
+        const uint8_t *full = NULL;
+        uint32_t full_pitch = d3d_format_pitch(t->fmt, lw);
+        uint32_t mem = t->sysmem ? t->sysmem[face * t->levels + level] : 0;
+        /* Only this exact system copy can supply untouched union gaps. A
+         * temporary GPU-only lock may have uninitialised bytes outside its rect. */
+        size_t offset = t->fmt->block_bytes ? (size_t)(y / 4) * pitch + (x / 4) * t->fmt->block_bytes :
+            (size_t)y * pitch + x * (t->fmt->bits / 8);
+        if (mem && data == (const uint8_t *)GPTR(mem) + offset) full = (const uint8_t *)GPTR(mem);
+        ok = h5r_upload_merge(&p->rows, r, t->fmt->block_bytes, t->fmt->bits / 8, data, pitch, full, full_pitch);
+    }
+    if (ok <= 0) {
+        if (fresh) free(p);
+        h5r_texture_flush_uploads(t);
+        /* A gap in temporary partial writes is a real flush boundary. */
+        if (ok < 0) return texture_defer_upload(t, face, level, x, y, w, h, data, pitch);
+        return 0;
+    }
+    upload_staged_bytes += upload_size(t, p) - old_size;
+    if (fresh) {
+        if (!t->uploads) { t->upload_next = upload_textures; upload_textures = t; }
+        p->next = t->uploads; t->uploads = p;
+    }
+    if (level == 0 && t->img.autogen) t->mips_dirty = 1;
+    return 1;
+}
+
 /* The GPU storage of a texture is made again for converted blocks (`native`)
  * or for its D3D format (NULL); its levels' contents are refilled by the
  * caller (the loader locks every level). */
@@ -230,6 +355,8 @@ static void texture_set_storage(h5r_texture *t, const d3d_native_format *native)
 {
     if (t->img.native == native) return;
     if (t->rtype != D3DRTYPE_TEXTURE && t->rtype != D3DRTYPE_CUBETEXTURE) return;
+    texture_pending_finish(t, 0); /* old-format bytes cannot reach replacement storage */
+    t->mips_dirty = 0;
     /* A SYSTEMMEM/SCRATCH texture still owns the format of its block slots.
      * UpdateTexture must carry that format to the GPU copy, as d3d9_resource.c did. */
     if (!t->has_gpu) { t->img.native = native; return; }
@@ -263,7 +390,7 @@ static void volume_upload(h5r_texture *t, uint32_t level, const uint8_t *data, u
     free(joined);
 }
 
-static void texture_upload_rect(h5r_texture *t, uint32_t face, uint32_t level, uint32_t x, uint32_t y, uint32_t w,
+static void texture_upload_rect_now(h5r_texture *t, uint32_t face, uint32_t level, uint32_t x, uint32_t y, uint32_t w,
     uint32_t h, const uint8_t *data, uint32_t pitch)
 {
     if (!t->has_gpu || !w || !h) return;
@@ -285,25 +412,33 @@ static void texture_upload_rect(h5r_texture *t, uint32_t face, uint32_t level, u
         return;
     }
     void *owned = NULL;
-    uint32_t row;
-    const void *rows = gpu_rows(&t->img, data, w, h, pitch, &owned, &row);
-    d->be->image_upload(d, &t->img, face, level, x, y, w, h, 1, rows, row, 0);
+    uint32_t row = h5r_gpu_pitch(&t->img, w);
+    int queued = d->be->try_image_upload_guest &&
+        d->be->try_image_upload_guest(d, &t->img, face, level, x, y, w, h, data, pitch);
+    if (!queued) {
+        const void *rows = gpu_rows(&t->img, data, w, h, pitch, &owned, &row);
+        d->be->image_upload(d, &t->img, face, level, x, y, w, h, 1, rows, row, 0);
+    }
     d->upload_bytes += (uint64_t)row * h;
     d->upload_texture += (uint64_t)row * h;
     free(owned);
     if (level == 0 && t->img.autogen) t->mips_dirty = 1;
 }
 
+static void texture_upload_rect(h5r_texture *t, uint32_t face, uint32_t level, uint32_t x, uint32_t y, uint32_t w,
+    uint32_t h, const uint8_t *data, uint32_t pitch)
+{
+    if (!t->has_gpu || !w || !h) return;
+    if (!texture_defer_upload(t, face, level, x, y, w, h, data, pitch))
+        texture_upload_rect_now(t, face, level, x, y, w, h, data, pitch);
+}
+
 void h5r_surface_upload_rect(h5r_surface *s, uint32_t mem, const uint32_t *rect)
 {
-    uint32_t x0 = rect[0], y0 = rect[1], x1 = rect[2], y1 = rect[3];
     if (!s->fmt) return;
-    if (s->fmt->block_bytes) {
-        x0 &= ~3u; y0 &= ~3u;
-        x1 = (x1 + 3) & ~3u; y1 = (y1 + 3) & ~3u;
-    }
-    if (x1 > s->width) x1 = s->width;
-    if (y1 > s->height) y1 = s->height;
+    uint32_t aligned[4];
+    h5r_upload_bounds(aligned, rect, s->width, s->height, s->fmt->block_bytes != 0);
+    uint32_t x0 = aligned[0], y0 = aligned[1], x1 = aligned[2], y1 = aligned[3];
     if (x1 <= x0 || y1 <= y0) return;
     uint32_t offset = s->fmt->block_bytes ? (y0 / 4) * s->pitch + (x0 / 4) * s->fmt->block_bytes
                                           : y0 * s->pitch + x0 * (s->fmt->bits / 8);
@@ -461,6 +596,7 @@ int h5r_is_texture(uint32_t guest)
 static void texture_destroy(void_com_object *o)
 {
     h5r_texture *t = (h5r_texture *)o;
+    texture_pending_finish(t, 0);
     int n = t->faces * (int)t->levels;
     for (int i = 0; i < n; ++i) {
         if (t->surfaces && t->surfaces[i]) {
@@ -538,6 +674,7 @@ uint32_t h5r_texture_surface(h5r_texture *t, uint32_t face, uint32_t level)
 
 void h5r_texture_generate_mips(h5r_texture *t)
 {
+    h5r_texture_flush_uploads(t);
     if (!t->has_gpu || t->levels < 2 || t->img.native) return;
     t->dev->be->image_mips(t->dev, &t->img);
     t->mips_dirty = 0;

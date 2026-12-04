@@ -199,8 +199,9 @@ int main(void) {
 }
 '''
         # ring_put returns uint32_t; the function-pointer cast in the harness is intentional.
+        # Per-chunk fences cover inline/legacy; worker retirement has its own production probe.
         compile_probe("gles_ring_chunks", harness, {"live.h": live, "bad.h": bad},
-                      extra_flags=("/wd4100", "/wd4189"))
+                      extra_flags=("/wd4100", "/wd4189", "/DHOMM5_LEGACY_UI"))
 
 
 if __name__ == "__main__":

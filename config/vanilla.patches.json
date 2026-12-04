@@ -104,7 +104,8 @@
       "tools/build_android.py",
       "android/app/src/org/homm5/port/StartupArt.java",
       "android/app/src/org/homm5/port/GameShortcuts.java",
-      "android/app/res/values/game_launch.xml"
+      "android/app/res/values/game_launch.xml",
+      "android/app/src/org/homm5/port/launcher/GlesBlackConsumer.java"
     ],
     "telemetry_disabled": [
       "tools/profile_defaults.py",
@@ -150,15 +151,16 @@
       "android/host/radix_native.c",
       "android/host/particle_spawn_native.c",
       "android/host/lua_vm.c",
-      "android/host/lua_vm.h"
+      "android/host/lua_vm.h",
+      "android/host/zlib_native.c"
     ]
   },
   "sources": {
-    "android/app/src/org/homm5/port/GameActivity.java": "37c7139a7a5e74c61022d8b56c91360c29a64eca4a19ffd4c5046dd779a47675",
+    "android/app/src/org/homm5/port/GameActivity.java": "f3fbaf4116e937a22da06bd23b83741185fd42d331aa9c342cb6993b5c537bfd",
     "android/app/src/org/homm5/port/Games.java": "674f3c52841ac69a4ac2a42144a9ddd7f7eeab81b8dacdba4f748143b3526fd8",
-    "android/app/src/org/homm5/port/LauncherHooks.java": "28b9b5f2a6c4a9cb0c4009fad9f231863b92e649bdb1c32f2cc760be5b59f515",
+    "android/app/src/org/homm5/port/LauncherHooks.java": "f7152bf14cf1575e732d1bbfae4bdf58bf0b5bed1107933c94d557c577e5ee0b",
     "android/app/src/org/homm5/port/Textures.java": "42f0f0e08a5e7e66295d2a4e26a16ed4b945d93d47b837e3ad5c7efb118b1130",
-    "android/host/android_main.c": "27723d0cce187f9bbb209c4778802bb45e1b5c0951b3e62dbc8a165fd406d18a",
+    "android/host/android_main.c": "b4d72ef7aa54431f1c5e76ab1b0a34138b7d4066ef45742b01932f362e0c9cc5",
     "android/host/cutscene.c": "da9cfd2e11f58534b57d575f515dc78d0503d94ab73492d4bef522e28aaf571d",
     "android/host/d3d9_device.c": "a213725dddb8d2d92bddc45f33302b2d6ac1a9502a75bff9da6e5db968fc7376",
     "android/host/d3d9_ff.c": "52561fd7fca84b43d1864d424ff278baa0fd043293535f0714ff54522898ae2b",
@@ -167,32 +169,32 @@
     "android/host/d3d9_resource.c": "832b69018ce973141a65ef686d606a4071a5ea7ceca65c1d8e2665eef254d649",
     "android/host/d3d9_shader.c": "6c4ac2bacf5f08cd114f6d86125f78a80430508ec33d642daceeec23cfe58caf",
     "android/host/dsound.c": "182f157f54c50928e3c2e8a5efc7477ec29b3dd9f07b1d1cdfdbdf5b8865976d",
-    "android/host/files.c": "b598f43d04094b6b19290630c99a892dcae7c7363825b930cd25adb338437a37",
+    "android/host/files.c": "c26b15980ebecb89b4778420047ba33c87a1900c2a39943041560ce75c186a89",
     "android/host/fmod_stream.c": "d3af274c8761c4d73eb35f33e65644d5d3d8f5302bb3ed50657ef5a2afe87c27",
     "android/host/network.c": "cca6b010fcbe01175262b2eae2d89dae2413d83879844a23eab9107e8f74c846",
     "android/host/nubi_log.c": "c7e2f9cc9712e0f2f1769eb98bc4bffd45d399630fb3ddc371c5d387d139ef32",
     "android/host/pe.c": "6cb5a776022bf77139ab3905efc0aa89332695bcb0314247f9392b9c06e632fb",
-    "android/host/port_settings.c": "213758412b27c319d918a8bc8f7eb7ef4e33683dfb15ea17b56803b162ce8792",
+    "android/host/port_settings.c": "ad005f38f5a572e26890d659f6ed7eea03753c740cc5980273caa60fb3f35de8",
     "android/host/texture_native.c": "f311ba7000606d4c866afc6660d8a32c933a19de5f2d6b5ac3c9a5a8ddfcd60d",
     "android/host/touch.h": "63ac3aa6d23d35638f7a261379647c055ffb4406c87ea5038e4c54ce60737420",
     "android/host/touch_camera.c": "15d1d383c649103ea24d664504435f61fd5296c2791b91191c979d50b463a3ca",
-    "android/host/touch_engine.c": "77f864fd8ae87c4c239e548f51937c782d09f31d0cab0df4a4b7c2c675cb85f6",
+    "android/host/touch_engine.c": "3e1307804c92b6d0d82382ece82e2fc079cf46f3508c14a66f83a18a69b1da4a",
     "android/host/touch_queue.c": "f2c4a8bace873c00ebf31516f3fe6d89f90861b10783f17e8c51b173dfeeada0",
-    "android/host/touch_render.c": "d4c03de35fe1d4846ca4bcca1f168a239812b3a22d5bb65b764eee371666012e",
-    "android/host/touch_scale.c": "b53d90ff52eb9383ea32f8842df112932ed8daed7c764361a7fc09f3fecb9e96",
+    "android/host/touch_render.c": "b77ff92e0042a29e4002c21f06e9cc10e630d2742adfb9fcbb299b2c1ae30985",
+    "android/host/touch_scale.c": "2e68ba5b382085983211ef2f39d581705ce19c384dc6a6ef8c0f35d81dc37b9d",
     "android/host/user32.c": "0c65db6ca7334687defee103f66a690dfadfc566298396f4aa1a3d9f872d35ec",
-    "android/port.json": "071e452b63e2a804e1b1e14f3505b0ada8e9ebbb5c216b83324f91615f77a6f3",
+    "android/port.json": "7693273056f5b25962511e21c6cef4c81b29451b8f9f4b987f8be671b9ab9a2c",
     "android/runtime/recomp_types.h": "5dc55d24ea3d96c8b6514bca881f90e5953dce83257ee7dd986c73d413f41a05",
     "android/texconv/texconv.cpp": "9eff5666af2b34843f075d2ec4f2a2e09a15bcbdb7ca3cbc858c5d01452ad50a",
     "android/texconv/texconv.h": "50b70f9c328e4e6f4b5a41216358b450a024de6211a25be55e3143e597d40a9f",
     "android/texconv/texconv_jni.cpp": "db8cde76bf5b08b2939d2a944b29f8e7157049ff35dbb8fae678f8cc67e7b0cd",
     "config/editions.json": "d027f842cc9cd9f4024d8de61b1c61930d9453dac85890fb3b759eac1089d304",
-    "tools/build_android.py": "5fc9bb807de1aee963e15034c6fb4b542e59baa8466d1d97198613f1f322f040",
+    "tools/build_android.py": "54a47e1f76d20ae7d73d162c2ba1222f53cf5792b2a0e6e5c75b3f49a5bf6b4d",
     "tools/build_game_apk.py": "bb12c5d1d0075a0e4d684aae6999552e9cc1baad9f8b6d0655e9f89a9eb3ad2d",
     "tools/editions.py": "6e2bfdfad721cfba7f052612eb7d5b5faf40f31e5d3f5c6ffbc4751e8b3b92af",
     "tools/lift_homm5.py": "4df9027a199c145caa065ccc4be9ca65c7bbe23104488cc15fe0d64e076aba62",
     "tools/port_patches.py": "584a86694cc1990013b71245b10552006b7c8a69cd3203f03c62df8f28232a37",
-    "tools/port_ui.py": "3e98e71b2be354d241b291f428382ca1ad635955962bee7af3121a726601713e",
+    "tools/port_ui.py": "32ed9950e1d09d2350cbf469785282b317b64fd8a8658fc57a6865434893b3a8",
     "tools/profile_defaults.py": "f021a2960897b74b338fc294ca762b0c1c42e11b16e14196e203196076b206dc",
     "android/host/fsr1.h": "e47b02b4f76f76eef38b0ba280ca35de005f3c2f90cb8c56d015ce45747f8d1d",
     "android/host/d3d9_filter.h": "278f305e72c88a4765374b21e9cb05da59d8efccb2bd1b777a4d71322d70d23a",
@@ -200,11 +202,11 @@
     "android/host/d3d9_thread.c": "d9f459abec2b83d2b04d2a10ec8ad5cec95044ccfcbcf04e0f2f4bf184cc696b",
     "android/host/d3d9_thread.inc": "e8f3702d739a2d7b46edb96143ce8ddb896fa8c930c917fd4fbbb9f1a0ded673",
     "android/host/d3d9_thread_check.inc": "c21e26b871761849c510caa129fe61e3ca9c0e13cb39ba9f3c090c011fac1f4f",
-    "android/host/threads.c": "0758ce26bd800ae89c08becb8a851032d39a044f3ec834940ddc8fc3ad2a7350",
+    "android/host/threads.c": "a037b0be302c943755684ca94e4251d2efc92b0838ef3c3377143f94d7d11842",
     "android/app/src/org/homm5/port/Assets.java": "e36aee3a0b758cabef821db480cffac365e71c8c0bbbaf7dca3a3f673d66accd",
     "android/app/src/org/homm5/port/NativeLibrary.java": "3e9dd1afbc8a6d3c9ed148fef9dc3051c6e111710a9c0765bf92519bd6fed03f",
     "android/host/kernel32.c": "47bc5fcb96205a4549bd98f37251243fa1c6db1f542599338df891746718711e",
-    "android/host/memory.c": "0003b4870dd543b1fefd9aef93e678e23b0e2f0778c1c7671375e804170f2c08",
+    "android/host/memory.c": "0403ed93da3687cde58c4935fa38b390597c49e7fb4bec7a797e77e9fd112ae1",
     "android/host/script.c": "4bf060b0c1a31878f812070728f358bb5e7a54442ed01ab3d564902d2e3ceb6f",
     "android/host/fastpool.c": "2406903f9c468b23becedb298fd9ef81757e2f08fe262b33e947b32904c8f167",
     "android/host/scene_native.c": "2e811388507c024e40ad3fb8a407edcb10c0042321be25714ec721e5a5bb78d6",
@@ -219,7 +221,7 @@
     "android/host/object_refs_native.c": "029d622b4ba4dfdeca8826daa5ab8299388bd28aaeceb78cb53607cee262a52a",
     "android/host/native_mode.h": "5662d68a0ff1dd75b51b3deff32a0b02d4d7f31483a87cb7253658217e0f0ecf",
     "android/host/rpc.c": "785b4a59f0d4d0f6251ec1832b50171ae7ee053ac8c466b2ccc4d0c2b61395ee",
-    "android/host/host.h": "e1b0ee86160259397c67c7d24d25b77757b483e028760e41e86b60c57550bbed",
+    "android/host/host.h": "ed7e0bfdfaf3c0f6d026d8fab51d16352706a45680fa02236c694bc18ad5c0f0",
     "android/host/main.c": "318e5f8aca1be956f9aa89e8eda48aaf41b2995adc3efd249c0f1bc05d60c8f3",
     "android/app/src/org/homm5/port/CombatOverlay.java": "c59f856bc9407c01452cf794d0e8432aa967a400c77c796add9728c4f94161bd",
     "android/host/d3d9_combat_route.inc": "1783ad3a79f008662dc85b91e1c1fb4bde443fa08f5bbc09e132dc7d5d50d508",
@@ -227,8 +229,8 @@
     "android/host/touch_combat.c": "f3ebf2ea51b11bf98b70fe6a763102ff755b12f78293601ef8641ab137957271",
     "android/host/touch_combat_query.inc": "b13021778d29a90f463688a60af4853d89ec6fdbc4a50d7dae130de20b9edba1",
     "android/host/touch_combat_path.inc": "36d0ae43943f604cfb0ace7c27c64de0e93b6963062874837449ed59e366cd60",
-    "android/host/shadow_fit.c": "01d136bbdb4b8d1547ce3883723451b5b4070035932eac7c49896dbb0742e27c",
-    "android/host/shadow_fit.h": "4824c242003a1419d93fed359b0e4c4712e3f4d3940870805c001b50b8831c92",
+    "android/host/shadow_fit.c": "57afdecadd3c9f2cc14648bc011e64b6dd6b189b78d8c9986113deb425a719f4",
+    "android/host/shadow_fit.h": "a1e713de0a5c273d64d490f63badd12b95e7c3da5859958dad83ce05d2916b7e",
     "android/host/shader_semantics.c": "8998adb75c12ee1f767a47e0cbe82f36037e2621738bae53715acfad72623ff3",
     "android/host/vertex_native.c": "7f42871ace63e4b9928f2b28498ec1de061e7c6e2321e92df3b1ec80682434f3",
     "android/host/lod_models.c": "fb0b46c98d7b65543fd38ea556519c2f0114c7eac4a805d1423bdef7a307d2f6",
@@ -243,7 +245,7 @@
     "android/app/src/org/homm5/port/GameShortcuts.java": "86503a3d19f4f1b1bfb5a2d572dd5e9155fc77e89e092272e6bccc31ada36d17",
     "android/app/src/org/homm5/port/ArmyActions.java": "25b51383963a4751a383b3f94ebf8be30529a5fe56e20dad77453df40be248e1",
     "android/app/res/values/game_launch.xml": "d9e1445aed93e3411dc05e34e19f1ec5e71e798c0f44f18998e7fafa196d9186",
-    "android/host/main_menu.c": "81f1cf3fd55e50314540e0c50983fc3b6de55a5530564d09e0d3136206d01b3c",
+    "android/host/main_menu.c": "9ce05e2039ed47ad133af1c3a426cf500799f9bc11886bfab70dbe51a3bf0001",
     "android/host/granny_native.c": "778db6335aae1a82116e9d48befcc3529b36a19d036fc72715a0007134748fde",
     "android/host/granny_samplers.inc": "e4abe4b91a6234a696315334622c0557c5b5aff061e0aeee664c5abc27ffb2b5",
     "android/host/worldpose_native.c": "abca717354ba6c5370d3781a8bff74fa5eb7b1461e8a43f8ed5a9cde62f066fb",
@@ -258,9 +260,11 @@
     "android/host/port_adpf.h": "fdd6218fbba847046fbe6909adf2478e082d0fc48593784985dee7fd01945a69",
     "android/host/audio_native.c": "af1a5a4c4ac82c7a07379a70e8926acb366c32e28b957a2da13eca66a176ca05",
     "android/app/src/org/homm5/port/StylusInput.java": "6fc36ba72107b9c76e7370cd6f6a17d4517f87affd343edd155f0961694ad38c",
-    "android/host/lua_vm.c": "8bee8e8aa2d4df2e88c5d9b5887418413d7b2f4397ad0bd1ef49db7b061d1f10",
+    "android/host/lua_vm.c": "555f4286481014c59d3e07b9a03fa34259f108ecdc9effd58617fb7fa8d25ca0",
     "android/host/lua_vm.h": "3223d4f7eecd32b04fa2791f5ee8986a5b2c7e808aec3058a3970e1235052078",
-    "android/app/src/org/homm5/port/ResourcePanel.java": "3a92c620c4502ead3a164f422ba75aa0d9b627e81a65034e83f8cf4c966e329e"
+    "android/app/src/org/homm5/port/ResourcePanel.java": "bafb7e5c64f572fc6bfb94f45e69b9fc3cdde82fc0c96ece91fdfc6d79f5f4b4",
+    "android/app/src/org/homm5/port/launcher/GlesBlackConsumer.java": "70858a18ba78b7ee6a1ec8ce766f81e8042cdbd3c4b5a8419db3506bcb93329e",
+    "android/host/zlib_native.c": "65a88e12d432f2998924e4170ae13566ba2f2d57834b7372be1d45cdcd92530d"
   },
   "addresses": {
     "00CF8D80": "00BE3F50",
@@ -713,7 +717,21 @@
     "004C8CB0": "004A8980",
     "00671FA0": "00635400",
     "00E2F7D8": "00E0D950",
-    "009D0A60": "0091B780"
+    "009D0A60": "0091B780",
+    "00B29560": "00411030",
+    "00A769D0": "009A9070",
+    "00BF6B70": "00A9C810",
+    "009B0F60": "008CD330",
+    "00B8DBC0": "009B6020",
+    "00F2DAA0": "00F0EE3C",
+    "00C6DCB0": "00994290",
+    "0103FFE4": "010B5868",
+    "00401AB0": "00436990",
+    "007C3CE0": "00757DA0",
+    "005A1A50": "005701C0",
+    "00427190": "00B5EBA0",
+    "0058D5C0": "0055D0F0",
+    "00CD2460": "004718F0"
   },
   "reference_addresses": {
     "android/host/lod_models.c": [
@@ -1013,7 +1031,14 @@
       "0103FF38",
       "00671FA0",
       "00E2F7D8",
-      "009D0A60"
+      "009D0A60",
+      "00B29560",
+      "00A769D0",
+      "00BF6B70",
+      "009B0F60",
+      "00B8DBC0",
+      "00F2DAA0",
+      "00A50560"
     ],
     "android/host/touch_render.c": [
       "008385A0",
@@ -1334,6 +1359,22 @@
       "00F745CC",
       "00FD3AFC",
       "01025CF8"
+    ],
+    "android/host/town_preload.c": [
+      "00C6DCB0",
+      "0103FFE4",
+      "00401AB0",
+      "007C3CE0",
+      "00879240",
+      "005A1A50",
+      "00427190",
+      "00FE719C",
+      "00D119FC",
+      "00F272C0",
+      "00F323A8",
+      "00E230E4",
+      "0058D5C0",
+      "00CD2460"
     ]
   },
   "layout_patches": {
@@ -1611,7 +1652,7 @@
       {
         "old": "screen + 0xA0",
         "new": "screen + 0x98",
-        "count": 14
+        "count": 18
       },
       {
         "old": "    uint32_t method = object_method(gesture.root, 0x70);\n",
@@ -1727,6 +1768,21 @@
         "old": "memcpy(stock, GPTR(self + 0x3E4), sizeof(int32_t) * 7);",
         "new": "memcpy(stock, GPTR(self + 0x3AC), sizeof(int32_t) * 7);",
         "count": 1
+      },
+      {
+        "old": "income_row.screen + 0x5F4",
+        "new": "income_row.screen + 0x56C",
+        "count": 1
+      },
+      {
+        "old": "object_method(owner, 0x8C)",
+        "new": "object_method(owner, 0x84)",
+        "count": 1
+      },
+      {
+        "old": "static const unsigned income_preview_offsets[] = {0, 0, 0, 0};",
+        "new": "static const unsigned income_preview_offsets[] = {0x10, 0x34, 0x214, 0x218};",
+        "count": 1
       }
     ],
     "android/host/touch_camera.c": [
@@ -1750,7 +1806,7 @@
       {
         "old": "screen + 0xA0",
         "new": "screen + 0x98",
-        "count": 3
+        "count": 4
       }
     ],
     "android/host/touch_render.c": [
@@ -2529,6 +2585,12 @@
       "function": "sub_00B033D0",
       "old": "    RECOMP_CALL(sub_009B62E0); /* 0x00B034A9: call 0x9b62e0 */",
       "new": "    MEM32(esi + 0x11C) = sse_u32(*(float*)&MEM32(0xF07D54) / *(float*)&MEM32(0xF07D4C));\n    MEM32(esi + 0x120) = sse_u32(*(float*)&MEM32(0xF07D58) / *(float*)&MEM32(0xF07D50));\n    RECOMP_CALL(sub_009B62E0); /* 0x00B034A9: call 0x9b62e0 */"
+    },
+    {
+      "module": "game",
+      "function": "sub_0073F900",
+      "old": "    RECOMP_CALL(sub_00AA01B0); /* 0x0073FA10: call 0xaa01b0 */",
+      "new": "    { extern void void_touch_dimming_rect(uint32_t); void_touch_dimming_rect(MEM32(esp)); }\n    RECOMP_CALL(sub_00AA01B0); /* 0x0073FA10: call 0xaa01b0 */"
     }
   ],
   "pending_features": [],

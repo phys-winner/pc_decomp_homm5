@@ -124,8 +124,8 @@ int main(void) {
         harness = r'''#include <assert.h>
 #include "submit_policy.h"
 int main(void) {
-    /* ToE: no override means the worker on every GPU. */
-    assert(gles_submit_enabled(0, -1));
+    /* The GPU policy supplies the automatic bit; explicit overrides always win. */
+    assert(!gles_submit_enabled(0, -1));
     assert(gles_submit_enabled(1, -1));
     assert(gles_submit_enabled(0, 1));
     assert(gles_submit_enabled(1, 1));
@@ -135,7 +135,7 @@ int main(void) {
 }
 '''
         compile_probe('gles-submit-policy', harness, {'submit_policy.h': policy})
-        # Legacy builds share the ToE default since 2026-11-29: same asserts with HOMM5_LEGACY_UI.
+        # Both legacy editions share the override precedence.
         legacy = harness
         compile_probe('gles-submit-policy-legacy', legacy, {'submit_policy.h': policy}, extra_flags=('/DHOMM5_LEGACY_UI',))
 
@@ -172,6 +172,8 @@ static int configure(void) {
     return submit_override;
 }
 int main(void) {
+    option = "auto"; assert(configure() == -1 && !strcmp(decision, "default"));
+    option = NULL; assert(configure() == -1 && !strcmp(decision, "default"));
     option = "0"; assert(configure() == 0 && !strcmp(decision, "launcher option=0"));
     option = "false"; assert(configure() == 0 && !strcmp(decision, "launcher option=0"));
     option = "1"; assert(configure() == 1 && !strcmp(decision, "launcher option=1"));

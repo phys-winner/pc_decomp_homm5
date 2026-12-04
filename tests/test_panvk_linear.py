@@ -28,8 +28,10 @@ class PanvkLinearTest(unittest.TestCase):
     @unittest.skipUnless(LAUNCHER is not None, "the shared launcher base is required")
     def test_launcher_exports_declared_options_before_native_start(self):
         launch = (LAUNCHER / "android/src/port/launcher/Launch.java").read_text(encoding="utf-8")
-        self.assertIn('for (Spec.Option o : spec.options(distribution.id))\n'
-                      '            set("PORT_OPTION_" + o.key.toUpperCase(Locale.ROOT), option(o.key));', launch)
+        loop = launch[launch.index("for (Spec.Option o : spec.options(distribution.id)) {"):]
+        loop = loop[:loop.index("\n        }\n")]
+        self.assertIn('String key = o.key.toUpperCase(Locale.ROOT);', loop)
+        self.assertIn('set("PORT_OPTION_" + key, option(o.key));', loop)
         attach = launch[launch.index("public static Launch attach("):]
         self.assertLess(attach.index("launch.environment();"), attach.index("return launch;"))
         activity = (ROOT / "android/app/src/org/homm5/port/GameActivity.java").read_text(encoding="utf-8")
@@ -47,8 +49,15 @@ class PanvkLinearTest(unittest.TestCase):
         self.assertIn('LOGVKL("PanVK linear window buffers: %s", wanted ? "on" : "off");', branch)
         self.assertLess(loader.index(setting), loader.index("return port_open_vulkan_driver("))
         self.assertEqual(loader.count('setenv("MESA_GRALLOC_LINEAR"'), 1)
-        for obsolete in ("begonia", "ro.product.device", "__system_property_get", "HOMM5_LEGACY_UI"):
+        # The PanVK choice never depends on device properties. The only property the loader reads is
+        # the Turnip branch's own debug override (debug.homm5.vk_sysmem), not a device name.
+        self.assertNotIn("__system_property_get", branch)
+        for obsolete in ("begonia", "ro.product.device", "HOMM5_LEGACY_UI"):
             self.assertNotIn(obsolete, loader)
+        import re
+        reads = re.findall(r'__system_property_get\("([^"]*)"', loader)
+        self.assertEqual(loader.count("__system_property_get"), len(reads))
+        self.assertTrue(all(name.startswith("debug.homm5.") for name in reads), reads)
 
 
 if __name__ == "__main__":

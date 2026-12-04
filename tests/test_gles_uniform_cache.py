@@ -405,7 +405,8 @@ class GlesUniformCacheTest(unittest.TestCase):
         ):
             (scratch / (name + ".c")).write_text(harness, encoding="utf-8")
             (scratch / (name + "-ring.h")).write_text(ring + body, encoding="utf-8")
-            compile_probe(name, harness, {"ring.h": ring + body}, extra_flags=flags)
+            # Keep the inline fence path here; the worker's frame watermark has a separate probe.
+            compile_probe(name, harness, {"ring.h": ring + body}, extra_flags=flags + ("/DHOMM5_LEGACY_UI",))
             result = (ROOT / "build" / "tests" / name / "probe.exe")
             self.assertTrue(result.is_file())
             # compile_probe already executed the probe. Re-run to capture the RESULT line.

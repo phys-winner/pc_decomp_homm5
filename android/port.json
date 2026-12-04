@@ -126,10 +126,10 @@
   "renderers": {
     "default": "gles",
     "modes": [
-      {"id": "gles", "kind": "gles", "gles": "3.0", "title": "OpenGL ES",
+      {"id": "gles", "kind": "gles", "gles": "3.2", "title": "OpenGL ES",
        "textureCache": "read",
-       "description": {"en": "OpenGL ES 3.0 or newer: the port's native renderer draws Direct3D 9 directly on OpenGL ES with the shaders translated when the port was built. DXT textures go to the driver as they are when it has S3TC; otherwise the converted textures are read, or DXT is decoded on the CPU.",
-                       "ru": "OpenGL ES 3.0 и новее: нативный рендерер порта рисует Direct3D 9 напрямую на OpenGL ES, шейдеры переведены при сборке порта. DXT-текстуры передаются драйверу как есть, если он умеет S3TC; иначе читаются сконвертированные текстуры либо DXT декодируется на процессоре."}},
+       "description": {"en": "OpenGL ES 3.2, works everywhere: the port's native renderer draws Direct3D 9 directly on OpenGL ES with the shaders translated when the port was built. DXT textures go to the driver as they are when it has S3TC; otherwise the converted textures are read, or DXT is decoded on the CPU.",
+                       "ru": "OpenGL ES 3.2, работает везде: нативный рендерер порта рисует Direct3D 9 напрямую на OpenGL ES, шейдеры переведены при сборке порта. DXT-текстуры передаются драйверу как есть, если он умеет S3TC; иначе читаются сконвертированные текстуры либо DXT декодируется на процессоре."}},
       {"id": "vulkan", "kind": "vulkan", "title": "Vulkan", "vulkan": "1.1", "probe": "version", "textureCache": "read",
        "vulkanRequires": ["androidSurface", "swapchain", "graphicsQueue"],
        "description": {"en": "The port's native Vulkan renderer on the system driver: Direct3D 9 drawn directly on Vulkan 1.1 or newer with the shaders translated when the port was built. DXT textures go to the driver as they are when it has BC1-3; otherwise the converted textures are read, or DXT is decoded on the CPU. If Vulkan cannot start, the game stops and the launcher offers another renderer.",
@@ -182,8 +182,8 @@
     },
     {
       "key": "gles_submit_thread",
-      "type": "bool",
-      "default": "1",
+      "type": "choice",
+      "default": "auto",
       "title": {
         "en": "OpenGL ES render thread",
         "ru": "Поток отрисовки OpenGL ES",
@@ -195,15 +195,56 @@
         "cs": "Vlákno vykreslování OpenGL ES"
       },
       "hint": {
-        "en": "Sends OpenGL ES commands from a separate thread so the game and the driver work in parallel (faster on most devices). Turn off if the picture stutters or the game becomes unstable. Applies at the next game start.",
-        "ru": "Отправляет команды OpenGL ES из отдельного потока, чтобы игра и драйвер работали параллельно (быстрее на большинстве устройств). Выключите, если изображение подёргивается или игра становится нестабильной. Применяется при следующем запуске игры.",
-        "de": "Sendet OpenGL-ES-Befehle aus einem eigenen Thread, damit Spiel und Treiber parallel arbeiten (auf den meisten Geräten schneller). Ausschalten, wenn das Bild ruckelt oder das Spiel instabil wird. Gilt ab dem nächsten Spielstart.",
-        "pl": "Wysyła polecenia OpenGL ES z osobnego wątku, aby gra i sterownik działały równolegle (szybciej na większości urządzeń). Wyłącz, jeśli obraz zacina się albo gra staje się niestabilna. Działa od następnego uruchomienia gry.",
-        "fr": "Envoie les commandes OpenGL ES depuis un fil séparé pour que le jeu et le pilote travaillent en parallèle (plus rapide sur la plupart des appareils). Désactivez si l'image saccade ou si le jeu devient instable. S'applique au prochain démarrage du jeu.",
-        "it": "Invia i comandi OpenGL ES da un thread separato così il gioco e il driver lavorano in parallelo (più veloce sulla maggior parte dei dispositivi). Disattiva se l'immagine scatta o il gioco diventa instabile. Si applica al prossimo avvio del gioco.",
-        "es": "Envía los comandos OpenGL ES desde un hilo aparte para que el juego y el controlador trabajen en paralelo (más rápido en la mayoría de los dispositivos). Desactívalo si la imagen se entrecorta o el juego se vuelve inestable. Se aplica en el siguiente inicio del juego.",
-        "cs": "Posílá příkazy OpenGL ES ze samostatného vlákna, aby hra a ovladač pracovaly souběžně (rychlejší na většině zařízení). Vypněte, pokud se obraz seká nebo se hra stane nestabilní. Platí od příštího spuštění hry."
-      }
+        "en": "Auto: on for Adreno GPUs, off for Mali and others. Applies at the next game start.",
+        "ru": "Авто: включено для GPU Adreno, выключено для Mali и остальных. Применяется при следующем запуске игры.",
+        "de": "Automatisch: für Adreno-GPUs ein, für Mali und andere aus. Gilt ab dem nächsten Spielstart.",
+        "pl": "Auto: włączony dla GPU Adreno, wyłączony dla Mali i innych. Działa od następnego uruchomienia gry.",
+        "fr": "Auto : activé pour les GPU Adreno, désactivé pour Mali et les autres. S’applique au prochain démarrage du jeu.",
+        "it": "Auto: attivo per le GPU Adreno, disattivo per Mali e le altre. Si applica al prossimo avvio del gioco.",
+        "es": "Auto: activado para las GPU Adreno, desactivado para Mali y otras. Se aplica en el siguiente inicio del juego.",
+        "cs": "Automaticky: zapnuto pro GPU Adreno, vypnuto pro Mali a ostatní. Platí od příštího spuštění hry."
+      },
+      "choices": [
+        {
+          "value": "auto",
+          "title": {
+            "en": "Auto (Adreno only)",
+            "ru": "Авто (только Adreno)",
+            "de": "Automatisch (nur Adreno)",
+            "pl": "Auto (tylko Adreno)",
+            "fr": "Auto (Adreno uniquement)",
+            "it": "Auto (solo Adreno)",
+            "es": "Auto (solo Adreno)",
+            "cs": "Automaticky (pouze Adreno)"
+          }
+        },
+        {
+          "value": "1",
+          "title": {
+            "en": "On",
+            "ru": "Вкл.",
+            "de": "Ein",
+            "pl": "Wł.",
+            "fr": "Activé",
+            "it": "Attivo",
+            "es": "Activado",
+            "cs": "Zapnuto"
+          }
+        },
+        {
+          "value": "0",
+          "title": {
+            "en": "Off",
+            "ru": "Выкл.",
+            "de": "Aus",
+            "pl": "Wył.",
+            "fr": "Désactivé",
+            "it": "Disattivo",
+            "es": "Desactivado",
+            "cs": "Vypnuto"
+          }
+        }
+      ]
     },
     {"key": "main_menu_3d", "type": "bool", "default": "1",
      "title": {"en": "3D main menu", "ru": "Трёхмерное главное меню"},

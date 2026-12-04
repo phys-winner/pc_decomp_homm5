@@ -8,13 +8,14 @@ native scrollers bound to the port's variables (android/host/port_settings.c):
 
 and makes the tooltip delay's "Standard" value instant. Texts are UTF-16
 files beside the game's own (UI/Consts/GameOptions/Port*). The archive is
-a .pak in the overlay's data folder: H5 loads every data/*.pak, later names
-taking precedence.
+a .pak in the overlay's data folder. H5 resolves duplicate resources by ZIP
+entry date; copied income windows barely outrank the originals so newer mods win.
 """
 import hashlib
 import json
 import math
 from contextlib import ExitStack
+from datetime import datetime, timedelta
 from pathlib import Path
 import re
 import struct
@@ -932,6 +933,173 @@ def scenario_selection(game_dir, edition="toe"):
         ("UI/PortChoiceSelection.(WindowSimpleShared).xdb", shared))}
 
 
+def income_frame_dds():
+    """32px straight-alpha BGRA frame; 8x8 coverage samples smooth both radii."""
+    def inside(x, y, inset, radius):
+        cx = min(max(x, inset + radius), 32 - inset - radius)
+        cy = min(max(y, inset + radius), 32 - inset - radius)
+        return (x - cx) ** 2 + (y - cy) ** 2 <= radius ** 2
+
+    pixels = bytearray()
+    for y in range(32):
+        for x in range(32):
+            outer = inner = 0
+            for sy in range(8):
+                for sx in range(8):
+                    px, py = x + (sx + .5) / 8, y + (sy + .5) / 8
+                    outer += inside(px, py, 0, 6)
+                    inner += inside(px, py, 2, 4)
+            alpha = (outer - inner) * 255 + inner * 242
+            for border, fill in ((0x71, 0x15), (0xB7, 0x1C), (0xD8, 0x22)):
+                pixels.append(round(((outer - inner) * 255 * border + inner * 242 * fill) / alpha) if alpha else 0)
+            pixels.append(round(alpha / 64))
+    header = [124, 0x100F, 32, 32, 128, 0, 1] + [0] * 11
+    header += [32, 0x41, 0, 32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000]
+    header += [0x1000, 0, 0, 0, 0]
+    return b"DDS " + struct.pack("<31I", *header) + pixels
+
+
+def copied_window_date(date_time):
+    """One DOS timestamp tick newer than the original, including date rollover."""
+    return (datetime(*date_time) + timedelta(seconds=2)).timetuple()[:6]
+
+
+def daily_income(game_dir, edition="toe", members=None, entry_dates=None):
+    """Predeclare a root sibling for every resource-bar consumer, including town.
+
+    Host SetPlacement follows the live cells; these coordinates are only defaults.
+    Compose with previous overrides so this cannot discard widescreen/launcher edits.
+    """
+    members = members or {}
+    out = {}
+
+    def load(name):
+        node = ET.fromstring(members.get(name) or source_resource(game_dir, name, edition)[0])
+        node.attrib.pop("ObjectRecordID", None)
+        return node
+
+    def put(name, node):
+        out[name] = ET.tostring(node, encoding="utf-8", xml_declaration=True)
+
+    def geometry(node, x, y, width, height):
+        for field, values in (("Position", (x, y)), ("Size", (width, height))):
+            for axis, value in zip(("x", "y"), values):
+                node.find(f"Placement/{field}/First/{axis}").text = str(value)
+            node.find(f"Placement/{field}/Second").text = "true"
+        for axis in ("HorAllign", "VerAllign"):
+            node.find(f"Placement/{axis}/First").text = "EPA_LOW_END"
+            node.find(f"Placement/{axis}/Second").text = "true"
+
+    base = "UI/HavenTraining/ArmyHolder/Creature/Selection"
+    window = load(base + ".(WindowSimple).xdb")
+    shared = load(base + ".(WindowSimpleShared).xdb")
+    window.find("Name").text = "PortDailyIncome"
+    window.find("Visible").text = "false"
+    window.find("Priority").text = "100"
+    window.find("Shared").set("href", "/UI/PortDailyIncome.(WindowSimpleShared).xdb#xpointer(/WindowSimpleShared)")
+    geometry(window, 0, 36, 697, 24)
+    shared.find("Background").set("href", "/UI/PortIncomeFrame.(BackgroundTiledTexture).xdb#xpointer(/BackgroundTiledTexture)")
+    shared.find("Flags/Transparent").text = "true"
+    children = shared.find("Children")
+    children.clear()
+    for index, (name, x, width) in enumerate((("Label", 0, 162),
+            ("Wood", 82, 57), ("Ore", 164, 57), ("Mercury", 246, 57),
+            ("Crystal", 328, 57), ("Sulfur", 410, 57), ("Gem", 492, 57), ("Gold", 574, 84))):
+        path = f"UI/PortDailyIncome/{name}.(WindowStaticText).xdb"
+        text = load("UI/ResourceBar/resource-bar_(2)/wood-text.(WindowStaticText).xdb")
+        text.find("Name").text = name
+        text.find("TooltipFileRef").set("href", "")
+        text.find("Shared").set("href", "/UI/PortDailyIncomeText.(WindowStaticTextShared).xdb#xpointer(/WindowStaticTextShared)")
+        text.find("TextString").set("href", "/UI/PortDailyIncome.(ForegroundTextString).xdb#xpointer(/ForegroundTextString)")
+        if index == 0:
+            text.find("TextString").set("href", "/UI/PortDailyIncomeLabel.(ForegroundTextString).xdb#xpointer(/ForegroundTextString)")
+        geometry(text, x, 2, width, 20)
+        put(path, text)
+        ET.SubElement(children, "Item", href="/" + path + "#xpointer(/WindowStaticText)")
+    style = load("UI/ResourceBar/res-other.(WindowStaticTextShared).xdb")
+    style.find("Flags/Transparent").text = "true"
+    style.find("Background").attrib.clear()
+    put("UI/PortDailyIncomeText.(WindowStaticTextShared).xdb", style)
+    foreground = load("UI/ResourceBar/Resource.(ForegroundTextString).xdb")
+    foreground.find("Shared").set("href", "/UI/PortDailyIncome.(ForegroundTextStringShared).xdb#xpointer(/ForegroundTextStringShared)")
+    foreground.find("TextStringFileRef").set("href", "/UI/PortResourceIncomePerDay.txt")
+    format_shared = load("UI/ResourceBar/Resource.(ForegroundTextStringShared).xdb")
+    format_shared.find("FormatStringFileRef").set("href", "/UI/PortResourceIncomeFormat.txt")
+    put("UI/PortDailyIncome.(ForegroundTextString).xdb", foreground)
+    put("UI/PortDailyIncome.(ForegroundTextStringShared).xdb", format_shared)
+    # All eight texts use a named wide-string value. The label is supplied in the
+    # launcher's selected language by GameActivity.resourceIncomeLabel (EN/RU/DE/PL).
+    out["UI/PortResourceIncomePerDay.txt"] = utf16("<value=count>")
+    out["UI/PortResourceIncomeFormat.txt"] = utf16("<resource_bar><left>")
+    foreground.find("Shared").set("href", "/UI/PortDailyIncomeLabel.(ForegroundTextStringShared).xdb#xpointer(/ForegroundTextStringShared)")
+    format_shared.find("FormatStringFileRef").set("href", "/UI/PortResourceIncomeLabelFormat.txt")
+    put("UI/PortDailyIncomeLabel.(ForegroundTextString).xdb", foreground)
+    put("UI/PortDailyIncomeLabel.(ForegroundTextStringShared).xdb", format_shared)
+    out["UI/PortResourceIncomeLabelFormat.txt"] = utf16("<resource_bar><right>")
+    frame = load("UI/Tooltips/CommonAdvObjTooltip/Background.(BackgroundTiledTexture).xdb")
+    frame.find("Texture").set("href", "/UI/PortIncomeFrame.(Texture).xdb#xpointer(/Texture)")
+    # Maps are pixel bounds in the atlas, Size is the corresponding UI tile size.
+    for name, rect in {"rLT": (0, 0, 10, 10), "rRT": (22, 0, 32, 10),
+                       "rLB": (0, 22, 10, 32), "rRB": (22, 22, 32, 32),
+                       "rT": (10, 0, 22, 10), "rL": (0, 10, 10, 22),
+                       "rR": (22, 10, 32, 22), "rB": (10, 22, 22, 32),
+                       "rF": (10, 10, 22, 22)}.items():
+        for axis, value in zip(("x1", "y1", "x2", "y2"), rect):
+            frame.find(f"{name}/Maps/{axis}").text = str(value)
+        for axis, value in zip(("x", "y"), (rect[2] - rect[0], rect[3] - rect[1])):
+            frame.find(f"{name}/Size/{axis}").text = str(value)
+    put("UI/PortIncomeFrame.(BackgroundTiledTexture).xdb", frame)
+    texture = load("Textures/Interface/Tooltips/Hero/Background.xdb")
+    texture.find("DestName").set("href", "PortIncomeFrame.(Texture).dds")
+    for field, value in (("Width", "32"), ("Height", "32"), ("Format", "TF_8888")):
+        texture.find(field).text = value
+    put("UI/PortIncomeFrame.(Texture).xdb", texture)
+    out["UI/PortIncomeFrame.(Texture).dds"] = income_frame_dds()
+    put("UI/PortDailyIncome.(WindowSimple).xdb", window)
+    put("UI/PortDailyIncome.(WindowSimpleShared).xdb", shared)
+    seen = set()
+    source_dates = {}
+    for archive_name in resource_archives(edition):
+        archive_path = Path(game_dir) / archive_name
+        if not archive_path.exists():
+            continue
+        with zipfile.ZipFile(archive_path) as archive:
+            for name in archive.namelist():
+                if name.casefold() in seen:
+                    continue
+                seen.add(name.casefold())
+                if not name.endswith(".xdb") or "Window" not in name:
+                    continue
+                source_dates[name] = archive.getinfo(name).date_time
+                data = members.get(name) or archive.read(name)
+                if not re.search(rb"resource-bar(?:-heavy)?\.\(WindowSimple\)", data):
+                    continue
+                node = ET.fromstring(data)
+                children = node.find("Children")
+                if children is None:
+                    continue
+                ET.SubElement(children, "Item", href="/UI/PortDailyIncome.(WindowSimple).xdb#xpointer(/WindowSimple)")
+                put(name, node)
+                if entry_dates is not None:
+                    entry_dates[name] = copied_window_date(source_dates[name])
+    # The ToE adventure HUD (AdventureScreen-Heavy) instantiates only its original root
+    # children on device (gen12e diagnostic), but it does build the bar's own children:
+    # also nest the row in the heavy bar; the host finds it by a bounded tree search.
+    heavy = "UI/ResourceBar/resource-bar-heavy.(WindowSimpleShared).xdb"
+    try:
+        # Keep ObjectRecordID: this replaces an existing record, unlike the copied templates.
+        node = ET.fromstring(members.get(heavy) or source_resource(game_dir, heavy, edition)[0])
+    except (KeyError, FileNotFoundError, TypeError, ET.ParseError):
+        node = None
+    children = node.find("Children") if node is not None else None
+    if children is not None:
+        ET.SubElement(children, "Item", href="/UI/PortDailyIncome.(WindowSimple).xdb#xpointer(/WindowSimple)")
+        put(heavy, node)
+        if entry_dates is not None and heavy in source_dates:
+            entry_dates[heavy] = copied_window_date(source_dates[heavy])
+    return out
+
+
 def build_port_ui_override(root=ROOT, game_dir=None, edition="toe"):
     root = Path(root)
     if game_dir is None:
@@ -950,12 +1118,14 @@ def build_port_ui_override(root=ROOT, game_dir=None, edition="toe"):
     members.update(inactive_chat_background(game_dir, edition))
     members.update(scenario_selection(game_dir, edition))
     members.update(recruitment_input(game_dir, edition))
+    entry_dates = {}
+    members.update(daily_income(game_dir, edition, members, entry_dates))
     output = root / ("build/data-overrides" + ("-" + edition if edition != "toe" else "")) / PAK_NAME
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_suffix(".pak.tmp")
     with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for name in sorted(members):
-            info = zipfile.ZipInfo(name, ZIP_DATE)
+            info = zipfile.ZipInfo(name, entry_dates.get(name, ZIP_DATE))
             info.create_system = 0
             info.external_attr = 0x20
             info.compress_type = zipfile.ZIP_DEFLATED

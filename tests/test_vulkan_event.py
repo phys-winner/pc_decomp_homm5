@@ -1,9 +1,8 @@
 """Compile the Vulkan EVENT answer and NOOVERWRITE write from h5r_vulkan.c.
 
-A delayed scene fence is the GPU. The guest issues an event after a draw, polls
-while only the previous serial is done, then on a true completion overwrites the
-region with NOOVERWRITE. The old scene_completed+1 answer is compiled beside the
-live function and must corrupt that pending read.
+A delayed scene fence is the GPU. EVENT completes one scene early (scene_completed+1).
+A strict answer is compiled beside the live function and stays pending. NOOVERWRITE
+in flight writes the current version; PLAIN still takes a new one.
 """
 import unittest
 
@@ -17,20 +16,18 @@ class VulkanEventTests(unittest.TestCase):
         gles = (ROOT / "android/render/h5r_gles.c").read_text(encoding="utf-8")
         self.assertIn("if (q->polls++ < 8) return S_FALSE_D3D;", objects)
         self.assertIn("glClientWaitSync(q->fence, 0, 0)", gles)
-        self.assertNotIn("scene_completed + 1", vk)
+        self.assertIn("scene_completed + 1u", vk)
         start = vk.index("static int vk_query_result(")
         end = vk.index("static void vk_query_destroy(", start)
         live = vk[start:end]
-        early = live.replace("vk_query_result", "vk_query_result_early", 1)
-        needle = "if (q->serial > V.scene_completed) poll_completed();\n        if (q->serial > V.scene_completed) return 0;"
-        bug = "if (q->serial > V.scene_completed + 1u) poll_completed();\n        if (q->serial > V.scene_completed + 1u) return 0;"
-        self.assertEqual(early.count(needle), 1)
-        early = early.replace(needle, bug, 1)
+        strict = live.replace("vk_query_result", "vk_query_result_strict", 1)
+        early = "if (q->serial > V.scene_completed + 1u) poll_completed();\n        if (q->serial > V.scene_completed + 1u) return 0;"
+        waiting = "if (q->serial > V.scene_completed) poll_completed();\n        if (q->serial > V.scene_completed) return 0;"
+        self.assertEqual(strict.count(early), 1)
+        strict = strict.replace(early, waiting, 1)
         write = vk[vk.index("static void vk_buffer_write("):vk.index("static void vk_buffer_destroy(")]
-        # Keep the original +1 corruption regression executable: safe physical
-        # versioning now masks that corruption, but cannot make an early EVENT truthful.
-        unsafe_write = write.replace("vk_buffer_write", "vk_buffer_write_unsafe", 1).replace(
-            "(mode == H5R_WRITE_NOOVERWRITE && c->write_serial != V.serial)", "0", 1)
+        self.assertIn("mode == H5R_WRITE_PLAIN && c->used > V.completed", write)
+        self.assertNotIn("H5R_WRITE_NOOVERWRITE && c->write_serial", write)
         harness = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -92,7 +89,7 @@ static void retire(void) {
 static int pending_corrupt(void) {
     return read_live && memcmp(backing + read_off, gpu + read_off, read_len) != 0;
 }
-static int guest_recycle(int (*result)(h5r_device *, h5r_query *, uint32_t *), h5r_device *d, h5r_query *q, vk_buf *b, int unsafe) {
+static int guest_recycle(int (*result)(h5r_device *, h5r_query *, uint32_t *), h5r_device *d, h5r_query *q, vk_buf *b) {
     uint32_t value = 0;
     int ready = result(d, q, &value);
     if (!ready) return 0;
@@ -100,7 +97,7 @@ static int guest_recycle(int (*result)(h5r_device *, h5r_query *, uint32_t *), h
     retire();
     uint8_t neu[4] = {0x22, 0x22, 0x22, 0x22};
     h5r_buffer hb = { b, 32, backing };
-    (unsafe ? vk_buffer_write_unsafe : vk_buffer_write)(d, &hb, 0, 4, neu, H5R_WRITE_NOOVERWRITE);
+    vk_buffer_write(d, &hb, 0, 4, neu, H5R_WRITE_NOOVERWRITE);
     return pending_corrupt();
 }
 int main(void) {
@@ -118,17 +115,21 @@ int main(void) {
     assert(vk_query_result(&d, &hq, &value) == 0 && submits == 1 && V.serial == 5);
     for (int i = 0; i < 3; ++i) assert(vk_query_result(&d, &hq, &value) == 0);
     assert(!pending_corrupt() && read_live);
-    assert(!guest_recycle(vk_query_result, &d, &hq, &b, 0));
+    assert(!guest_recycle(vk_query_result, &d, &hq, &b));
     assert(backing[0] == 0x11 && b.v[0].used == 4);
     fence_done_through = 4;
-    assert(!guest_recycle(vk_query_result, &d, &hq, &b, 0));
+    assert(!guest_recycle(vk_query_result, &d, &hq, &b));
     assert(!read_live && backing[0] == 0x22 && submits == 1);
-    /* The +1 answer reports ready while serial 4 is still being read. */
+    /* +1 reports ready while serial 4 is still being read; the strict answer does not. */
     V.serial = 5; V.completed = V.scene_completed = 3; fence_done_through = 3;
     memset(backing, 0x11, 4); b.v[0].used = 4; q.serial = 4;
     gpu_read(4, 0, 4);
-    assert(guest_recycle(vk_query_result_early, &d, &hq, &b, 1) == 1);
+    assert(guest_recycle(vk_query_result, &d, &hq, &b) == 1);
     assert(read_live && V.scene_completed == 3);
+    memset(backing, 0x11, 4); b.cur = 0; b.v[0].used = 4;
+    gpu_read(4, 0, 4);
+    assert(guest_recycle(vk_query_result_strict, &d, &hq, &b) == 0);
+    assert(backing[0] == 0x11 && read_live);
     /* Occlusion still waits for its own serial and the pool result. */
     vk_query occ = { .type = 9, .serial = 7, .index = 3 };
     h5r_query ho = { &occ };
@@ -147,12 +148,12 @@ int main(void) {
     assert(b.cur == 1 && other[0] == 0x11);
     b.cur = 0; b.v[0].used = 9;
     vk_buffer_write(&d, &hb, 1, 1, &byte, H5R_WRITE_NOOVERWRITE);
-    assert(b.cur == 1 && backing[1] == 0x11 && other[1] == 0x44);
-    puts("PASS vulkan event waits for its scene serial; +1 corrupts the pending read");
+    assert(b.cur == 0 && backing[1] == 0x44 && other[1] != 0x44);
+    puts("PASS vulkan EVENT completes one scene early; NOOVERWRITE stays on the current version");
     return 0;
 }
 '''
-        compile_probe("vulkan_event", harness, {"live.h": live + "\n" + early + "\n" + write + "\n" + unsafe_write},
+        compile_probe("vulkan_event", harness, {"live.h": live + "\n" + strict + "\n" + write},
                       extra_flags=("/wd4100", "/wd4189"))
 
 

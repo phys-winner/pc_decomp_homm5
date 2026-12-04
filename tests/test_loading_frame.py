@@ -191,6 +191,13 @@ int main(void){
 '''
 
 
+RESOURCE_TEXT_STUB = r'''
+static void scale_resource_text(uint32_t window,unsigned depth,unsigned *remaining,int inside){
+    (void)window;(void)depth;(void)remaining;(void)inside;
+}
+'''
+
+
 def fixture(source, edition="toe", main=MAIN):
     from test_touch_scale import LAYER_CALLBACK_STUBS
 
@@ -200,7 +207,9 @@ def fixture(source, edition="toe", main=MAIN):
     selected = "\n".join(function(source, name) for name in (
         "static uint32_t scale_read32(", "static uint32_t scale_root(",
         "static uint32_t scale_screen_root(", "static int scale_safe_screen(", "void void_touch_set_scale("))
-    selected += LAYER_CALLBACK_STUBS + source[source.index("static int scale_pump("):]
+    # Resource/income label checks (scale_resource_text) are covered by test_touch_resbar and
+    # test_income_row; here they must not touch the loading frame, as in test_touch_scale.
+    selected += LAYER_CALLBACK_STUBS + RESOURCE_TEXT_STUB + source[source.index("static int scale_pump("):]
     result = HARNESS.replace("/* ACTUAL_REGS */", regs).replace("/* ACTUAL_GLOBALS */", globals_)
     result = result.replace("/* ACTUAL_FUNCTIONS */", selected).replace("/* MAIN */", main)
     if edition != "toe":

@@ -662,7 +662,10 @@ static void lua_vm_execute(void) {
 }
 
 /* Each engine process has its own userdata root and fixes the mode on its first
- * VM invocation. Publish only after the file read and single log are complete. */
+ * VM invocation. Publish only after the file read and single log are complete.
+ * The translated loop is the default (owner decision 2026-12-03); the native VM
+ * is a diagnostic opt-in through an empty `lua-native` file. The old
+ * `lua-lifted` file is ignored. */
 static _Atomic(int) lua_mode = -1;
 static int lua_use_lifted(void)
 {
@@ -673,13 +676,13 @@ static int lua_use_lifted(void)
             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         char path[1024];
         const char *directory = void_data_dir();
-        mode = 0;
-        int length = directory ? snprintf(path, sizeof path, "%s/lua-lifted", directory) : -1;
+        mode = 1;
+        int length = directory ? snprintf(path, sizeof path, "%s/lua-native", directory) : -1;
         if (length >= 0 && (size_t)length < sizeof path) {
             FILE *file = fopen(path, "rb");
-            if (file) { mode = 1; fclose(file); }
+            if (file) { mode = 0; fclose(file); }
         }
-        void_log("%s", mode ? "Lua VM: lifted (flag)" : "Lua VM: native");
+        void_log("%s", mode ? "Lua VM: lifted (default)" : "Lua VM: native (flag lua-native)");
         __c11_atomic_store(&lua_mode, mode, __ATOMIC_RELEASE);
     } else {
         do { mode = __c11_atomic_load(&lua_mode, __ATOMIC_ACQUIRE); } while (mode < 0);

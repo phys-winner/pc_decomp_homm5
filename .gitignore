@@ -60,6 +60,9 @@
 !/tools/
 /tools/*
 !/tools/*.py
+!/tools/harness/
+/tools/harness/*
+!/tools/harness/lowend_bench.py
 !/tools/function_coverage_runtime.c
 !/tools/function_coverage_runtime.h
 !/tools/shaderlib/

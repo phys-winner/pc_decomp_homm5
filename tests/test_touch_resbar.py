@@ -176,8 +176,9 @@ static uint32_t logical_point(float x,float y){(void)x;(void)y;return 0x7000;}
 static void publish_point(float x,float y){(void)x;(void)y;}
 static void ui_hover(float x,float y){(void)x;(void)y;}
 '''
+        harness += "\n#define HOMM5_LEGACY_UI 1\n"
         harness += '\n'.join(function(source, name) for name in
-                             ("resource_pending", "resource_snapshot", "resource_tooltip", "resource_begin", "resource_tap"))
+                             ("resource_present", "resource_pending", "resource_snapshot", "resource_tooltip", "resource_begin", "resource_tap"))
         harness += r'''
 static void callback(void){g_ecx=0x1000;g_eax=123;resource_tooltip();assert(g_ecx==456 && g_eax==789);}
 int main(void){
@@ -276,7 +277,9 @@ int main(void){
                 cell = function(adapted, "resource_cell_at")
                 for address in (cast, iwindow, cwindow):
                     self.assertIn("0x" + address + "u", cell)
-                self.assertEqual(function(adapted, "resource_near"), near)
+                expected_near = near if edition == "toe" else function(
+                    port_patches.legacy_ui_branch(source.encode(), True).decode(), "resource_near")
+                self.assertEqual(function(adapted, "resource_near"), expected_near)
                 init = adapted[adapted.index("void void_touch_engine_init(void)"):]
                 self.assertIn("original_resource_tooltip = void_dispatch_find(0x" + callback + "u)", init)
                 self.assertIn("void_dispatch_add(0x" + callback + "u, resource_tooltip)", init)

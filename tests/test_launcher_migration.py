@@ -70,6 +70,14 @@ public class MigrationCheck {
         fresh.put("game", 42);
         assert LauncherHooks.choices(fresh).isEmpty() : LauncherHooks.choices(fresh);
         assert LauncherHooks.choices(new HashMap<>()).isEmpty();
+        /* Untouched options have no persisted default; explicit old On/Off choices survive. */
+        assert !State.read(dir, State.CHOICES).containsKey("option.gles_submit_thread");
+        for (String value : new String[] {"1", "0", "auto"}) {
+            State.update(dir, State.CHOICES, values -> values.setProperty("option.gles_submit_thread", value));
+            Launch.adopt(dir, choices);
+            assert value.equals(State.read(dir, State.CHOICES).getProperty("option.gles_submit_thread"));
+        }
+
         Map<String, Object> skip = new HashMap<>();
         skip.put("skip_intro", true);
         assert LauncherHooks.choices(skip).equals(new LinkedHashMap<String, String>() {{
@@ -99,7 +107,7 @@ public final class Assets {
         classes = out / "classes"
         if classes.exists():
             shutil.rmtree(classes)
-        javac(classes, [*map(Path, prepared["sources"]), APP / "LauncherHooks.java", APP / "GameShortcuts.java", APP / "Games.java", APP / "VulkanDrivers.java", APP / "NativeLibrary.java", assets, source])
+        javac(classes, [*map(Path, prepared["sources"]), APP / "LauncherHooks.java", APP / "launcher/GlesBlackConsumer.java", APP / "GameShortcuts.java", APP / "Games.java", APP / "VulkanDrivers.java", APP / "NativeLibrary.java", assets, source])
         state = out / "state"
         if state.exists():
             shutil.rmtree(state)
@@ -112,7 +120,9 @@ public final class Assets {
         log_file = function(hooks, "    @Override public String logFile(")
         for access in ("delete", "renameTo", "mkdir", "Stream", "list", "exists"):
             self.assertNotIn(access, log_file)
-        code = re.sub(r"/\*.*?\*/|//[^\n]*", "", hooks.replace(log_file, ""), flags=re.S)
+        # Renderer recovery consumes only its explicit marker; migration still leaves player data alone.
+        renderer = function(hooks, "    @Override public String renderer(Context context)")
+        code = re.sub(r"/\*.*?\*/|//[^\n]*", "", hooks.replace(log_file, "").replace(renderer, ""), flags=re.S)
         migrate = function(hooks, "    @Override public void migrate(Context context)")
         self.assertIn('getSharedPreferences(OLD_PREFERENCES, Context.MODE_PRIVATE)', migrate)
         self.assertIn("Launch.adopt(context, choices(values))", migrate)
@@ -145,6 +155,12 @@ public final class Assets {
         self.assertLess(worker.index("result = work.call();"), worker.index("handler.post("))
         self.assertIn("if (problem == null) done.accept(value);", worker)
         launch = (base / "Launch.java").read_text(encoding="utf-8")
+        option = function(launch, "    static String option(Context context, Spec.Option option)")
+        self.assertIn("savedOption(context, option.key)", option)
+        self.assertIn("return option.value;", option)
+        self.assertNotIn("setProperty", option)
+        self.assertNotIn("State.put", option)
+
         attach = function(launch, "    public static Launch attach(Activity activity)")
         self.assertLess(attach.index("migrate(activity, PortHooks.of(activity));"), attach.index("launch.environment();"))
 

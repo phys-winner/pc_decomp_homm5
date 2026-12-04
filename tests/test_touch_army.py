@@ -192,7 +192,16 @@ static void army_tests(void) {
                 assert(army_selection.cell.window==source.window&&!dnd_pickups);
                 army_ui_only=0;
                 event(TOUCH_BEGIN,100,400);event(TOUCH_DOUBLE_TAP,100,400);event(TOUCH_END,100,400);
+#ifndef HOMM5_LEGACY_UI
+                /* Details replay the native press/release and double click, never an army order. */
+                assert(!army_selection.cell.window&&dnd_doubles==1&&dnd_downs==1&&dnd_ups==2&&dnd_pickups==1);
+                assert(!army_sent&&!army_pending&&!army_batch.mode&&army_count(0,0)==23);
+                /* Details clear selection; select again for the split-button checks below. */
+                event(TOUCH_BEGIN,100,400);event(TOUCH_TAP,100,400);event(TOUCH_END,100,400);
+                assert(army_selection.cell.window==source.window&&!army_sent&&!army_pending);
+#else
                 assert(army_selection.cell.window==source.window&&!dnd_doubles&&!dnd_ups&&!dnd_pickups);
+#endif
             }
             uint32_t token=army_selection.generation;
             army_actions_command(token+1,action);assert(!army_sent);
@@ -209,7 +218,12 @@ static void army_tests(void) {
     event(TOUCH_TAP,100,400);event(TOUCH_END,100,400);
     assert(!army_selection.cell.window&&!dnd_downs&&!dnd_ups&&!dnd_pickups&&army_count(0,0)==1);
     event(TOUCH_BEGIN,100,400);event(TOUCH_DOUBLE_TAP,100,400);event(TOUCH_END,100,400);
+#ifndef HOMM5_LEGACY_UI
+    assert(!army_selection.cell.window&&dnd_doubles==1&&dnd_downs==1&&dnd_ups==2&&dnd_pickups==1&&army_count(0,0)==1);
+    assert(!army_sent&&!army_pending&&!army_batch.mode);
+#else
     assert(!army_selection.cell.window&&!dnd_doubles&&!dnd_ups&&!dnd_pickups&&army_count(0,0)==1);
+#endif
     army_reset(0);army_actions_enabled=1;
     event(TOUCH_PAN,900,500);event(TOUCH_END,900,500);
     assert(army_sent==1&&dnd_pickups==1);army_finish();

@@ -16,10 +16,12 @@ HARNESS = r'''
 #include <zlib.h>
 #include "fixtures.h"
 static unsigned char guest_memory[0x200000];
+static int machine_owned = 1;
+static uint32_t *guest_word(uint32_t va) { assert(machine_owned); return (uint32_t *)(guest_memory + va); }
 #undef GPTR
 #define GPTR(va) (guest_memory + (uint32_t)(va))
 #define GVA(p) ((uint32_t)((const unsigned char *)(p) - guest_memory))
-#define MEM32(va) (*(uint32_t *)GPTR(va))
+#define MEM32(va) (*guest_word((uint32_t)(va)))
 #define MEM8(va) (*GPTR(va))
 typedef void (*void_fn)(void);
 static uint32_t g_esp = 0x1000, g_eax;
@@ -41,6 +43,7 @@ static uint32_t void_gstrdup(const char *text) {
     if (out) strcpy((char *)GPTR(out), text); return out;
 }
 static int void_vm_readable(uint32_t va, uint32_t size) {
+    assert(machine_owned);
     return va >= 0x100 && (uint64_t)va + size <= sizeof guest_memory;
 }
 static int void_vm_writable(uint32_t va, uint32_t size) { return void_vm_readable(va, size); }
@@ -49,9 +52,18 @@ static void void_log(const char *fmt, ...) { (void)fmt; }
    tests/test_deflate_native.py; here its hooks stay unregistered and these only link. */
 static const char *void_data_dir(void) { return NULL; }
 static uint64_t void_perf_now_ns(void) { return 0; }
-/* ToE's big native deflate calls release the guest machine; never reached here. */
-static void void_blocking_begin(void) { assert(0); }
-static void void_blocking_end(void) { assert(0); }
+/* Model another thread overwriting the global registers while we are released.
+   Every callback and stream-field/VM-table access must regain ownership first. */
+static uint32_t saved_esp, saved_eax;
+static unsigned releases, reacquires;
+static void void_blocking_begin(void) {
+    assert(machine_owned); machine_owned = 0; ++releases;
+    saved_esp = g_esp; saved_eax = g_eax; g_esp = 0xDEAD0000; g_eax = 0xBAD00000;
+}
+static void void_blocking_end(void) {
+    assert(!machine_owned); machine_owned = 1; ++reacquires;
+    g_esp = saved_esp; g_eax = saved_eax;
+}
 typedef int void_native_mode_cache;
 #define VOID_NATIVE_MODE_CACHE_INIT (-1)
 static int void_native_mode_get(void_native_mode_cache *cache, const char *file, const char *format)
@@ -77,7 +89,9 @@ static int test_init(z_streamp s, int bits, unsigned char *window, const char *v
     int result = dll_init(s, bits, window, version, size); if (result == Z_OK) ++native_live; return result;
 }
 static int test_back(z_streamp s, in_func in, void *in_desc, out_func out, void *out_desc) {
-    return dll_back(s, in, in_desc, out, out_desc);
+    assert(!machine_owned);
+    int result = dll_back(s, in, in_desc, out, out_desc);
+    assert(!machine_owned); return result;
 }
 static int test_end(z_streamp s) { int result = dll_end(s); if (result == Z_OK) --native_live; return result; }
 static uint32_t void_call_guest(uint32_t va, int n, const uint32_t *args, int pops);
@@ -102,10 +116,11 @@ static int invoke(int slot, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint
     MEM32(g_esp) = 0xDEADBEEF;
     MEM32(g_esp + 4) = a; MEM32(g_esp + 8) = b; MEM32(g_esp + 12) = c;
     MEM32(g_esp + 16) = d; MEM32(g_esp + 20) = e;
-    dispatch[slot](); assert(g_esp == 0x1004); g_esp = saved; return (int)g_eax;
+    dispatch[slot](); assert(machine_owned && g_esp == 0x1004 && releases == reacquires);
+    g_esp = saved; return (int)g_eax;
 }
 static uint32_t void_call_guest(uint32_t va, int n, const uint32_t *args, int pops) {
-    assert(!pops);
+    assert(machine_owned && !pops);
     if (va == 0x800100) {
         assert(n == 2 && args[0] == 123 && void_vm_writable(args[1], 4));
         ++input_calls;
@@ -243,12 +258,18 @@ class ZlibNativeTest(unittest.TestCase):
         fixtures += '\n#define ZLIB_DLL "' + dll.as_posix() + '"\n'
         source = (ROOT / "android/host/zlib_native.c").read_text().replace('#include "host.h"', "")
         source = source.replace('#include "native_mode.h"', "")
+        # The ToE flag files and trace (access, clock_gettime) are POSIX; this MSVC probe maps them to the CRT.
+        posix = ("#include <io.h>\n#define F_OK 0\n#define access _access\n#define CLOCK_MONOTONIC 1\n"
+                 "static int clock_gettime(int id, struct timespec *t) { (void)id; return timespec_get(t, TIME_UTC) ? 0 : -1; }\n")
+        self.assertEqual(source.count("#include <unistd.h>"), 1)
+        source = source.replace("#include <unistd.h>", posix)
         deflate_stubs = ("int h5z_deflate_init(h5z_stream **out, int level, int method, int bits, int memory, int strategy)"
                          " { (void)level; (void)method; (void)bits; (void)memory; (void)strategy; *out = NULL; return -2; }\n"
                          "int h5z_deflate(h5z_stream *s, h5z_io *io, int flush) { (void)s; (void)io; (void)flush; return -2; }\n"
                          "int h5z_deflate_end(h5z_stream *s) { (void)s; return -2; }\n")
         compile_probe("zlib_native", HARNESS, {"actual_zlib_native.h": source + deflate_stubs, "fixtures.h": fixtures},
-                      ["/I" + str(ROOT / "reference/zlib"), "/I" + str(ROOT / "android/host"), "/wd4459"])
+                      ["/I" + str(ROOT / "reference/zlib"), "/I" + str(ROOT / "android/host"), "/wd4459",
+                       "/wd4701"])  # MSVC C4701: t0/t1 are set and read under the same back_trace > 0 test
 
     def test_dispatch_and_system_library_integration(self):
         core = (ROOT / "android/host/core.c").read_text()

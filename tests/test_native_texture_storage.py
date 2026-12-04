@@ -69,7 +69,13 @@ struct h5r_device { const backend *be; };
 typedef struct {
     h5r_image img; int has_gpu; uint32_t rtype, width, height, levels, format, usage;
     int native_logged, faces; uint32_t *sysmem; const d3d_format *fmt; h5r_device *dev;
+    int mips_dirty, pending;
 } h5r_texture;
+/* Staged uploads of the old format are dropped (flush 0) before the storage changes. */
+static unsigned discards;
+static void texture_pending_finish(h5r_texture *t, int flush) {
+    assert(!flush); if (t->pending) ++discards; t->pending = 0;
+}
 static unsigned char memory[128];
 #define GPTR(x) (memory + (x))
 static unsigned creates, destroys, uploads;
@@ -114,8 +120,14 @@ int main(void) {
     h5r_update_texture(&src, &dst);
     assert(creates == 1 && destroys == 1 && uploads == 8);
     texture_set_storage(&src, &astc);
+    dst.pending = 1; dst.mips_dirty = 1;
     expected_native = &astc; h5r_update_texture(&src, &dst);
     assert(creates == 2 && destroys == 2 && uploads == 12);
+    assert(discards == 1 && !dst.pending && !dst.mips_dirty);
+    /* Same storage: pending uploads and mip state are kept. */
+    dst.pending = 1; dst.mips_dirty = 1; h5r_update_texture(&src, &dst);
+    assert(discards == 1 && dst.pending && dst.mips_dirty && uploads == 16);
+    dst.pending = 0; dst.mips_dirty = 0; uploads = 12;
     /* An ordinary DDS replaces a converted entry in the engine's LRU pool. */
     texture_set_storage(&src, 0);
     expected_native = 0; h5r_update_texture(&src, &dst);
