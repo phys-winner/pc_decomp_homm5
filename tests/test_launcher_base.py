@@ -217,11 +217,15 @@ class LauncherSpecTest(unittest.TestCase):
         self.assertNotIn("only", memory)                                      # all three editions use the runtime limit
         self.assertEqual(options["new_creature_framework"]["only"], ["toe"])   # MMH5.5's patch data exists for 3.1 only
         submit = options["gles_submit_thread"]
-        self.assertEqual((submit["type"], submit["default"]), ("bool", "1"))
+        self.assertEqual((submit["type"], submit["default"]), ("choice", "auto"))
         self.assertNotIn("only", submit)                                      # every edition since 2026-11-29
         submit_langs = ["en", "ru", "de", "pl", "fr", "it", "es", "cs"]
         self.assertEqual(list(submit["title"]), submit_langs)
         self.assertEqual(list(submit["hint"]), submit_langs)
+        self.assertEqual([c["value"] for c in submit["choices"]], ["auto", "1", "0"])
+        for choice in submit["choices"]:
+            self.assertEqual(list(choice["title"]), submit_langs)
+            self.assertTrue(all(choice["title"].values()))
         self.assertTrue(all(submit["title"][lang] and submit["hint"][lang] for lang in submit_langs))
         self.assertNotIn("only", options["lan_peers"])                         # every edition's LAN search
         for name in (app["hooks"], data["textures"]["backend"]):

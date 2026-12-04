@@ -45,7 +45,9 @@ final class ResourcePanel {
         hide();
         String[] names = russian ? new String[]{"Дерево", "Руда", "Ртуть", "Кристаллы", "Сера", "Самоцветы", "Золото"}
                 : new String[]{"Wood", "Ore", "Mercury", "Crystal", "Sulfur", "Gems", "Gold"};
-        StringBuilder text = new StringBuilder(russian ? "Запасы        Доход в день\n" : "Stock         Daily income\n");
+        // Heading uses the row format, so the income title starts after the stock column.
+        StringBuilder text = new StringBuilder(String.format(Locale.ROOT, "%-9s %10s %s\n", "",
+                russian ? "Запасы" : "Stock", russian ? "Доход в день" : "Daily income"));
         for (int i = 0; i < 7; ++i) {
             String income = amount(values[7 + i], i == 6);
             if (values[7 + i] >= 0) income = "+" + income;

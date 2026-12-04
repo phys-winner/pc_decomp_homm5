@@ -58,6 +58,7 @@ public class PortSettingsCheck {
     private static void nativeUiScale(float scale) {nativeUi=scale;nativeCalls++;}
     private static void nativeRenderScale(float scale) {nativeRender=scale;nativeCalls++;}
     private static void nativeCameraSensitivity(float value) {nativeCamera=value;nativeCalls++;}
+    private void renderScaleChanged(float value) { }
     /* ACTUAL_METHODS */
     void startSeeds() {
         nativeCalls=0;
@@ -154,7 +155,7 @@ static char last_set[64];   /* the variable the engine setter last changed */
 static uint32_t void_call_guest(uint32_t va, int n, const uint32_t *args, int pops) {
     /* 0x008353E0 (mapped per edition) saves the global config and the current profile, the
      * options page's call; the army switch must already be in the engine's value then. */
-    if (va == 0x008353E0u) { assert(!n && !pops && !strcmp(last_set, "port_army_actions")); ++profile_saves; return 0; }
+    if (va == 0x008353E0u) { assert(!n && !pops && (!strcmp(last_set, "port_army_actions") || !strcmp(last_set, "port_render_scale"))); ++profile_saves; return 0; }
     assert(va == 0x008791F0u && n == 1 && args[0] == 8 && !pops); ++engine_allocations;
     uint32_t at = heap; heap += 16; assert(heap < 0x20000); memset(GPTR(at), 0, 16); return at;
 }
@@ -404,6 +405,18 @@ int main(void) {
     }
 #endif
     assert(!port_lock);
+    /* Accepting the Java suggestion queues a guest-thread update and persists the engine value. */
+    MEMF(port_storage + 4 * PORT_RENDER) = .8f;
+    void_port_settings_pump();
+    int saves_before_restore = profile_saves, sets_before_restore = engine_sets;
+    void_port_request_render_scale_restore();
+    assert(MEMF(port_storage + 4 * PORT_RENDER) == .8f && engine_sets == sets_before_restore);
+    void_port_settings_pump();
+    assert(MEMF(port_storage + 4 * PORT_RENDER) == 1.0f && render_applied == 1.0f);
+    assert(!strcmp(last_set, "port_render_scale") && profile_saves == saves_before_restore + 1);
+    assert(notified(PORT_RENDER, 1.0f));
+    void_port_settings_pump();
+    assert(profile_saves == saves_before_restore + 1 && !port_restore_render_pending && !port_lock);
     puts("PASS actual port settings: frame-rate strings from display rates, LAN VPN switch, Java seeds, first registration adds port_ui/render/camera as level-2 profile floats with %g defaults (caller registers kept), later ones pass through, pump applies/reports each change once with UI/render/camera clamps and every options value");
     return 0;
 }

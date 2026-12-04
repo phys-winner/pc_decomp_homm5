@@ -13,18 +13,91 @@ def harness(body):
     prefix = prefix.replace('assert(!vm_locked);last_error=error;', 'last_error=error;')
     prefix = prefix.replace('assert(!*p && !vm_locked);*p=vm_locked=1;', 'assert(!*p);*p=1;')
     prefix = prefix.replace('assert(*p && vm_locked);*p=vm_locked=0;', 'assert(*p);*p=0;')
-    prefix += '\n#define GVA(p) ((uint32_t)((unsigned char *)(p)-memory))\nstatic uint32_t g_cur_func;\n'
+    prefix = prefix.replace('static void void_log(const char *format,...){(void)format;}', r'''
+static char log_text[16384];
+static unsigned log_used,trap_lines;
+static void void_log(const char *format,...) {
+    va_list ap;va_start(ap,format);
+    int n=vsnprintf(log_text+log_used,sizeof log_text-log_used,format,ap);va_end(ap);
+    assert(n>=0 && (unsigned)n<sizeof log_text-log_used);
+    if(strstr(log_text+log_used,"[heap] trap uses freed block"))++trap_lines;
+    log_used+=(unsigned)n;
+    assert(log_used+1<sizeof log_text);log_text[log_used++]='\n';log_text[log_used]=0;
+}
+''')
+    prefix = '#include <stdarg.h>\n' + prefix
+    prefix += r'''
+#define GVA(p) ((uint32_t)((unsigned char *)(p)-memory))
+static uint32_t g_cur_func,g_esp,g_eax,g_ecx,g_edx,g_ebx,g_esi,g_edi,g_ebp;
+static const char *data_directory;
+static const char *void_data_dir(void) {return data_directory;}
+static int void_in_image(uint32_t va) {return va>=0x400000 && va<0x500000;}
+static int pthread_mutex_trylock(int *p) {if(*p)return 1;return pthread_mutex_lock(p);}
+'''
     return prefix + '\n#include "memory_actual.h"\nint main(void) {\n' + body + '\nreturn 0; }\n'
 
 
 class HeapVmTest(unittest.TestCase):
-    def probe(self, name, body):
+    def probe(self, name, body, small_quarantine=False):
         source = (ROOT/'android/host/memory.c').read_text(encoding='utf-8')
         source = source[source.index('#define PAGES'):]
         source = source.replace('#include "../../reference/dlmalloc/malloc.c"',
                                 '#include "'+(ROOT/'reference/dlmalloc/malloc.c').as_posix()+'"')
+        if small_quarantine:
+            source = source.replace('#define QUARANTINE_ENTRIES 65536u', '#define QUARANTINE_ENTRIES 4u')
+            source = source.replace('#define QUARANTINE_BYTES (64u * 1024u * 1024u)', '#define QUARANTINE_BYTES 4096u')
         compile_probe(name, harness(body), {'memory_actual.h': source},
                       extra_flags=('/W0',), compiler_override=CLANG)
+
+    def test_quarantine_poison_provenance_eviction_realloc_and_destroy(self):
+        self.probe('heap-vm-quarantine', r'''
+        page_size=4096;assert(void_guest_reserve());
+        /* Enable the real cached file check using a flag in the private probe directory. */
+        data_directory="build/tests/heap-vm-quarantine";
+        FILE *flag=fopen("build/tests/heap-vm-quarantine/heap-quarantine","wb");assert(flag);fclose(flag);
+        assert(heap_quarantine_enabled());
+        assert(remove("build/tests/heap-vm-quarantine/heap-quarantine")==0);
+        assert(heap_quarantine_enabled() && poison_page && quarantine);
+        for(unsigned off=0;off<4096;off+=4)assert(MEM32(poison_page+off)==0x0BAD0000u+off);
+        uint32_t heap=void_heap_create(0,0);assert(heap);
+        g_esp=void_heap_alloc(heap,256,1);assert(g_esp);
+        MEM32(g_esp)=0xDEADBEEF;MEM32(g_esp+4)=0x401020;MEM32(g_esp+12)=0x402030;
+        g_cur_func=0x456789;
+        uint32_t block=void_heap_alloc(heap,19,0);assert(block);
+        assert(void_heap_free(heap,block) && !block_valid(heap,block));
+        assert(quarantine_count==1 && quarantine_bytes==19 && quarantine[quarantine_head].caller==g_cur_func);
+        assert(quarantine[quarantine_head].stack_count==2 && quarantine[quarantine_head].stack[0]==0x401020);
+        for(unsigned off=0;off<16;off+=4)assert(MEM32(block+off)==poison_page);
+        for(unsigned off=16;off<19;++off)assert(*GPTR(block+off)==0xCC);
+        assert(!void_heap_free(heap,block) && quarantine_count==1);
+        assert(strstr(log_text,"double free of freed block") && strstr(log_text,"freed by 00456789 stack 00401020 00402030"));
+        for(unsigned i=0;i<5;++i){uint32_t b=void_heap_alloc(heap,20+i,0);assert(b && void_heap_free(heap,b));}
+        assert(quarantine_count==4 && quarantine_bytes==21+22+23+24);
+        uint32_t big=void_heap_alloc(heap,4000,0);assert(big && void_heap_free(heap,big));
+        big=void_heap_alloc(heap,4000,0);assert(big && void_heap_free(heap,big));
+        assert(quarantine_count==1 && quarantine_bytes==4000);
+        uint32_t huge=void_heap_alloc(heap,4097,0);assert(huge && void_heap_free(heap,huge));
+        assert(!quarantine_count && !quarantine_bytes);
+        uint32_t original=void_heap_alloc(heap,64,0), barrier=void_heap_alloc(heap,128,0);
+        assert(original && barrier);memset(GPTR(original),0x5A,64);
+        uint32_t moved=void_heap_realloc(heap,original,2048,1,0);assert(moved && moved!=original);
+        assert(quarantine_count==1 && quarantine[quarantine_head].block==original);
+        for(unsigned i=0;i<2048;++i)assert(*GPTR(moved+i)==(i<64?0x5A:0));
+        /* A crash while inside the ring must not deadlock. Then report direct
+         * register and member references, including overflow/unreadable inputs. */
+        g_eax=original;g_esi=barrier;MEM32(barrier+0x40)=original+8;g_edi=0xFFFFFFFEu;
+        pthread_mutex_lock(&quarantine_lock);void_heap_quarantine_report();pthread_mutex_unlock(&quarantine_lock);
+        assert(!trap_lines);
+        void_heap_quarantine_report();
+        assert(trap_lines==2 && strstr(log_text,"(eax): freed by 00456789") && strstr(log_text,"(esi/+0x40): freed by 00456789"));
+        void_heap_quarantine_report();assert(trap_lines==2);
+        uint32_t other=void_heap_create(0,0), other_block=void_heap_alloc(other,33,0);
+        assert(other_block && void_heap_free(other,other_block));
+        assert(void_heap_destroy(heap) && quarantine_count==1 && quarantine_bytes==33);
+        assert(quarantine[quarantine_head].block==other_block);
+        assert(void_heap_destroy(other) && !quarantine_count && !quarantine_bytes);
+        puts("PASS quarantine: cached flag, poison slots/tail, first-free provenance, double free, count/byte eviction, oversized free, moved realloc preservation/zeroing, crash trylock and heap destruction");
+        ''', small_quarantine=True)
 
     def test_destroy_merged_segments_and_outstanding_large_blocks(self):
         self.probe('heap-vm-destroy', r'''

@@ -3,7 +3,7 @@
 Heroes of Might and Magic V, Hammers of Fate and Tribes of the East on Android ARM64 through static
 x86 recompilation, with native touch controls and a Direct3D 9 to OpenGL ES bridge.
 
-**Current version: 0.9.2-dev.** All three engines use ThinLTO and their own device-trained PGO profiles.
+**Current version: 0.9.3-dev.** All three engines use ThinLTO and their own device-trained PGO profiles.
 This is an experimental port for sideloading.
 The original game's menus, adventure maps, towns, battles, sound and saves run
 through a local Win32 compatibility host. The game and eight DLLs are translated
@@ -91,7 +91,7 @@ prepared DLLs. Town music uses the original resources and pause settings.
 - The launcher's **OpenGL ES render thread** option (all editions, on by default) sends OpenGL ES commands from a separate thread so the game and the driver work in parallel. Turn it off if the picture stutters or the game becomes unstable. The choice applies at the next game start.
 - Every edition uses OpenGL ES;
   see [Renderers](#renderers).
-- ARM64 Android 8.0 or later and OpenGL ES 3.0 or newer are required. The manifest targets
+- ARM64 Android 8.0 or later and OpenGL ES 3.2 are required. The manifest targets
   API 37; Android 11+ uses the launcher's All files access permission, and Android
   8–10 uses the storage permission.
 - Native libraries and APK packaging support 16 KiB alignment. This does not
@@ -101,7 +101,7 @@ prepared DLLs. Town music uses the original resources and pause settings.
 
 ## Renderers
 
-All three editions implement the game's Direct3D 9 calls directly on **OpenGL ES 3.0+**
+All three editions implement the game's Direct3D 9 calls directly on **OpenGL ES 3.2**
 (the default) or **Vulkan 1.0+**. The launcher offers the system Vulkan driver and,
 on compatible devices, **Vulkan (Turnip)** for Adreno 6xx/7xx on Android 11+ and
 **Vulkan (PanVK)** for Mali on Android 12+. Both Mesa modes can use a compatible
@@ -691,19 +691,35 @@ for comparisons: `perf-diag` turns them on on any phone, `no-perf-diag` off.
 
 ## Versions and local release files
 
-The current version is `0.9.2-dev` / code `19`. Earlier development builds used
-`0.1-dev`, `0.2-dev`, `0.3-dev`, `0.3.1-dev`, `0.3.2-dev`, `0.4-dev`, `0.5-dev`, `0.5.1-dev`, `0.6-dev`, `0.7-dev`, `0.8-dev`, `0.8.1-dev`, `0.8.2-dev`, `0.8.3-dev`, `0.9-dev` and `0.9.1-dev`. The version is stored in
+The current version is `0.9.3-dev` / code `20`. Earlier development builds used
+`0.1-dev`, `0.2-dev`, `0.3-dev`, `0.3.1-dev`, `0.3.2-dev`, `0.4-dev`, `0.5-dev`, `0.5.1-dev`, `0.6-dev`, `0.7-dev`, `0.8-dev`, `0.8.1-dev`, `0.8.2-dev`, `0.8.3-dev`, `0.9-dev`, `0.9.1-dev` and `0.9.2-dev`. The version is stored in
 `android/app/AndroidManifest.xml`; increase `android:versionCode` for every
 subsequent published build. Version `0.3-dev` uses code `5` (the replacement
 build supersedes the earlier code `4` APK); `0.3.1-dev` uses code `6`, and
 `0.3.2-dev` uses code `7`, `0.4-dev` uses code `8`, `0.5-dev` uses code `9`, and
 `0.5.1-dev` uses code `10`, `0.6-dev` uses code `11`, `0.7-dev` uses code `12`, and
-`0.8-dev` uses code `13`, `0.8.1-dev` uses code `14`, `0.8.2-dev` uses code `15`, `0.8.3-dev` uses code `16`, `0.9-dev` uses code `17`, and `0.9.1-dev` uses code `18`.
+`0.8-dev` uses code `13`, `0.8.1-dev` uses code `14`, `0.8.2-dev` uses code `15`, `0.8.3-dev` uses code `16`, `0.9-dev` uses code `17`, `0.9.1-dev` uses code `18`, and `0.9.2-dev` uses code `19`.
 
-Local release copies use `heroes-v-0.9.2-dev-<sha256-prefix>.apk`, where the suffix
+Local release copies use `heroes-v-0.9.3-dev-<sha256-prefix>.apk`, where the suffix
 is the first eight characters of the APK's SHA-256, with a companion `.sha256`
 file. The `pub/` directory is ignored. Building and naming an APK does not
 automatically publish it or create a Git tag.
+
+## Changes in 0.9.3-dev
+
+- Fix GLES black-frame regressions and switch to verified Vulkan after a detected failure when available;
+  keep GLES as the default renderer on all GPUs. Require OpenGL ES 3.2 again.
+- Fix Vulkan streamed-geometry lifetime and loading crashes, and gate MSRTSS by the
+  enabled extension. Optimize vertex/index submission and Turnip defaults on Adreno 735.
+- Choose GLES submission automatically by GPU, with inline submission on Adreno 735
+  and an explicit launcher override.
+- Preload the ToE town UI from the main menu and stream the remaining town resources
+  across map frames, reducing the first town-opening stall without extending map loading.
+- Show ToE daily resource income in a native game row on the adventure map and in town;
+  Vanilla and HoF retain the Android panel.
+- Use the original translated Lua interpreter by default in all three editions;
+  improve virtual-memory safety, file mappings, waits and native zlib scheduling.
+- Set Android version to `0.9.3-dev` / code `20`.
 
 ## Changes in 0.9.2-dev
 
@@ -711,8 +727,6 @@ automatically publish it or create a Git tag.
   scene-data copies, fixing black rectangles in native renderer shadows.
 
 - Set Android version to `0.9.2-dev` / code `19`.
-- Support OpenGL ES 3.0 with GLSL ES 3.00 and a base-vertex fallback. Prefer
-  a newer context when available; testing used a GLES 3.0 cap on a GLES 3.2 GPU.
 - Decode unsupported ASTC/ETC2 textures on the CPU when needed and respect
   the Vulkan device's supported API version and texture formats.
 
@@ -759,11 +773,12 @@ automatically publish it or create a Git tag.
   [BioShock runtime](https://github.com/phys-winner/pc_decomp_bs1/commit/f24bf9c42bc34bf110cf34b63a57656bc36ce488).
   Not yet verified on an affected device.
 
-- Run the game's Lua script interpreter (map and campaign scripts) as native code in
-  all three editions instead of the translated original loop. An empty file
-  `lua-lifted` in the edition's settings folder (`/sdcard/HeroesV/userdata/`,
-  `userdata-vanilla/` or `userdata-hof/`) switches back to the translated loop;
-  `homm5.log` names the active one ("Lua VM: native" or "Lua VM: lifted (flag)").
+- The game's Lua script interpreter (map and campaign scripts) runs as the translated
+  original loop by default in all three editions, for stable map loading. The native
+  interpreter remains a diagnostic option: an empty file `lua-native` in the edition's
+  settings folder (`/sdcard/HeroesV/userdata/`, `userdata-vanilla/` or `userdata-hof/`)
+  turns it on; `homm5.log` names the active one ("Lua VM: lifted (default)" or
+  "Lua VM: native (flag lua-native)").
 
 ## Changes in 0.9.1-dev
 

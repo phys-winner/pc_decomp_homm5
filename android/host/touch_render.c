@@ -22,6 +22,23 @@ static uint32_t render_read32(uint32_t address)
     return void_vm_readable(address, 4) ? MEM32(address) : 0;
 }
 
+/* CFullScreenFader::Draw uses the ordinary UI rectangle builder, which
+   truncates logical bounds and subtracts 0.5 logical units from vertices.
+   Scaling that offset to a larger display can uncover the last row/column.
+   Its generated seam passes only the fader's stack-local rectangle: cover
+   both exclusive bounds after BOTH operations and let the viewport clip it.
+   Layout, projection, samplers and all other UI rectangles are unchanged. */
+void void_touch_dimming_rect(uint32_t rect)
+{
+    if (!rect || !void_vm_writable(rect, 16)) return;
+    float right = MEMF(rect + 8);
+    if (isfinite(right) && right > 0 && right <= 16384)
+        MEMF(rect + 8) = ceilf(right + 0.5f);
+    float bottom = MEMF(rect + 12);
+    if (isfinite(bottom) && bottom > 0 && bottom <= 16384)
+        MEMF(rect + 12) = ceilf(bottom + 0.5f);
+}
+
 static uint32_t render_current_screen(void)
 {
     uint32_t screens = render_read32(0x00FE719Cu);

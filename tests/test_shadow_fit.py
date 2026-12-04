@@ -139,7 +139,7 @@ int main(void)
     }
 
     /* Hysteresis: a 10% smaller region keeps the side, 40% smaller shrinks it; a forced
-     * refit, another light or texture size refit. */
+     * pass keeps the square, another light or texture size refit. */
     {
         shadow_square s = {0};
         float p[64 * 3];
@@ -154,9 +154,10 @@ int main(void)
         for (int i = 0; i < 3 * n; ++i) p[i] *= 0.6f / 0.9f;
         shadow_fit_solve(&s, &in, &out);
         CHECK(out.changed == 2 && out.side < side, "40%% smaller: changed %d side %.3f", out.changed, out.side);
+        side = out.side;
         in.forced = 1;
         shadow_fit_solve(&s, &in, &out);
-        CHECK(out.changed == 2, "forced: changed %d", out.changed);
+        CHECK(out.changed == 0 && out.side == side, "forced keeps square: changed %d side %.3f", out.changed, out.side);
         in.forced = 0; in.light[0] = 0.5f;
         shadow_fit_solve(&s, &in, &out);
         CHECK(out.changed == 2, "light: changed %d", out.changed);
@@ -322,6 +323,37 @@ int main(void)
 
     pass_once(n);
     CHECK(MEM8(fit + 0x80) == 0, "the same region keeps the texture: %d", MEM8(fit + 0x80));
+
+    /* A town jump/scroll within the retained square must refresh its view-dependent
+     * casters even though neither its size nor its texel-snapped corner changes. */
+    float before_jump_u = getf(U0), before_jump_v = getf(V0);
+    for (int i = 0; i < n; ++i) points[3 * i] += 0.125f;
+    pass_once(n);
+    CHECK(getf(U0) == before_jump_u && getf(V0) == before_jump_v, "small jump stays inside projection slack");
+    CHECK(MEM8(fit + 0x80) == 1, "changed camera region refreshes casters inside the same square");
+    pass_once(n);
+    CHECK(MEM8(fit + 0x80) == 0, "stationary camera after jump reuses atlas");
+    for (int i = 0; i < n; ++i) points[3 * i] -= 0.125f;
+    pass_once(n);
+    CHECK(MEM8(fit + 0x80) == 1, "jump back also refreshes casters");
+    pass_once(n);
+    CHECK(MEM8(fit + 0x80) == 0, "stationary original town reuses atlas");
+    for (int i = 0; i < n; ++i) points[3 * i + 1] += 400;
+    pass_once(n);
+    CHECK(getf(U0) != before_jump_u && MEM8(fit + 0x80) == 1, "distant town jump recentres and redraws immediately");
+    for (int i = 0; i < n; ++i) points[3 * i + 1] -= 400;
+    pass_once(n);
+    CHECK(MEM8(fit + 0x80) == 1, "return from distant town redraws immediately");
+    pass_once(0); /* loading/no visible region invalidates the previous fit */
+    pass_once(n);
+    CHECK(MEM8(fit + 0x80) == 1, "first valid frame after load refreshes an identical camera region");
+    pass_once(n);
+    CHECK(MEM8(fit + 0x80) == 0, "loaded stationary camera reuses atlas");
+    memset(GPTR(ROW_V), 0, 8 * sizeof(float)); /* guest reinitialisation, same fit address */
+    pass_once(n);
+    CHECK(MEM8(fit + 0x80) == 1, "guest projection reset invalidates host cache at identical camera position");
+    pass_once(n);
+    CHECK(MEM8(fit + 0x80) == 0, "guest reset is consumed once");
 
     float stable_u0 = getf(U0), stable_v0 = getf(V0);
     void_shadow_texture_loaded();

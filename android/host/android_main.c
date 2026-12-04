@@ -445,6 +445,13 @@ JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeRenderScale(JNIEnv
     void_touch_set_render_scale(scale);
 }
 
+void void_port_request_render_scale_restore(void);
+JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeRestoreRenderScale(JNIEnv *env, jclass type)
+{
+    (void)env; (void)type;
+    void_port_request_render_scale_restore();
+}
+
 JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeCameraSensitivity(JNIEnv *env, jobject self, jfloat value)
 {
     (void)env; (void)self;
@@ -533,6 +540,30 @@ void void_android_army_actions(uint32_t generation,float x,float y)
         void_log("[touch] army actions callback failed");
     }
     if (attached) (*jvm)->DetachCurrentThread(jvm);
+}
+
+/* Copy words only. All engine text/window calls remain on the guest UI thread. */
+int void_android_resource_income_label(uint16_t *text, unsigned capacity)
+{
+    if (!jvm || !activity || capacity < 2) return 0;
+    JNIEnv *env = NULL;
+    int attached = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED;
+    if (attached && (*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK) return 0;
+    if (!env) return 0;
+    int count = 0;
+    jmethodID callback = (*env)->GetStaticMethodID(env, (jclass)activity, "resourceIncomeLabel", "()Ljava/lang/String;");
+    jstring label = callback ? (jstring)(*env)->CallStaticObjectMethod(env, (jclass)activity, callback) : NULL;
+    if (label && !(*env)->ExceptionCheck(env)) {
+        jsize length = (*env)->GetStringLength(env, label);
+        if (length > 0 && (unsigned)length < capacity) {
+            (*env)->GetStringRegion(env, label, 0, length, (jchar *)text);
+            count = length;
+        }
+    }
+    if (label) (*env)->DeleteLocalRef(env, label);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); count = 0; }
+    if (attached) (*jvm)->DetachCurrentThread(jvm);
+    return count;
 }
 
 void void_android_resource_panel(const int32_t stock[7], const int32_t income[7])

@@ -76,6 +76,15 @@ void void_menu_scene_attach(void)
 
 void void_menu_scene_tick(uint32_t screen)
 {
+    /* Run in every menu mode, including static menus and completed 3D scenes.
+     * The generated tick seam is on the guest game thread under its lock. */
+    extern void void_town_preload_menu_frame(void);
+    static uint32_t preload_frame;
+    if (menu.screen == screen && menu.thread == void_thread_id() && g_d3d_device &&
+        void_android_menu_ready() && preload_frame != g_d3d_device->frame + 1) {
+        preload_frame = g_d3d_device->frame + 1;
+        void_town_preload_menu_frame();
+    }
     if (menu.screen != screen || menu.mode != MENU_LOADING || !menu.scene || !g_d3d_device) return;
     if (!void_android_menu_ready()) return;
     uint32_t frame = g_d3d_device->frame;

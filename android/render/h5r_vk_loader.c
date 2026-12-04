@@ -18,6 +18,7 @@
 #include "replacements/vulkan_driver.h"
 #include <limits.h>
 #include <stdlib.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 
 #define H5R_TURNIP_DRIVER "libh5turnip.so"
@@ -40,6 +41,15 @@ int h5r_vk_driver_kind(void) { return driver_kind; }
 const char *h5r_vk_driver_name(void)
 {
     return driver_kind == H5R_VK_DRIVER_TURNIP ? "turnip" : driver_kind == H5R_VK_DRIVER_PANVK ? "panvk" : "system";
+}
+
+static int turnip_needs_sysmem(const char *model)
+{
+    const char *adreno = strstr(model, "Adreno");
+    if (!adreno) return 0;
+    while (*adreno && (*adreno < '0' || *adreno > '9')) ++adreno;
+    unsigned gpu = (unsigned)strtoul(adreno, NULL, 10);
+    return gpu >= 600 && gpu < 700;
 }
 
 static PFN_vkGetInstanceProcAddr open_driver(char *error, size_t size)
@@ -76,8 +86,16 @@ static PFN_vkGetInstanceProcAddr open_driver(char *error, size_t size)
         setenv("MESA_GRALLOC_LINEAR", wanted ? "1" : "0", 1);
         LOGVKL("PanVK linear window buffers: %s", wanted ? "on" : "off");
     } else {
-        /* Adreno 650 can hang in Turnip's GMEM path when the adventure map first renders. */
-        setenv("TU_DEBUG", "sysmem", 0);
+        /* Adreno 650 can hang on the first map in GMEM. Newer generations can
+         * use tiled rendering. Select before opening Mesa (it reads TU_DEBUG). */
+        char model[128] = "", policy[PROP_VALUE_MAX] = "";
+        FILE *gpu = fopen("/sys/class/kgsl/kgsl-3d0/gpu_model", "r");
+        if (gpu) { if (!fgets(model, sizeof model, gpu)) model[0] = 0; fclose(gpu); }
+        __system_property_get("debug.homm5.vk_sysmem", policy);
+        int sysmem = !strcmp(policy, "1") || (strcmp(policy, "0") && turnip_needs_sysmem(model));
+        if (sysmem) setenv("TU_DEBUG", "sysmem", 0);
+        LOGVKL("Turnip tiling: %s (model %s, TU_DEBUG=%s)", sysmem ? "sysmem" : "GMEM",
+            model, getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "");
     }
     const char *name = custom ? custom : panvk ? PORT_PANVK_DRIVER : H5R_TURNIP_DRIVER;
     if (snprintf(driver_path, sizeof driver_path, "%s%s%s", custom ? "" : driver_dir, custom ? "" : "/", name) >=

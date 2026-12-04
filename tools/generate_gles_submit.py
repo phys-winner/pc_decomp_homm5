@@ -1,8 +1,6 @@
 """Generate the GLES driver-call proxies from the NDK prototypes; --check verifies drift.
 
-glDrawElementsBaseVertex is emitted as a call through the resolved function pointer
-(h5r_draw_base_fn). Regenerating must not restore a direct 3.2 symbol call. eglSwapBuffers
-keeps the one-frame async reply. The ring core is the submit thread, affinity and swap retire.
+eglSwapBuffers keeps the one-frame async reply. The ring core is the submit thread, affinity and swap retire.
 """
 from pathlib import Path
 import re, argparse
@@ -18,7 +16,7 @@ names = sorted(set(re.findall(r'\b((?:gl|egl)[A-Z]\w*)\s*\(', source)))
 headers = '\n'.join((NDK/p).read_text() for p in ('GLES3/gl32.h','EGL/egl.h'))
 protos = {m[1]:(m[0].strip(),m[2].strip()) for m in re.findall(r'(?:GL_APICALL|EGLAPI)\s+(.+?)\s*(?:GL_APIENTRY|EGLAPIENTRY)\s+(\w+)\s*\(([^;]*?)\);',headers)}
 core = r'''/* Single-producer driver command ring. The guest owns all renderer/guest state;
- * only GL/EGL calls execute on the worker. Pointer arguments either live until a
+ * GL/EGL calls and private DXT conversion execute on the worker. Pointer arguments either live until a
  * synchronous reply or are copied into the command. Persistent mapped geometry
  * is populated before Draw returns and protected by the renderer's existing fences.
  * ToE: eglSwapBuffers does not reply. The worker stores the EGL error, and the
@@ -334,29 +332,6 @@ static EGLBoolean h5q_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface)
     h5r_renderer_presented();
     return EGL_TRUE;
 }''',
-    'glDrawElementsBaseVertex': r'''/* The worker calls the function pointer captured when the draw was queued.
- * A NULL pointer draws nothing. This is not the OpenGL ES 3.2 entry point. */
-typedef struct { h5r_draw_base_fn fn; GLenum mode; GLsizei count; GLenum type; const void *indices; GLint basevertex; } h5q_args_glDrawElementsBaseVertex;
-static h5r_draw_base_fn h5q_draw_base_fn;
-static void h5q_run_glDrawElementsBaseVertex(void *data)
-{
-    h5q_args_glDrawElementsBaseVertex *p = data;
-    if (p->fn) p->fn(p->mode, p->count, p->type, p->indices, p->basevertex);
-}
-static void h5q_glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint basevertex)
-{
-    h5r_draw_base_fn fn = h5q_draw_base_fn;
-    if (!fn) return;
-    if (!h5q_active) { fn(mode, count, type, indices, basevertex); return; }
-    h5q_args_glDrawElementsBaseVertex *p = h5q_begin(h5q_run_glDrawElementsBaseVertex, sizeof *p);
-    p->fn = fn;
-    p->mode = mode;
-    p->count = count;
-    p->type = type;
-    p->indices = indices;
-    p->basevertex = basevertex;
-    h5q_end(p, 0);
-}''',
 }
 wrappers=[]; defines=[]
 for name in names + list(extensions):
@@ -439,6 +414,62 @@ static int h5q_upload(GLenum target, GLint level, GLint x, GLint y, GLsizei w, G
     *p = (h5q_texture){target,format,type,level,x,y,w,h,depth,(uint32_t)compressed,(uint32_t)bytes};
     memcpy(p+1,data,(size_t)bytes);
     h5q_end(p,0);
+    return 1;
+}
+/* No image/backend/guest objects cross the queue: only immutable upload facts and
+ * tight DXT block rows. The worker's expanded pixels never return to the producer. */
+typedef struct h5q_dxt {
+    GLenum target, internal;
+    GLint level, x, y;
+    uint32_t w, h, row;
+    int conv, etc2;
+    const uint8_t *borrowed;       /* oversize only: synchronous reply protects lifetime */
+} h5q_dxt;
+static void h5q_run_dxt(void *data)
+{
+    h5q_dxt *p = data;
+    const uint8_t *blocks = p->borrowed ? p->borrowed : (const uint8_t *)(p + 1);
+    d3d_format f = {0};
+    f.conv = p->conv; f.gl_bits = 32;
+    void *rgba = NULL;
+    size_t bytes = 0;
+    const void *pixels = d3d_format_convert(&f, blocks, p->w, p->h, p->row, &rgba, &bytes, 0);
+    uint8_t *encoded = NULL;
+    if (!pixels) goto failed;
+    if (p->etc2) {
+        size_t size = ((size_t)p->w + 3u) / 4u * (((size_t)p->h + 3u) / 4u) * 16u;
+        encoded = (uint8_t *)malloc(size);
+        if (!encoded || !h5r_store_etc2_rgba(pixels, p->w, p->h, p->w * 4u, encoded)) goto failed;
+        glCompressedTexSubImage2D(p->target,p->level,p->x,p->y,p->w,p->h,p->internal,(GLsizei)size,encoded);
+    } else {
+        glTexSubImage2D(p->target,p->level,p->x,p->y,p->w,p->h,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+    }
+    free(encoded);
+    free(rgba);
+    GLenum e = glGetError();
+    static unsigned logged;
+    if (e && logged++ < 24) void_log("[h5r-gl] GL error %04X uploading queued DXT level %d", e, p->level);
+    return;
+failed:
+    free(encoded);
+    free(rgba);
+    void_log("[h5r-gl] queued DXT conversion failed (%ux%u level %d)", p->w, p->h, p->level);
+}
+static int h5q_upload_dxt(GLenum target, GLint level, GLint x, GLint y, uint32_t w, uint32_t h,
+    int conv, int etc2, GLenum internal, const uint8_t *data, uint32_t pitch)
+{
+    if (!h5q_active) return 0;
+    uint32_t row = (uint32_t)(((uint64_t)w + 3u) / 4u * (conv == CONV_DXT1 ? 8u : 16u));
+    uint32_t rows = (uint32_t)(((uint64_t)h + 3u) / 4u);
+    uint64_t bytes = (uint64_t)row * rows;
+    /* A record larger than the ring borrows the caller's blocks until its reply.
+     * Decode still runs on the worker. Include source padding in its pitch then. */
+    int reply = bytes > H5Q_BYTES - 1024u;
+    h5q_dxt *p = h5q_begin(h5q_run_dxt, sizeof *p + (reply ? 0 : (size_t)bytes));
+    *p = (h5q_dxt){target,internal,level,x,y,w,h,reply ? pitch : row,conv,etc2,reply ? data : NULL};
+    for (uint32_t r = 0; !reply && r < rows; ++r)
+        memcpy((uint8_t *)(p + 1) + (size_t)r * row, data + (size_t)r * pitch, row);
+    h5q_end(p, reply);
     return 1;
 }
 '''

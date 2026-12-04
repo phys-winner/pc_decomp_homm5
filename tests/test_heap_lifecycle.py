@@ -47,6 +47,8 @@ static size_t destroy_mspace(mspace space) {
     assert(locked && space->alive);space->alive=space->descriptor=0;
     --live_spaces;++destroys;return 64;
 }
+/* This lifecycle-only oracle runs with quarantine disabled. */
+static void heap_quarantine_forget(uint32_t handle) {(void)handle;}
 #include "heaps_actual.h"
 int main(void) {
     fail_create=1;assert(!void_heap_create(0,0) && !heap_count && !live_spaces);

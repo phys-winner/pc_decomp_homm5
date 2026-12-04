@@ -72,6 +72,17 @@ public final class LauncherHooks implements PortHooks {
     private static final java.util.regex.Pattern MIDGARD =
         java.util.regex.Pattern.compile("\\bMali[- ]T[678][0-9]{2}\\b", java.util.regex.Pattern.CASE_INSENSITIVE);
 
+    /** Called before the base reads its per-edition renderer choice, including after the probe. */
+    @Override public String renderer(Context context) {
+        if (context instanceof org.homm5.port.launcher.LauncherActivity && storage(context)) {
+            File base = new File(android.os.Environment.getExternalStorageDirectory(), "HeroesV");
+            for (String id : Games.IDS)
+                org.homm5.port.launcher.GlesBlackConsumer.consume(context, id,
+                    new File(new File(base, Games.userdata(id)), "gles-black"), this);
+        }
+        return null; // The shared launcher owns the choices, not the game's port_settings*.
+    }
+
     @Override public String rendererProblem(Context context, String mode, String gpu, String driver) {
         if (!"vulkan".equals(mode)) return null;
         boolean ru = context.getResources().getConfiguration().getLocales().get(0).getLanguage().equals("ru");

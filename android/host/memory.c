@@ -38,7 +38,7 @@ enum { ST_FREE = 0, ST_RESERVE = 1, ST_COMMIT = 2 };
 
 static uint8_t page_state[PAGES];
 static uint16_t page_protect[PAGES];   /* Win32 PAGE_* of committed pages */
-static uint32_t page_alloc[PAGES];     /* allocation base (VA >> 12), 0 if free */
+static uint32_t page_alloc[PAGES];     /* allocation base (VA >> 12); ignored for ST_FREE */
 static uint16_t alloc_protect[PAGES];  /* initial protection, valid at the base */
 static uint8_t granule_used[GRANULES];
 static pthread_mutex_t vm_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -231,16 +231,66 @@ static int reserve_exact(uint32_t address, uint32_t size, uint32_t protect)
     return 1;
 }
 
+/* Caller holds vm_lock; the native reservation has already been reset. */
+static void unreserve_metadata(uint32_t address, uint32_t span)
+{
+    set_pages(address >> 12, span >> 12, ST_FREE, 0, 0);
+    uint32_t end = (uint32_t)(((uint64_t)address + span + GUEST_GRANULARITY - 1) >> 16);
+    for (uint32_t g = address >> 16; g < end; ++g) granule_used[g] = 0;
+}
+
 static int unreserve(uint32_t address, uint32_t span)
 {
     if (mmap(GPTR(address), span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
         void_log("[void] cannot release guest memory %08X+%08X: %s", address, span, strerror(errno));
         return 0;
     }
-    set_pages(address >> 12, span >> 12, ST_FREE, 0, 0);
-    uint32_t end = (uint32_t)(((uint64_t)address + span + GUEST_GRANULARITY - 1) >> 16);
-    for (uint32_t g = address >> 16; g < end; ++g) granule_used[g] = 0;
+    unreserve_metadata(address, span);
     return 1;
+}
+
+/* Machine-owned entry/exit. src is host memory owned by the caller throughout.
+ * ST_FREE plus occupied granules is an unpublished reservation: find_free and
+ * reserve_exact cannot reuse it; commit/free/protect reject the free pages.
+ * No vm_lock survives a machine reacquire (another owner may need vm_lock). */
+uint32_t void_vm_copy_view(const void *src, uint32_t size)
+{
+    uint64_t rounded = ((uint64_t)size + GUEST_PAGE - 1) & ~(uint64_t)(GUEST_PAGE - 1);
+    if (!size || rounded > user_top) { void_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    uint32_t span = (uint32_t)rounded;
+    pthread_mutex_lock(&vm_lock);
+    uint32_t base = find_free(span, 0);
+    if (!base || !reserve_exact(base, span, PAGE_READWRITE_)) {
+        pthread_mutex_unlock(&vm_lock);
+        void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_);
+        return 0;
+    }
+    /* Preserve the original allocation protection (READWRITE), but hide the
+     * pages until their contents and final READONLY native protection exist. */
+    set_pages(base >> 12, span >> 12, ST_FREE, 0, 0);
+    pthread_mutex_unlock(&vm_lock);
+    void_blocking_begin();
+    int ok = !mprotect(GPTR(base), span, PROT_READ | PROT_WRITE);
+    if (ok) {
+        /* A guest write into this unpublished fresh range requires a guest use-after-free. */
+        memcpy(GPTR(base), src, size);
+        ok = !mprotect(GPTR(base), span, PROT_READ);
+    }
+    int error = errno;
+    if (!ok && mmap(GPTR(base), span, PROT_NONE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED)
+        void_fatal("cannot reset unpublished guest view");
+    void_blocking_end();
+    pthread_mutex_lock(&vm_lock);
+    if (ok) set_pages(base >> 12, span >> 12, ST_COMMIT, PAGE_READONLY_, base >> 12);
+    else unreserve_metadata(base, span);
+    pthread_mutex_unlock(&vm_lock);
+    if (!ok) {
+        void_log("[void] cannot prepare private view: %s", strerror(error));
+        void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_);
+        return 0;
+    }
+    return base;
 }
 
 uint32_t void_vm_alloc(uint32_t address, uint32_t size, uint32_t type, uint32_t protect)
@@ -448,7 +498,60 @@ uint32_t void_vm_map_file(int fd, uint64_t offset, uint32_t size, int writable, 
 
 int void_vm_unmap_file(uint32_t address)
 {
-    return void_vm_free(address & ~(GUEST_PAGE - 1), 0, MEM_RELEASE_);
+    address &= ~(GUEST_PAGE - 1);
+    if (address >= user_top) return void_vm_free(address, 0, MEM_RELEASE_);
+    pthread_mutex_lock(&vm_lock);
+    uint32_t page = address >> 12, end = page;
+    if (page_state[page] != ST_COMMIT || page_alloc[page] != page) goto locked_fallback;
+    while (end < PAGES && page_state[end] != ST_FREE && page_alloc[end] == page) {
+        /* Unusual mixed reserve/commit views keep the existing locked path;
+         * uniform committed views need no allocation for a rollback snapshot. */
+        if (page_state[end] != ST_COMMIT) goto locked_fallback;
+        ++end;
+    }
+    uint32_t span = (end - page) << 12;
+    /* Revoke raw guest accesses while still owning the machine and vm_lock.
+     * host_protect rounds to host pages and rolls back a partial failure. */
+    if (!host_protect(page, end - 1, PROT_NONE)) {
+        pthread_mutex_unlock(&vm_lock);
+        void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_);
+        return 0;
+    }
+    /* Retire access before dropping the machine. Keep occupied granules until
+     * mmap finishes so neither exact reservations nor find_free can reuse it.
+     * Retain alloc/protect metadata for rollback, hidden by ST_FREE. */
+    memset(page_state + page, ST_FREE, end - page);
+    pthread_mutex_unlock(&vm_lock);
+    void_blocking_begin();
+    int ok = mmap(GPTR(address), span, PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+    int error = errno;
+    void_blocking_end();
+    pthread_mutex_lock(&vm_lock);
+    if (ok) unreserve_metadata(address, span);
+    else {
+        /* Restore host permissions from retained metadata before publishing COMMIT. */
+        uint32_t host_end = (end + host_pages - 1) / host_pages * host_pages;
+        for (uint32_t p = page - page % host_pages; p < host_end; p += host_pages) {
+            int previous = 0;
+            for (uint32_t q = p; q < p + host_pages; ++q)
+                if ((q >= page && q < end) || page_state[q] == ST_COMMIT)
+                    previous |= host_prot(page_protect[q]);
+            if (mprotect(GPTR(p << 12), (size_t)host_pages << 12, previous))
+                void_fatal("cannot restore guest view protection after mmap failure");
+        }
+        memset(page_state + page, ST_COMMIT, end - page);
+    }
+    pthread_mutex_unlock(&vm_lock);
+    if (!ok) {
+        void_log("[void] cannot release guest view %08X+%08X: %s", address, span, strerror(error));
+        void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_);
+    }
+    return ok;
+
+locked_fallback:
+    pthread_mutex_unlock(&vm_lock);
+    return void_vm_free(address, 0, MEM_RELEASE_);
 }
 
 static int range_access(uint32_t address, uint32_t size, int write)
@@ -560,6 +663,7 @@ static int guest_sys_free(void *p, size_t size)
 
 /* A heap handle is the guest VA of a small descriptor, so it looks like the
  * pointer-valued HANDLE Windows returns. */
+static void heap_quarantine_forget(uint32_t handle);
 #define MAX_HEAPS 256
 #define BLOCK_MAGIC 0x48454150u      /* 'HEAP' */
 typedef struct { uint32_t handle; mspace space; } heap_t;
@@ -615,6 +719,7 @@ int void_heap_destroy(uint32_t handle)
     pthread_mutex_lock(&heap_lock);
     heap_t *h = heap_find(handle);
     if (!h || h == __atomic_load_n(&process_heap, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&heap_lock); return 0; }
+    heap_quarantine_forget(handle);
     destroy_mspace(h->space);
     h->space = NULL;
     pthread_mutex_unlock(&heap_lock);
@@ -657,13 +762,167 @@ static int block_valid(uint32_t handle, uint32_t block)
         MEM32(block - 4) == (BLOCK_MAGIC ^ handle);
 }
 
+/* No allocation, stack scan, or ring lock on the disabled path. The file is
+ * read once per engine process; publish only after initialization completes. */
+#define QUARANTINE_ENTRIES 65536u
+#define QUARANTINE_BYTES (64u * 1024u * 1024u)
+typedef struct {
+    uint32_t block, size, handle, caller, stack[8], stack_count;
+    mspace space;
+} quarantine_entry;
+static int quarantine_mode = -1;
+static pthread_mutex_t quarantine_lock = PTHREAD_MUTEX_INITIALIZER;
+static quarantine_entry *quarantine;
+static uint32_t quarantine_head, quarantine_count, quarantine_bytes, poison_page;
+
+static int heap_quarantine_enabled(void)
+{
+    int mode = __atomic_load_n(&quarantine_mode, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(mode >= 0, 1)) return mode;
+    int expected = -1;
+    if (__atomic_compare_exchange_n(&quarantine_mode, &expected, -2, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        char path[1024];
+        const char *directory = void_data_dir();
+        int length = directory ? snprintf(path, sizeof path, "%s/heap-quarantine", directory) : -1;
+        FILE *file = length >= 0 && (size_t)length < sizeof path ? fopen(path, "rb") : NULL;
+        mode = 0;
+        if (file) {
+            fclose(file);
+            quarantine = calloc(QUARANTINE_ENTRIES, sizeof *quarantine);
+            poison_page = void_vm_alloc(0, GUEST_PAGE, MEM_RESERVE_ | MEM_COMMIT_, PAGE_READWRITE_);
+            if (quarantine && poison_page) {
+                for (uint32_t off = 0; off < GUEST_PAGE; off += 4)
+                    MEM32(poison_page + off) = 0x0BAD0000u + off;
+                mode = 1;
+                void_log("[heap] quarantine on: %u entries, %u MiB", QUARANTINE_ENTRIES, QUARANTINE_BYTES >> 20);
+            } else {
+                free(quarantine); quarantine = NULL;
+                if (poison_page) void_vm_free(poison_page, 0, MEM_RELEASE_);
+                poison_page = 0;
+                void_log("[heap] quarantine unavailable: allocation failed");
+            }
+        }
+        __atomic_store_n(&quarantine_mode, mode, __ATOMIC_RELEASE);
+    } else {
+        do { mode = __atomic_load_n(&quarantine_mode, __ATOMIC_ACQUIRE); } while (mode < 0);
+    }
+    return mode;
+}
+
+/* Caller holds quarantine_lock. Store the mspace too: eviction never takes
+ * heap_lock. Heap destruction takes heap_lock then removes records here. */
+static void heap_quarantine_evict(void)
+{
+    quarantine_entry *entry = &quarantine[quarantine_head];
+    quarantine_bytes -= entry->size;
+    mspace_free(entry->space, GPTR(entry->block - 8));
+    quarantine_head = (quarantine_head + 1) % QUARANTINE_ENTRIES;
+    --quarantine_count;
+}
+
+static void heap_quarantine_forget(uint32_t handle)
+{
+    if (__atomic_load_n(&quarantine_mode, __ATOMIC_ACQUIRE) != 1) return;
+    pthread_mutex_lock(&quarantine_lock);
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < quarantine_count; ++i) {
+        quarantine_entry entry = quarantine[(quarantine_head + i) % QUARANTINE_ENTRIES];
+        if (entry.handle == handle) quarantine_bytes -= entry.size;
+        else quarantine[(quarantine_head + kept++) % QUARANTINE_ENTRIES] = entry;
+    }
+    quarantine_count = kept;
+    pthread_mutex_unlock(&quarantine_lock);
+}
+
+static void heap_quarantine_log(const quarantine_entry *entry, const char *reason, const char *location)
+{
+    char stack[8 * 9 + 1];
+    size_t used = 0;
+    stack[0] = 0;
+    for (uint32_t i = 0; i < entry->stack_count; ++i)
+        used += (size_t)snprintf(stack + used, sizeof stack - used, " %08X", entry->stack[i]);
+    void_log("[heap] %s freed block %08X size %u (%s): freed by %08X stack%s",
+             reason, entry->block, entry->size, location, entry->caller, stack);
+}
+
+/* Caller holds quarantine_lock, including validation and header invalidation. */
+static void heap_quarantine_push(mspace space, uint32_t handle, uint32_t block)
+{
+    uint32_t size = MEM32(block - 8);
+    MEM32(block - 4) = 0;
+    /* A single oversized block cannot fit the byte budget. Drain older entries
+     * and release it immediately rather than exceeding the configured bound. */
+    while (quarantine_count && (quarantine_count == QUARANTINE_ENTRIES ||
+           size > QUARANTINE_BYTES - quarantine_bytes)) heap_quarantine_evict();
+    if (size > QUARANTINE_BYTES) { mspace_free(space, GPTR(block - 8)); return; }
+    for (uint32_t off = 0; off + 4 <= size; off += 4) MEM32(block + off) = poison_page;
+    memset(GPTR(block + (size & ~3u)), 0xCC, size & 3u);
+    quarantine_entry *entry = &quarantine[(quarantine_head + quarantine_count++) % QUARANTINE_ENTRIES];
+    *entry = (quarantine_entry){ .block = block, .size = size, .handle = handle,
+                                .caller = g_cur_func, .space = space };
+    for (uint32_t i = 0; i < 64 && entry->stack_count < 8; ++i) {
+        if (g_esp > UINT32_MAX - 4 * i || !void_vm_readable(g_esp + 4 * i, 4)) break;
+        uint32_t value = MEM32(g_esp + 4 * i);
+        if (void_in_image(value)) entry->stack[entry->stack_count++] = value;
+    }
+    quarantine_bytes += size;
+}
+
+void void_heap_quarantine_report(void)
+{
+    static _Thread_local int reported;
+    /* Fatal may originate inside dlmalloc while this thread owns the ring.
+     * Never wait on a lock in the crash path. Avoid repeating lift_trap's report. */
+    if (__atomic_load_n(&quarantine_mode, __ATOMIC_ACQUIRE) != 1 || reported ||
+        pthread_mutex_trylock(&quarantine_lock)) return;
+    reported = 1;
+    const uint32_t regs[] = {g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_ebp};
+    const char *names[] = {"eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"};
+    unsigned shown = 0;
+    for (unsigned r = 0; r < 7 && shown < 8; ++r) {
+        for (int off = -4; off <= 0x80 && shown < 8; off += 4) {
+            uint32_t value = regs[r];
+            if (off >= 0) {
+                if (value > UINT32_MAX - (uint32_t)off || !void_vm_readable(value + off, 4)) continue;
+                value = MEM32(value + off);
+            }
+            for (uint32_t i = 0; i < quarantine_count; ++i) {
+                quarantine_entry *entry = &quarantine[(quarantine_head + i) % QUARANTINE_ENTRIES];
+                if (value < entry->block || value - entry->block >= entry->size) continue;
+                char location[80];
+                if (off < 0) snprintf(location, sizeof location, "%s", names[r]);
+                else snprintf(location, sizeof location, "%s/+0x%X", names[r], off);
+                heap_quarantine_log(entry, "trap uses", location);
+                ++shown;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&quarantine_lock);
+}
+
 int void_heap_free(uint32_t handle, uint32_t block)
 {
     if (!block) return 1;
     mspace space = heap_space(handle);
+    int quarantined = heap_quarantine_enabled();
+    if (quarantined) pthread_mutex_lock(&quarantine_lock);
     if (!space || !block_valid(handle, block)) {
         void_log("[void] HeapFree(%08X, %08X): not a block of this heap (caller %08X)", handle, block, g_cur_func);
+        if (quarantined) {
+            for (uint32_t i = 0; i < quarantine_count; ++i) {
+                quarantine_entry *entry = &quarantine[(quarantine_head + i) % QUARANTINE_ENTRIES];
+                if (entry->block == block) { heap_quarantine_log(entry, "double free of", "HeapFree"); break; }
+            }
+            pthread_mutex_unlock(&quarantine_lock);
+        }
         return 0;
+    }
+    if (quarantined) {
+        heap_quarantine_push(space, handle, block);
+        pthread_mutex_unlock(&quarantine_lock);
+        return 1;
     }
     MEM32(block - 4) = 0;
     mspace_free(space, GPTR(block - 8));
@@ -678,6 +937,19 @@ uint32_t void_heap_size(uint32_t handle, uint32_t block)
 
 uint32_t void_heap_realloc(uint32_t handle, uint32_t block, uint32_t size, int zero, int in_place_only)
 {
+    if (!in_place_only && heap_quarantine_enabled()) {
+        /* Try the original address first; a move must not let realloc free the
+         * old chunk before its contents and first-free provenance are retained. */
+        uint32_t same = void_heap_realloc(handle, block, size, zero, 1);
+        if (same) return same;
+        if (!heap_space(handle) || !block_valid(handle, block) || size > 0x7FF00000u) return 0;
+        uint32_t old_size = MEM32(block - 8);
+        uint32_t moved = void_heap_alloc(handle, size, zero);
+        if (!moved) return 0;
+        memcpy(GPTR(moved), GPTR(block), old_size < size ? old_size : size);
+        void_heap_free(handle, block);
+        return moved;
+    }
     mspace space = heap_space(handle);
     if (!space || !block_valid(handle, block) || size > 0x7FF00000u) return 0;
     uint32_t old = MEM32(block - 8);

@@ -47,6 +47,8 @@ static void d3d_gl_fill(d3d_surface *target, const uint32_t *rect, uint32_t colo
 }
 
 static uint32_t void_call_guest_this(uint32_t va, uint32_t scene, int n, const uint32_t *args);
+static unsigned preload_ticks;
+static void void_town_preload_menu_frame(void) { ++preload_ticks; }
 #include "main_menu_impl.h"
 
 enum { SCREEN = 3, SCENE = 5, VIEW = 1, ARENA = 0x200, ACTORS = 0x300 };
@@ -114,12 +116,13 @@ int main(void)
         void_menu_clear(SCREEN);
         assert(loaded == 0);
     }
+    assert(preload_ticks == 2);
     void_menu_scene_tick(SCREEN + 1);
-    assert(loaded == 0);
+    assert(loaded == 0 && preload_ticks == 2);
     void_menu_scene_tick(SCREEN);
     void_menu_scene_tick(SCREEN);
     void_menu_clear(SCREEN);
-    assert(loaded == 1 && clears == 3 && attached == 1);
+    assert(loaded == 1 && clears == 3 && attached == 1 && preload_ticks == 3);
     ++mock_device.frame;
     void_menu_scene_tick(SCREEN);
     void_menu_clear(SCREEN);

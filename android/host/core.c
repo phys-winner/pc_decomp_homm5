@@ -214,6 +214,8 @@ static int in_image(uint32_t va)
     return 0;
 }
 
+int void_in_image(uint32_t va) { return in_image(va); }
+
 void void_granny_native_init(void);
 void void_particle_native_init(void);
 void void_worldpose_native_init(void);
@@ -568,6 +570,7 @@ _Noreturn void void_fatal(const char *fmt, ...)
     va_end(ap);
     void_log("[void] FATAL: %s", message);
     if (!atomic_exchange(&dumping, 1)) {
+        void_heap_quarantine_report();
         log_caller_backtrace();
         void_dump_state(message);
     }
@@ -577,6 +580,9 @@ _Noreturn void void_fatal(const char *fmt, ...)
 
 void void_lift_trap(uint32_t address, const char *instruction)
 {
+    if (address >= 0x0BAD0000u && address < 0x0BAD1000u)
+        void_log("[heap] call through poisoned vtable slot +0x%X", address - 0x0BAD0000u);
+    void_heap_quarantine_report();
     const char *name = void_thunk_name(address);
     void_fatal("guest trap at %08X%s%s: %s (caller %08X)", address, name ? " " : "", name ? name : "",
         instruction, g_cur_func);

@@ -38,6 +38,7 @@ typedef struct {
     struct { uint32_t widget, window, placement; float width, height, x, y; } modal;
 } scale_layer;
 static scale_layer layers[64];
+static unsigned resource_check_pump;
 static unsigned next_layer, drawing_layer;
 static struct { uint32_t method; void_fn original; } layer_draw_hooks[64];
 
@@ -99,12 +100,22 @@ static uint32_t scale_modal_widget(uint32_t root)
     return scale_read32(root - 0xF8 + 0x1F4);
 }
 
-static void scale_draw_in_canvas(void_fn draw, float width, float height)
+static void scale_resource_text(uint32_t window, unsigned depth, unsigned *remaining, int inside);
+
+static void scale_draw_in_canvas(void_fn draw, float width, float height, uint32_t root)
 {
     const float saved_w = MEMF(0x00F74BE0u), saved_h = MEMF(0x00F74BE4u);
     MEMF(0x00F74BE0u) = width;
     MEMF(0x00F74BE4u) = height;
     ++drawing_layer;
+    /* A stock setter can rebuild a covered map's CML using the town/modal
+       canvas. Retaining the map's geometry does not retain those glyphs.
+       Check immediately before drawing, on this layer's own canvas. */
+    void_regs saved;
+    void_regs_save(&saved);
+    unsigned remaining = 4096;
+    if (root) scale_resource_text(root - 0xF8, 0, &remaining, 0);
+    void_regs_load(&saved);
     draw();
     --drawing_layer;
     MEMF(0x00F74BE0u) = saved_w;
@@ -122,12 +133,12 @@ static void scale_layer_draw(void)
     for (unsigned i = 0; i < sizeof layers / sizeof *layers; ++i) {
         const scale_layer *layer = &layers[i];
         if (layer->window == g_ecx && layer->width > 0 && scale_layer_live(layer)) {
-            scale_draw_in_canvas(draw, layer->width, layer->height);
+            scale_draw_in_canvas(draw, layer->width, layer->height, layer->root);
             return;
         }
         if (layer->modal.window == g_ecx && scale_layer_live(layer) &&
             scale_modal_widget(layer->root) == layer->modal.widget) {
-            scale_draw_in_canvas(draw, layer->modal.width, layer->modal.height);
+            scale_draw_in_canvas(draw, layer->modal.width, layer->modal.height, 0);
             return;
         }
     }
@@ -1010,6 +1021,56 @@ static void scale_refresh_window(uint32_t window, unsigned depth, unsigned *rema
     }
 }
 
+/* Resource counts are refreshed independently of CWindow::Layout. The cache
+   keys are stamped by the edition's patched CText/UITextView CML builders;
+   compare absolute physical/virtual ratios, never multiply existing sizes. */
+static void scale_resource_text(uint32_t window, unsigned depth, unsigned *remaining, int inside)
+{
+    if (depth == 64 || !*remaining || !void_vm_readable(window, 0xAC)) return;
+    --*remaining;
+    /* inside 2/3: one walk after a screen change. Static-text labels stamp the
+       physical backbuffer (ABE860 / B29090), so a town SetText can rebuild
+       their glyphs on the town canvas without a ratio mismatch. */
+    int force_static = inside >= 2;
+    if (force_static) inside -= 2;
+    uint32_t placement = scale_placement(window);
+    if (placement && (scale_named(placement, "resource-bar") ||
+                      scale_named(placement, "PortDailyIncome"))) inside = 1;
+    if (inside) {
+        uint32_t refresh = scale_read32(scale_read32(window) + 4), keys = 0;
+        if (refresh == 0x00A4E570u) {
+            uint32_t text = scale_read32(window + 0x70);
+            if (text && void_vm_readable(text, 0x78) &&
+                scale_has_text(MEM32(text + 4), MEM32(text + 8))) keys = text + 0x68;
+        } else if (refresh == 0x00B95AC0u && void_vm_readable(window + 0x100, 0x28) &&
+                   scale_has_text(MEM32(window + 0x10C), MEM32(window + 0x110))) {
+            keys = window + 0x11C;
+        } else if (refresh == 0x00ABE980u && void_vm_readable(window + 0x104, 0x1C)) {
+            /* ABE860 compares +0x118/+0x11C with the physical backbuffer
+               (B29090). A town SetText rebuilds the glyphs on the town canvas
+               and stamps the same backbuffer, so the ratio check never sees it. */
+            uint32_t payload = scale_read32(window + 0x104);
+            if (force_static && payload && void_vm_readable(payload, 0x40))
+                keys = window + 0x118;
+        }
+        int static_text = refresh == 0x00ABE980u && keys;
+        if (keys && (static_text ||
+                     MEMF(keys) != (float)(MEMF(0x00F74BF0u) / MEMF(0x00F74BE0u)) ||
+                     MEMF(keys + 4) != (float)(MEMF(0x00F74BF4u) / MEMF(0x00F74BE4u)))) {
+            scale_refresh_window(window, depth, remaining);
+            return;
+        }
+    }
+    for (unsigned i = 0; *remaining; ++i) {
+        uint32_t begin = scale_read32(window + 0xA4), end = scale_read32(window + 0xA8);
+        if (!begin || end < begin || (end - begin) % 4 || (end - begin) / 4 > 4096 ||
+            i >= (end - begin) / 4 || !void_vm_readable(begin, end - begin)) break;
+        uint32_t child = MEM32(begin + i * 4);
+        if (child != window && !scale_pending_removal(window, child))
+            scale_resource_text(child, depth + 1, remaining, inside + (force_static ? 2 : 0));
+    }
+}
+
 static void scale_refresh_text(void)
 {
     if (!void_dispatch_find(0x00D119FCu) || !void_dispatch_find(0x008384D0u)) return;
@@ -1304,6 +1365,24 @@ static int scale_pump(uint32_t screen)
             layer->height = wanted_h;
             layer->requested = requested;
             layer->percent = percent;
+        }
+        /* Stock/income labels refreshed while a town or dialog covered this screen keep
+           that canvas's glyphs, and a retained layout never relays them out: check them
+           on this screen's own canvas every 8th pump (cheap key comparison). */
+        if (scale_read32(screen) != 0x00E34674u && (++resource_check_pump & 7) == 0) {
+            uint32_t root = layer && layer->root ? layer->root : (screen ? scale_read32(screen + 0xA0) : 0);
+            if (root >= 0xF8 && void_vm_readable(root - 0xF8, 0xAC)) {
+                static uint32_t seen_type, epoch, applied;
+                uint32_t type = scale_read32(screen);
+                if (type != seen_type) { seen_type = type; ++epoch; }
+                int force_static = epoch != applied;
+                void_regs saved;
+                void_regs_save(&saved);
+                unsigned remaining = 4096;
+                scale_resource_text(root - 0xF8, 0, &remaining, force_static ? 2 : 0);
+                if (force_static) applied = epoch;
+                void_regs_load(&saved);
+            }
         }
         /* Arm the battle lens before labels or deployment widgets are visible, at every UI scale. */
         if (scale_read32(screen) == 0x00E1DA84u)

@@ -2099,35 +2099,71 @@ WINAPI_EXPORT(K32, MapViewOfFile, 5)
             !__atomic_load_n(&archive_cache_disabled, __ATOMIC_ACQUIRE);
         if (cached && m->cached && offset >= m->cached_offset &&
             offset - m->cached_offset <= m->cached_size && size <= m->cached_size - (offset - m->cached_offset)) {
-            va = void_vm_alloc(0, (uint32_t)size, 0x3000u, 0x04u);
-            if (va) memcpy(GPTR(va), m->cached + (offset - m->cached_offset), (size_t)size);
+            /* Take ownership, not a borrowed pointer: CloseHandle or another
+             * miss may destroy/replace this cache while the machine is free. */
+            uint32_t handle = ARG(0), cached_size = m->cached_size;
+            uint64_t identity = m->identity, cached_offset = m->cached_offset;
+            uint8_t *block = m->cached;
+            m->cached = NULL; m->cached_size = 0;
+            va = void_vm_copy_view(block + (offset - cached_offset), (uint32_t)size);
+            /* copy_view returns owning the machine, including on failure. */
+            void_object *current = void_handle_get(handle, VOID_OBJ_MAPPING);
+            mapping_t *live = current ? current->data : NULL;
+            if (live && live->identity == identity) {
+                if (!live->cached && !__atomic_load_n(&archive_cache_disabled, __ATOMIC_ACQUIRE)) {
+                    live->cached = block; block = NULL;
+                    live->cached_offset = cached_offset; live->cached_size = cached_size;
+                }
+                m = live;                       /* only needed by the failure fallback */
+            } else if (!va) {
+                free(block);
+                return 0;                       /* never dereference the old mapping */
+            }
+            free(block);
         }
         if (!va) {
             /* Its own descriptor: the mapping may be closed by another thread meanwhile. */
             read_fd = dup(m->fd);
-            va = read_fd >= 0 ? void_vm_alloc(0, (uint32_t)size, 0x3000u, 0x04u) : 0;
-            if (va) {
+            if (read_fd >= 0) {
                 uint64_t identity = m->identity;
                 uint32_t handle = ARG(0);
                 uint64_t read_size = cached ? (m->size - offset < ARCHIVE_READ_AHEAD ? m->size - offset : ARCHIVE_READ_AHEAD) : size;
                 if (read_size < size) read_size = size;
                 uint8_t *block = cached ? malloc((size_t)read_size) : NULL;
                 if (!block) read_size = size;
-                uint8_t *target = block ? block : GPTR(va);
+                /* Snapshot mapping/cache metadata before releasing: m can be
+                 * destroyed or its cache replaced while we allocate/read. VM
+                 * reservations and protection changes have their own vm_lock;
+                 * this fresh view is private until its address is returned. */
                 void_blocking_begin();
+                va = void_vm_alloc(0, (uint32_t)size, 0x3000u, 0x04u);
+                uint8_t *target = block ? block : GPTR(va);
                 uint64_t done = 0;
-                int failed = 0;
-                while (done < read_size) {
+                int failed = !va;
+                while (!failed && done < read_size) {
                     ssize_t got = pread(read_fd, target + done, (size_t)(read_size - done), (off_t)(offset + done));
                     if (got < 0 && errno == EINTR) continue;
                     if (got < 0) { failed = 1; break; }
                     if (got == 0) break;          /* past the end: zero-filled, as a mapping */
                     done += (uint64_t)got;
                 }
-                void_blocking_end();
                 if (block && !failed) {
                     memset(block + done, 0, (size_t)(read_size - done));
                     memcpy(GPTR(va), block, (size_t)size);
+                }
+                if (failed && va) {
+                    /* A read error is not data: let the real mapping report it. */
+                    void_vm_free(va, 0, 0x8000u);
+                    va = 0;
+                }
+                if (va) {
+                    uint32_t old = 0;
+                    void_vm_protect(va, (uint32_t)size, 0x02u, &old);
+                    close(read_fd); read_fd = -1;
+                }
+                /* On failure keep the owned fd for the mmap fallback below. */
+                void_blocking_end();
+                if (block && !failed) {
                     /* The original handle can have been closed and reused during I/O. */
                     void_object *current = void_handle_get(handle, VOID_OBJ_MAPPING);
                     mapping_t *live = current ? current->data : NULL;
@@ -2137,20 +2173,24 @@ WINAPI_EXPORT(K32, MapViewOfFile, 5)
                     }
                 }
                 free(block);
-                if (failed) {
-                    /* A read error is not data: let the real mapping report it. */
-                    void_vm_free(va, 0, 0x8000u);
-                    va = 0;
-                }
             }
         }
-        if (va) {
-            uint32_t old = 0;
-            void_vm_protect(va, (uint32_t)size, 0x02u, &old);
+    }
+    if (!va) {
+        /* No release has happened if dup failed above. Once released, use only
+         * the owned descriptor, never the potentially freed mapping object. */
+        if (read_fd < 0) read_fd = dup(m->fd);
+        if (read_fd >= 0) {
+            void_blocking_begin();
+            va = void_vm_map_file(read_fd, offset, (uint32_t)size, writable, shared);
+            close(read_fd); read_fd = -1;
+            void_blocking_end();
+        } else {
+            /* Descriptor exhaustion: no hand-over occurred, so m is still
+             * live. Preserve the mapping fallback with the machine held. */
+            va = void_vm_map_file(m->fd, offset, (uint32_t)size, writable, shared);
         }
     }
-    if (!va) va = void_vm_map_file(read_fd >= 0 ? read_fd : m->fd, offset, (uint32_t)size, writable, shared);
-    if (read_fd >= 0) close(read_fd);
     void_perf_add(VOID_PERF_FILE_MAP, void_perf_now_ns() - start, size);
     /* A verbose map load emits thousands of these lines. The log lives on
      * shared storage too: writing it (or waiting for a diagnostic writer's

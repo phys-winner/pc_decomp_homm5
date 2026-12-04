@@ -448,8 +448,46 @@ void void_blocking_end(void)
     void_regs_load(&t->regs);
 }
 
+/* Debug flag file `lock-stress` (optional decimal quantum, default 512): after
+ * each yield point the backedge counter restarts close to RECOMP_YIELD_EVERY,
+ * so contended guest threads hand the machine over ~quantum loop iterations
+ * apart (jittered) instead of every 65536. Race stress, off by default. */
+static _Atomic int stress_quantum = -1;
+static uint32_t stress_seed = 0x9E3779B9u;
+
+static int lock_stress_quantum(void)
+{
+    int q = atomic_load_explicit(&stress_quantum, memory_order_relaxed);
+    if (q >= 0) return q;
+    q = 0;
+    const char *directory = void_data_dir();
+    char path[1024];
+    int length = directory ? snprintf(path, sizeof path, "%s/lock-stress", directory) : -1;
+    if (length >= 0 && (size_t)length < sizeof path) {
+        FILE *file = fopen(path, "rb");
+        if (file) {
+            int value = 0;
+            q = fscanf(file, "%d", &value) == 1 && value >= 16 && value <= 32768 ? value : 512;
+            fclose(file);
+        }
+    }
+    if (q) void_log("[threads] lock-stress on: hand-over quantum ~%d backedges", q);
+    atomic_store_explicit(&stress_quantum, q, memory_order_relaxed);
+    return q;
+}
+
+static void lock_stress_rearm(void)
+{
+    int q = lock_stress_quantum();
+    if (!q) return;
+    stress_seed = stress_seed * 1664525u + 1013904223u;
+    uint32_t next = (uint32_t)q / 2u + (stress_seed >> 8) % (uint32_t)q;
+    g_backedges = RECOMP_YIELD_EVERY - (next ? next : 1u);
+}
+
 static void yield_hook(void)
 {
+    lock_stress_rearm();
     if (!machine_contended()) return;
     void_thread *t = t_self;
     if (!t || t->depth <= 0) void_fatal("yield outside the guest machine");

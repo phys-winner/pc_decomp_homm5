@@ -80,12 +80,16 @@ typedef struct {
 static unsigned back_input(void *opaque, z_const unsigned char **buffer)
 {
     back_callbacks *c = opaque;
+    /* inflateBack runs without the machine. The callback cell, VM tables and
+     * void_call_guest all require our thread's registers to be loaded first. */
+    void_blocking_end();
     uint32_t cell = c->stream->token + 4;
     MEM32(cell) = 0;
     const uint32_t args[] = {c->in_desc, cell};
     uint32_t count = void_call_guest(c->input, 2, args, 0), pointer = MEM32(cell);
-    if (count && (!pointer || !void_vm_readable(pointer, count))) { *buffer = NULL; return 0; }
+    if (count && (!pointer || !void_vm_readable(pointer, count))) { pointer = 0; count = 0; }
     *buffer = pointer ? GPTR(pointer) : NULL;
+    void_blocking_begin();
     return count;
 }
 
@@ -95,7 +99,10 @@ static int back_output(void *opaque, unsigned char *buffer, unsigned count)
     uintptr_t offset = (uintptr_t)buffer - (uintptr_t)GPTR(c->stream->window);
     if (offset > c->stream->window_size || count > c->stream->window_size - offset) return 1;
     const uint32_t args[] = {c->out_desc, c->stream->window + (uint32_t)offset, count};
-    return (int)void_call_guest(c->output, 3, args, 0);
+    void_blocking_end();
+    int result = (int)void_call_guest(c->output, 3, args, 0);
+    void_blocking_begin();
+    return result;
 }
 
 static void native_back(void)
@@ -112,7 +119,14 @@ static void native_back(void)
     s->native.next_in = input ? GPTR(input) : NULL;
     s->native.avail_in = input ? count : 0;
     s->busy = 1;
+    /* As native deflate, only caller-owned buffers and native zlib state are
+     * accessed while released. busy pins s (including its window/token) until
+     * we reacquire; callbacks temporarily reacquire before any guest work.
+     * Input can arrive entirely via callbacks, so its initial size is no
+     * useful threshold. Keep the existing native registration/fallback policy. */
+    void_blocking_begin();
     int result = inflateBack(&s->native, back_input, &c, back_output, &c);
+    void_blocking_end();
     s->busy = 0;
     /* Only these fields are part of inflateBack's public output contract. */
     MEM32(guest) = s->native.next_in ? (uint32_t)((uintptr_t)s->native.next_in - (uintptr_t)GPTR(0)) : 0;

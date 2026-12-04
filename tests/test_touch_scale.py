@@ -679,9 +679,16 @@ static int scale_fit_modal(scale_layer *layer,int requested,float w,float h){
 }
 '''
 LAYER_STUBS = r'''
-typedef struct {float width,height;int requested,percent;struct{uint32_t window;} modal;} scale_layer;
+typedef struct {float width,height;uint32_t root;int requested,percent;struct{uint32_t window;} modal;} scale_layer;
 static scale_layer layers[1];
 static unsigned drawing_layer;
+static unsigned resource_check_pump;
+typedef struct {unsigned value;} void_regs;
+static void void_regs_save(void_regs *r){(void)r;}
+static void void_regs_load(const void_regs *r){(void)r;}
+static void scale_resource_text(uint32_t window,unsigned depth,unsigned *remaining,int inside){
+ (void)window;(void)depth;(void)remaining;(void)inside;
+}
 ''' + LAYER_CALLBACK_STUBS
 
 LEGACY_CINEMATIC_HARNESS = r'''

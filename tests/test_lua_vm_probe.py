@@ -192,16 +192,17 @@ class LuaVmProbeTest(unittest.TestCase):
     def test_exact_bits_abi_reentry_and_backedge_handover(self):
         work = self.out / "differential"
         work.mkdir()
+        (work / "lua-native").write_bytes(b"")
         output = self.checked([str(self.exe)], work)
         self.assertIn("PASS 1953 FAIL 0", output)
         self.assertIn("opcodes covered 49/49 missing 0", output)
         self.assertNotIn("FAIL ", output.replace("FAIL 0", ""))
-        self.assertEqual(output.count("Lua VM: native\n"), 3)
+        self.assertEqual(output.count("Lua VM: native (flag lua-native)\n"), 3)
         print("Lua VM differential: 1953 checks, 49/49 opcodes, three editions")
 
     def test_flag_cache_and_single_log_in_fresh_processes(self):
-        for mode, expected, message in (("native-cache", 0, "Lua VM: native"),
-                                        ("flag", 6, "Lua VM: lifted (flag)")):
+        for mode, expected, message in (("lifted-cache", 6, "Lua VM: lifted (default)"),
+                                        ("flag", 0, "Lua VM: native (flag lua-native)")):
             with self.subTest(initial_mode=mode):
                 work = self.out / mode
                 work.mkdir()
@@ -214,6 +215,7 @@ class LuaVmProbeTest(unittest.TestCase):
     def test_seeded_randomized_operands_and_complete_world(self):
         work = self.out / "randomized"
         work.mkdir()
+        (work / "lua-native").write_bytes(b"")
         iterations = int(os.environ.get("HOMM5_LUA_FUZZ_ITERATIONS", "64"))
         count = iterations * 3 * 49
         output = self.checked([str(self.exe), "fuzz"], work, timeout=max(30, iterations * 2))

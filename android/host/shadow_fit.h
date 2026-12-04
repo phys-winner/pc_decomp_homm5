@@ -31,7 +31,7 @@ typedef struct {
 typedef struct {
     double row_u[4], row_v[4];     /* world point -> [0, 1] along each axis */
     double u0, v0, side, extent;
-    int changed;                   /* 0 kept, 1 moved, 2 resized or forced */
+    int changed;                   /* 0 kept, 1 moved, 2 resized */
 } shadow_fit_output;
 
 /* The axes are the engine's (0x00471F60): normalize(L x X) = (0, Lz, -Ly) for the rows at
@@ -73,7 +73,8 @@ static int shadow_fit_solve(shadow_square *s, const shadow_fit_input *in, shadow
     int need = (int)ceil(8.0 * log2(want) - 1e-9);
     if (need > 8 * 16) return 0;                 /* 65536 world units across: not a scene */
     int same = s->valid && s->fit == in->fit && s->texels == in->texels &&
-               !memcmp(s->light, in->light, sizeof s->light) && !in->forced;
+               !memcmp(s->light, in->light, sizeof s->light);
+    /* forced (engine refit request) only asks for an atlas redraw: keep the stable side. */
     int step = same ? s->step : need, changed = same ? 0 : 2;
     double side = exp2(step / 8.0), texel = side / in->texels;
     if (same && (extent + texel > side || need <= step - SHADOW_FIT_SHRINK)) {

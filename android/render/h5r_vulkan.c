@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/system_properties.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
 
@@ -37,6 +38,7 @@ void *void_android_window_acquire(uint32_t *serial);
 #define MAX_IMAGES 16
 #define QUERIES_PER_SLOT 1024u
 #define DRAW_SETS_PER_SLOT 256u
+#define PERSISTENT_SETS_PER_SLOT 1024u
 enum { MSRTSS_COLOR = 1u, MSRTSS_DEPTH = 2u };
 
 /* ---------------------------------------------------------------- memory */
@@ -151,6 +153,7 @@ typedef struct vk_draw_set {
     VkDescriptorSet set;
     uint64_t hash;
     uint32_t serial, used;
+    uint32_t image_epoch, uniform_epoch;
     vk_texture_binding bindings[20];
 } vk_draw_set;
 
@@ -167,6 +170,8 @@ typedef struct vk_slot {
     VkDescriptorPool dpools[16];
     int dpool_count, dpool_cur;
     vk_draw_set draw_sets[DRAW_SETS_PER_SLOT];
+    VkDescriptorPool persistent_pool;
+    vk_draw_set persistent_sets[PERSISTENT_SETS_PER_SLOT];
     uint32_t serial;
     int submitted, scene_done, present_submitted;
 } vk_slot;
@@ -277,6 +282,13 @@ typedef struct vk_state {
 
 static vk_state V;
 static vk_query *open_query;
+/* Restart switches: keep each optimization independently measurable. */
+static int vk_uniform_reuse, vk_early_scene, vk_host_versions;
+static int vk_persistent_sets;
+static uint32_t vk_image_epoch, vk_uniform_epoch;
+static uint64_t vk_descriptor_hits, vk_descriptor_misses, vk_descriptor_updates, vk_descriptor_binds;
+static uint32_t bound_offsets[4];
+static struct { uint32_t serial, size, offset; } uniform_last[4];
 
 int h5r_vk_prefers_pool_indices(void) { return V.prefer_pool_indices; }
 
@@ -676,6 +688,7 @@ static int ring_grow(vk_ring *r)
         LOGVK("%s ring grown to %u MiB (frame serial %u)", r->name, size >> 20, V.serial);
     }
     *r = g;
+    if (r == &V.uniforms) ++vk_uniform_epoch;
     return 1;
 }
 
@@ -1005,6 +1018,8 @@ static void vk_image_destroy(h5r_device *d, h5r_image *img)
     (void)d;
     vk_tex *t = (vk_tex *)img->backend;
     if (!t) return;
+    /* A driver may recycle the view handle. Old descriptors must then be rewritten. */
+    ++vk_image_epoch;
     --h5r_mem.images; h5r_mem.image_bytes -= t->counted;
     tex_release(t);
     free(t);
@@ -1164,8 +1179,9 @@ static int buf_version_new(vk_buf *b)
     if (vkCreateBuffer(V.dev, &bi, NULL, &v->buf) != VK_SUCCESS) return -1;
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(V.dev, v->buf, &req);
-    if (!mem_alloc(&req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 1, &v->mem)) {
+    uint32_t flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!vk_host_versions) flags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    if (!mem_alloc(&req, flags, 1, &v->mem)) {
         vkDestroyBuffer(V.dev, v->buf, NULL);
         return -1;
     }
@@ -1251,19 +1267,15 @@ static void vk_buffer_write(h5r_device *d, h5r_buffer *hb, uint32_t offset, uint
     if (mode == H5R_WRITE_DISCARD) {
         /* Direct3D's renaming: draws already recorded keep the old version. */
         if (c->used > V.completed) { b->cur = buf_free_version(b); c = &b->v[b->cur]; }
-    } else if (c->used > V.completed && (mode == H5R_WRITE_PLAIN ||
-            (mode == H5R_WRITE_NOOVERWRITE && c->write_serial != V.serial))) {
-        /* used alone can hide older readers after a current draw stamps it.
-         * NOOVERWRITE appends share a version only in its safe write interval;
-         * a submit changes V.serial, including a submit within one game frame.
-         * CPU shadow supplies gaps without a GPU copy racing later appends. */
+    } else if (mode == H5R_WRITE_PLAIN && c->used > V.completed) {
+        /* A plain lock of a buffer in flight: a free version with the whole guest copy. */
         b->cur = buf_free_version(b);
         c = &b->v[b->cur];
         int large = b->size >= (1u << 20);
         if (large) void_blocking_begin();
         memcpy(c->mem.map, GPTR(hb->shadow), b->size);
         if (large) void_blocking_end();
-        if (mode == H5R_WRITE_PLAIN) return;
+        return;
     }
     if (c->used <= V.completed) c->write_serial = V.serial;
     if (!data || offset >= b->size) return;
@@ -2089,11 +2101,82 @@ static VkDescriptorSet descriptor_alloc(VkDescriptorSetLayout layout)
 
 enum { UBO_CONST = 256 * 16 + 64 * 16, UBO_FF = sizeof(h5r_ff_uniforms), UBO_PORT = sizeof(h5r_port_block) };
 
+/* Pools belong to individual fence-protected frame slots and are never reset.
+ * A hit is immutable while recorded/submitted commands reference it. On a miss,
+ * only an entry whose last readers completed may be rewritten. Sixteen probes
+ * bound CPU cost; if they are all busy, use the ordinary transient frame pool. */
+static vk_draw_set *draw_set_cache(vk_slot *slot, uint64_t hash, uint32_t used,
+    const vk_texture_binding *bindings, uint32_t count, int *hit)
+{
+    uint32_t start = (uint32_t)(hash ^ (hash >> 32));
+    vk_draw_set *candidate = NULL;
+    unsigned probes = vk_persistent_sets ? 16u : 1u;
+    unsigned mask = vk_persistent_sets ? PERSISTENT_SETS_PER_SLOT - 1u : DRAW_SETS_PER_SLOT - 1u;
+    for (unsigned i = 0; i < probes; ++i) {
+        vk_draw_set *entry = vk_persistent_sets ? &slot->persistent_sets[(start + i) & mask] :
+                                                &slot->draw_sets[start & mask];
+        if (entry->set && (vk_persistent_sets || entry->serial == V.serial) &&
+            entry->image_epoch == vk_image_epoch && entry->uniform_epoch == vk_uniform_epoch &&
+            entry->hash == hash && entry->used == used && !memcmp(entry->bindings, bindings, count * sizeof *bindings)) {
+            entry->serial = V.serial;
+            *hit = 1;
+            return entry;
+        }
+        if (!entry->set) { *hit = 0; return entry; }
+        if ((!vk_persistent_sets || entry->serial <= V.completed) &&
+            (!candidate || entry->serial < candidate->serial)) candidate = entry;
+    }
+    *hit = 0;
+    return candidate;
+}
+
+static VkDescriptorSet persistent_descriptor_alloc(vk_slot *slot)
+{
+    if (!slot->persistent_pool) {
+        VkDescriptorPoolSize sizes[2] = {
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4u * PERSISTENT_SETS_PER_SLOT },
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 20u * PERSISTENT_SETS_PER_SLOT } };
+        VkDescriptorPoolCreateInfo ci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+        ci.maxSets = PERSISTENT_SETS_PER_SLOT; ci.poolSizeCount = 2; ci.pPoolSizes = sizes;
+        if (vkCreateDescriptorPool(V.dev, &ci, NULL, &slot->persistent_pool) != VK_SUCCESS) return VK_NULL_HANDLE;
+    }
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool = slot->persistent_pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &V.dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(V.dev, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return set;
+}
+
 static uint32_t ubo_put(const void *data, uint32_t size)
 {
     uint32_t at = ring_alloc(&V.uniforms, size ? size : 16, V.ubo_align);
     if (size) memcpy(V.uniforms.mem.map + at, data, size);
     return at;
+}
+
+/* Only reuse within the same recording serial. A ring wrap/growth can drain the
+ * command buffers and recycle bytes; that advances V.serial before another hit.
+ * Separate lanes prevent VS/PS/FF/port blocks from evicting each other. */
+static uint32_t ubo_cached(const void *data, uint32_t size, unsigned lane)
+{
+    if (vk_uniform_reuse && uniform_last[lane].serial == V.serial && uniform_last[lane].size == size &&
+        !memcmp(V.uniforms.mem.map + uniform_last[lane].offset, data, size))
+        return uniform_last[lane].offset;
+    uint32_t at = ubo_put(data, size);
+    uniform_last[lane].serial = V.serial;
+    uniform_last[lane].size = size;
+    uniform_last[lane].offset = at;
+    return at;
+}
+
+static void draw_bind_set(VkCommandBuffer cb, VkDescriptorSet set, const uint32_t offsets[4])
+{
+    if (!vk_uniform_reuse || V.cur_set != set || memcmp(bound_offsets, offsets, sizeof bound_offsets)) {
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, V.layout, 0, 1, &set, 4, offsets);
+        ++vk_descriptor_binds;
+        memcpy(bound_offsets, offsets, sizeof bound_offsets);
+        V.cur_set = set;
+    }
 }
 
 /* Cache the converted constant so changing between D16 and D24 updates dynamic state.
@@ -2139,22 +2222,22 @@ static void vk_draw(h5r_device *d, const h5r_draw *draw)
     uint32_t offs[4] = { 0, 0, 0, 0 };
     int parts = draw->parts > 1 && draw->parts <= 32 ? draw->parts : 1;
     ring_reserve(&V.uniforms, 2u * UBO_CONST + UBO_FF + (uint32_t)parts * UBO_PORT + (4u + (uint32_t)parts) * V.ubo_align);
-    if (draw->vs) offs[0] = ubo_put(constants, h5r_pack_constants(draw->vs, st, constants, sizeof constants));
-    if (draw->ps) offs[1] = ubo_put(constants, h5r_pack_constants(draw->ps, st, constants, sizeof constants));
+    if (draw->vs) offs[0] = ubo_cached(constants, h5r_pack_constants(draw->vs, st, constants, sizeof constants), 0);
+    if (draw->ps) offs[1] = ubo_cached(constants, h5r_pack_constants(draw->ps, st, constants, sizeof constants), 1);
     if (!draw->vs || !draw->ps) {
         static h5r_ff_uniforms ffu;
         h5r_ff_uniforms_fill(d, draw, &ffu);
-        offs[2] = ubo_put(&ffu, sizeof ffu);
+        offs[2] = ubo_cached(&ffu, sizeof ffu, 2);
     }
     h5r_port_block port;
     h5r_port_block_fill(d, draw, 1.0f, t.h, &port);
-    offs[3] = ubo_put(&port, sizeof port);
+    offs[3] = ubo_cached(&port, sizeof port, 3);
     /* a battle transition's layers: the port blocks of the other quads now, before the pass begins */
     uint32_t part_offs[32];
     part_offs[0] = offs[3];
     for (int part = 1; part < parts; ++part) {
         h5r_port_block_part(draw, part, &port);
-        part_offs[part] = ubo_put(&port, sizeof port);
+        part_offs[part] = ubo_cached(&port, sizeof port, 3);
     }
     uint32_t up_vb = 0, up_ib = 0;
     if (draw->up_vertices) {
@@ -2305,13 +2388,21 @@ static void vk_draw(h5r_device *d, const h5r_draw *draw)
     if (V.cur_pipe != pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); V.cur_pipe = pipe; }
     /* Sets retain the slot's uniform buffer and texture views until the slot's pool resets.
        Dynamic offsets vary per draw and are supplied at bind time. */
-    vk_draw_set *cached = &V.slots[V.cur].draw_sets[(uint32_t)(sig ^ (sig >> 32)) & (DRAW_SETS_PER_SLOT - 1u)];
+    int cache_hit;
+    vk_draw_set *cached = draw_set_cache(&V.slots[V.cur], sig, used, bindings, nbindings, &cache_hit);
+    VkDescriptorSet draw_set;
     size_t binding_bytes = nbindings * sizeof *bindings;
-    if (cached->serial == V.serial && cached->hash == sig && cached->used == used &&
-        !memcmp(cached->bindings, bindings, binding_bytes)) {
-        V.cur_set = cached->set;
+    if (cache_hit) {
+        ++vk_descriptor_hits;
+        draw_set = cached->set;
     } else {
-        VkDescriptorSet set = descriptor_alloc(V.dsl);
+        ++vk_descriptor_misses;
+        VkDescriptorSet set = vk_persistent_sets && cached ? cached->set : VK_NULL_HANDLE;
+        if (!set && vk_persistent_sets && cached) {
+            set = persistent_descriptor_alloc(&V.slots[V.cur]);
+            if (!set) cached = NULL; /* never retain a transient pool's set across resets */
+        }
+        if (!set) set = descriptor_alloc(V.dsl);
         if (!set) return;
         VkDescriptorBufferInfo bufs[4] = {
             { V.uniforms.buf, 0, UBO_CONST }, { V.uniforms.buf, 0, UBO_CONST }, { V.uniforms.buf, 0, UBO_FF }, { V.uniforms.buf, 0, UBO_PORT } };
@@ -2335,14 +2426,19 @@ static void vk_draw(h5r_device *d, const h5r_draw *draw)
             ++n;
         }
         vkUpdateDescriptorSets(V.dev, n, w, 0, NULL);
-        V.cur_set = set;
-        cached->set = set;
-        cached->serial = V.serial;
-        cached->hash = sig;
-        cached->used = used;
-        memcpy(cached->bindings, bindings, binding_bytes);
+        ++vk_descriptor_updates;
+        draw_set = set;
+        if (cached) {
+            cached->set = set;
+            cached->serial = V.serial;
+            cached->hash = sig;
+            cached->used = used;
+            cached->image_epoch = vk_image_epoch;
+            cached->uniform_epoch = vk_uniform_epoch;
+            memcpy(cached->bindings, bindings, binding_bytes);
+        }
     }
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, V.layout, 0, 1, &V.cur_set, 4, offs);
+    draw_bind_set(cb, draw_set, offs);
     for (uint32_t b = 0; b < 17; ++b) {
         if (!(k.bindings & (1u << b))) continue;
         if (V.cur_vb[b] != vbs[b] || V.cur_vb_off[b] != vb_offsets[b]) {
@@ -2394,7 +2490,7 @@ static void vk_draw(h5r_device *d, const h5r_draw *draw)
     for (int part = 0; part < parts; ++part) {
         if (part) {
             offs[3] = part_offs[part];
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, V.layout, 0, 1, &V.cur_set, 4, offs);
+            draw_bind_set(cb, draw_set, offs);
         }
         if (draw->indexed) {
             int32_t base = draw->base_vertex;      /* 0 for UP data; the pool's streamed indices keep theirs */
@@ -2719,6 +2815,17 @@ static void slot_next(void)
     slot_begin();
 }
 
+static VkResult acquire_image(vk_slot *s, uint32_t *image)
+{
+    void_blocking_begin();
+    VkResult r = vkAcquireNextImageKHR(V.dev, V.swapchain, UINT64_MAX, s->acquire, VK_NULL_HANDLE, image);
+    void_blocking_end();
+    if (r == VK_ERROR_DEVICE_LOST) device_lost("vkAcquireNextImageKHR");
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) V.sc_dirty = 1;
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) *image = UINT32_MAX;
+    return r;
+}
+
 static void vk_present(h5r_device *d)
 {
     if (!V.ready) return;
@@ -2734,14 +2841,8 @@ static void vk_present(h5r_device *d)
     vk_slot *s = &V.slots[V.cur];
     uint32_t image = UINT32_MAX;
     VkResult r = VK_ERROR_OUT_OF_DATE_KHR;
-    if (V.swapchain && show) {
-        void_blocking_begin();
-        r = vkAcquireNextImageKHR(V.dev, V.swapchain, UINT64_MAX, s->acquire, VK_NULL_HANDLE, &image);
-        void_blocking_end();
-        if (r == VK_ERROR_DEVICE_LOST) device_lost("vkAcquireNextImageKHR");
-        if (r == VK_ERROR_OUT_OF_DATE_KHR) { V.sc_dirty = 1; image = UINT32_MAX; }
-    }
-    if (image == UINT32_MAX || (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)) {
+    if (!vk_early_scene && V.swapchain && show) r = acquire_image(s, &image);
+    if (!V.swapchain || !show || (!vk_early_scene && image == UINT32_MAX)) {
         /* no window: the frame still completes, paced like a display */
         slot_submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
         slot_next();
@@ -2775,6 +2876,21 @@ static void vk_present(h5r_device *d)
         cur->submitted = 1;
         cur->scene_done = 0;
         cur->present_submitted = 0;
+    }
+    if (vk_early_scene) {
+        /* Uploads and all ring reservations are finished. The scene may now run
+         * while Android releases a window image; only present waits on acquire. */
+        r = acquire_image(s, &image);
+        if (image == UINT32_MAX) {
+            /* The scene is already submitted: retire its serial exactly once. */
+            ++V.serial;
+            slot_next();
+            pipeline_cache_save();
+            void_blocking_begin();
+            usleep(16000);
+            void_blocking_end();
+            return;
+        }
     }
     VkCommandBuffer cb = s->present;
     VkCommandBufferBeginInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -2892,10 +3008,14 @@ static int vk_query_result(h5r_device *d, h5r_query *hq, uint32_t *value)
         return 0;
     }
     if (q->type == 8) {
-        /* The guest may recycle NOOVERWRITE spans once EVENT completes.
-         * Report its own scene fence so coherent writes cannot race GPU reads. */
-        if (q->serial > V.scene_completed) poll_completed();
-        if (q->serial > V.scene_completed) return 0;
+        /* EVENT of a submitted frame: reached once the frame before it is complete. The game waits at
+           the start of a frame for the event it issued at the end of the previous one; Vulkan gets a
+           frame's commands only at its present, so waiting for that frame itself ran the CPU and the
+           GPU strictly in turn (9.2 ms + 4.4 ms of GPU a frame on the test phone, 73 fps). The GL
+           driver's own flushes give the same frame in flight; the backend's buffer versions, staging
+           copies and barriers keep every resource safe without the game's wait. */
+        if (q->serial > V.scene_completed + 1u) poll_completed();
+        if (q->serial > V.scene_completed + 1u) return 0;
         *value = 1;
         return 1;
     }
@@ -3331,10 +3451,36 @@ static int msrtss_extensions(int core12)
     return found == 7u;
 }
 
+/* A/B the already supported resident-vertex route on GPUs outside the default
+ * whitelist. Empty/unknown preserves the driver policy; 0 is the kill switch. */
+static int pool_indices_policy(int current, const char *policy)
+{
+    if (!strcmp(policy, "1")) return 1;
+    if (!strcmp(policy, "0")) return 0;
+    return current;
+}
+
+static int adreno_735(uint32_t vendor, const char *name)
+{
+    return vendor == 0x5143 && (!strcmp(name, "Adreno (TM) 735") || !strcmp(name, "Turnip Adreno (TM) 735"));
+}
+
+static int restart_option(const char *name, int fallback)
+{
+    char value[PROP_VALUE_MAX] = "";
+    __system_property_get(name, value);
+    if (!strcmp(value, "0")) return 0;
+    if (!strcmp(value, "1")) return 1;
+    return fallback;
+}
+
 static int vk_init(h5r_device *d)
 {
     (void)d;
     memset(&V, 0, sizeof V);
+    memset(uniform_last, 0, sizeof uniform_last);
+    vk_image_epoch = vk_uniform_epoch = 1;
+    vk_descriptor_hits = vk_descriptor_misses = vk_descriptor_updates = vk_descriptor_binds = 0;
     V.serial = 1;
     char error[512] = "";
     if (!h5r_vk_open(error, sizeof error)) { LOGVK("%s driver: %s", h5r_vk_driver_name(), error); h5r_start_error("%s driver: %s", h5r_vk_driver_name(), error); return 0; }
@@ -3366,6 +3512,14 @@ static int vk_init(h5r_device *d)
         h5r_start_error("the %s driver is not active (device %s)", h5r_vk_driver_name(), V.props.deviceName);
         return 0;
     }
+    /* Portable recording optimizations; retain the measured memory-type policy
+     * only on 735 until other GPUs have a comparable host/GPU timing capture. */
+    int gpu735 = adreno_735(V.props.vendorID, V.props.deviceName);
+    vk_uniform_reuse = restart_option("debug.homm5.vk_ubo", 1);
+    vk_early_scene = restart_option("debug.homm5.vk_early", 1);
+    vk_host_versions = restart_option("debug.homm5.vk_host", gpu735);
+    vk_persistent_sets = restart_option("debug.homm5.vk_sets", 1);
+    LOGVK("optimizations ubo=%d early=%d host=%d sets=%d", vk_uniform_reuse, vk_early_scene, vk_host_versions, vk_persistent_sets);
     VkPhysicalDeviceFeatures have;
     vkGetPhysicalDeviceFeatures(V.phys, &have);
     uint32_t qn = 0;
@@ -3394,7 +3548,21 @@ static int vk_init(h5r_device *d)
     VkPhysicalDeviceMultisampledRenderToSingleSampledFeaturesEXT msrtss = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_FEATURES_EXT
     };
-    if (instance_api >= VK_API_VERSION_1_1 && V.props.apiVersion >= VK_API_VERSION_1_1 && msrtss_extensions(core12)) {
+    char msrtss_property[PROP_VALUE_MAX] = "";
+    __system_property_get("debug.homm5.h5r_msrtss", msrtss_property);
+    int disable_msrtss = !strcmp(msrtss_property, "0");
+    int force_msrtss = !strcmp(msrtss_property, "1");
+    /* The loader has already validated Turnip's identity. Reuse it instead of chaining
+     * VkPhysicalDeviceDriverProperties on Vulkan 1.1 without VK_KHR_driver_properties. */
+    int turnip = h5r_vk_driver_kind() == H5R_VK_DRIVER_TURNIP;
+    if (disable_msrtss)
+        LOGVK("MSRTSS disabled by debug.homm5.h5r_msrtss=0; using explicit MSAA");
+    else if (force_msrtss)
+        LOGVK("MSRTSS forced on by debug.homm5.h5r_msrtss=1");
+    else if (turnip)
+        LOGVK("MSRTSS disabled on Mesa Turnip; using explicit MSAA");
+    if (!disable_msrtss && (!turnip || force_msrtss) &&
+        instance_api >= VK_API_VERSION_1_1 && V.props.apiVersion >= VK_API_VERSION_1_1 && msrtss_extensions(core12)) {
         PFN_vkGetInstanceProcAddr get = h5r_vk.GetInstanceProcAddr;
         PFN_vkGetPhysicalDeviceFeatures2 get_features2 =
             (PFN_vkGetPhysicalDeviceFeatures2)get(V.instance, "vkGetPhysicalDeviceFeatures2");
@@ -3555,11 +3723,16 @@ static int vk_init(h5r_device *d)
     if (V.props.vendorID == 0x13B5 && !strncmp(V.props.deviceName, "Mali-G76", 8) &&
         (!V.props.deviceName[8] || V.props.deviceName[8] == ' ')) h5r_pool_mode = 0;
     /* Stream the short-lived indices and keep the tracked vertices resident on these system drivers. */
-    V.prefer_pool_indices = h5r_vk_driver_kind() == H5R_VK_DRIVER_SYSTEM &&
+    V.prefer_pool_indices = gpu735 || (h5r_vk_driver_kind() == H5R_VK_DRIVER_SYSTEM &&
         ((V.props.vendorID == 0x5143 && (!strcmp(V.props.deviceName, "Adreno (TM) 618") ||
                                        !strcmp(V.props.deviceName, "Adreno (TM) 650"))) ||
          (V.props.vendorID == 0x1010 && !strcmp(V.props.deviceName, "PowerVR D-Series DXT-48-1536 MC1")) ||
-         (V.props.vendorID == 0x13B5 && !strcmp(V.props.deviceName, "Mali-G715")));
+         (V.props.vendorID == 0x13B5 && !strcmp(V.props.deviceName, "Mali-G715"))));
+    char pool_policy[PROP_VALUE_MAX] = "";
+    __system_property_get("debug.homm5.vk_pool_indices", pool_policy);
+    V.prefer_pool_indices = pool_indices_policy(V.prefer_pool_indices, pool_policy);
+    LOGVK("resident pool indices: %s (policy %s)", V.prefer_pool_indices ? "on" : "off",
+        pool_policy[0] ? pool_policy : "driver default");
     V.ready = 1;
     LOGVK("%s, Vulkan %u.%u.%u, driver %08X; BC1-3 %s, ETC2 %s, ASTC %s, anisotropy %.0f, depth format %d, UBO align %u, pipeline cache %zu bytes",
         V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion), VK_API_VERSION_MINOR(V.props.apiVersion),
@@ -3591,9 +3764,11 @@ static void vk_mem_report(h5r_device *d, char *out, size_t cap)
     unsigned copies = 0;
     for (vk_buf *b = V.copies; b; b = b->next_copies) ++copies;
     snprintf(out, cap, "VK: %.1f MiB allocated, %.1f MiB in use (%d blocks, %d empty, %d dedicated); %d pipelines, "
-        "%d render passes, %d framebuffers, %d samplers, %d deferred, %u buffers with copies",
+        "%d render passes, %d framebuffers, %d samplers, %d deferred, %u buffers with copies; draw sets hit %llu miss %llu update %llu bind %llu",
         (double)V.gpu_bytes / 1048576.0, (double)V.used_bytes / 1048576.0, blocks, empty, dedicated, V.pipe_count,
-        V.rp_count, V.fb_count, V.sampler_count, V.deferred_count, copies);
+        V.rp_count, V.fb_count, V.sampler_count, V.deferred_count, copies,
+        (unsigned long long)vk_descriptor_hits, (unsigned long long)vk_descriptor_misses,
+        (unsigned long long)vk_descriptor_updates, (unsigned long long)vk_descriptor_binds);
 }
 
 static void vk_finish(h5r_device *d)
@@ -3609,4 +3784,5 @@ const h5r_backend h5r_vulkan_backend = {
     vk_buffer_create, vk_buffer_write, vk_buffer_destroy, vk_clear, vk_draw, vk_blit, vk_fill, vk_filter, vk_present,
     vk_query_create, vk_query_issue, vk_query_result, vk_query_destroy, vk_backbuffer, vk_mem_report, vk_depth_copy,
     vk_finish,
+    NULL,                         /* no submit worker: retain guest conversion / direct BC uploads */
 };

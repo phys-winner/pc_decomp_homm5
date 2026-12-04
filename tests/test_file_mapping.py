@@ -49,10 +49,10 @@ static int perf_kind=-1;
 static uint64_t perf_ns,perf_bytes;
 static uint64_t void_perf_now_ns(void) { return perf_clock; }
 static void void_perf_add(int kind,uint64_t ns,uint64_t bytes) { ++perf_calls;perf_kind=kind;perf_ns=ns;perf_bytes=bytes; }
-/* The guest machine lock: released around host reads and diagnostic writes. */
+/* The guest machine lock: released around private VM work, reads and logs. */
 static int blocking;
 static unsigned blocking_sections;
-static int replace_mapping;
+static int replace_mapping, replace_at_begin;
 static int void_verbose, clobber_log_arg;
 static unsigned log_calls;
 static void void_log(const char *format, ...) {
@@ -64,6 +64,7 @@ static void void_log(const char *format, ...) {
 static void void_blocking_begin(void) {
     assert(!blocking);blocking=1;++blocking_sections;
     if(clobber_log_arg)args[0]=0xDEAD;
+    if(replace_at_begin) { ++mapping.identity;mapping.fd=-1;free(mapping.cached);mapping.cached=NULL;replace_at_begin=0; }
 }
 static void void_blocking_end(void) {
     assert(blocking);blocking=0;
@@ -79,7 +80,7 @@ static uint32_t alloc_va,alloc_size;
 static unsigned alloc_calls,protect_calls,release_calls;
 static int fail_alloc;
 static uint32_t void_vm_alloc(uint32_t address,uint32_t size,uint32_t type,uint32_t protect) {
-    assert(!blocking&&!alloc_va&&address==0&&type==0x3000u&&protect==0x04u);
+    assert((blocking||mapping.cached)&&!alloc_va&&address==0&&type==0x3000u&&protect==0x04u);
     ++alloc_calls;if(fail_alloc)return 0;
     assert(size&&size<=WINDOW_SIZE-0x200000u-0x1000u);
     alloc_va=0x200000;alloc_size=size;
@@ -88,18 +89,18 @@ static uint32_t void_vm_alloc(uint32_t address,uint32_t size,uint32_t type,uint3
     return alloc_va;
 }
 static int void_vm_protect(uint32_t address,uint32_t size,uint32_t protect,uint32_t *old) {
-    assert(!blocking&&address==alloc_va&&size==alloc_size&&protect==0x02u&&old);
+    assert((blocking||mapping.cached)&&address==alloc_va&&size==alloc_size&&protect==0x02u&&old);
     ++protect_calls;*old=0x04u;return 1;
 }
 /* The view reads through its own descriptor, closed once read. */
-static int dup_fd=-1,fail_read;
+static int dup_fd=-1,fail_read,fail_dup;
 static unsigned dup_calls,close_calls,free_calls;
-static int mock_dup(int fd) { assert(!blocking&&fd==mapping.fd&&dup_fd<0);++dup_calls;dup_fd=_dup(fd);return dup_fd; }
-static int mock_close(int fd) { assert(!blocking&&fd==dup_fd);++close_calls;dup_fd=-1;return _close(fd); }
+static int mock_dup(int fd) { assert(!blocking&&fd==mapping.fd&&dup_fd<0);++dup_calls;if(fail_dup)return -1;dup_fd=_dup(fd);return dup_fd; }
+static int mock_close(int fd) { assert(blocking&&fd==dup_fd);++close_calls;dup_fd=-1;return _close(fd); }
 #define dup(fd) mock_dup(fd)
 #define close(fd) mock_close(fd)
 static int void_vm_free(uint32_t address,uint32_t size,uint32_t type) {
-    assert(!blocking&&address==alloc_va&&size==0&&type==0x8000u);++free_calls;alloc_va=0;return 1;
+    assert(blocking&&address==alloc_va&&size==0&&type==0x8000u);++free_calls;alloc_va=0;return 1;
 }
 /* pread on the real fixture file, with injected EINTR and short reads. */
 static unsigned pread_calls,pread_eintr,pread_eof;
@@ -127,7 +128,7 @@ static unsigned backend_calls;
 /* Native Windows mapping supplies the POSIX backend's shared/private contract
  * while the access classification is the unmodified actual Android API body. */
 static uint32_t void_vm_map_file(int fd,uint64_t offset,uint32_t size,int writable,int shared) {
-    assert(!view&&!blocking);++backend_calls;seen_writable=writable!=0;seen_shared=shared!=0;perf_clock+=7000;
+    assert(!view&&(blocking?(fd==dup_fd&&fd!=mapping.fd):(fail_dup&&fd==mapping.fd)));++backend_calls;seen_writable=writable!=0;seen_shared=shared!=0;perf_clock+=7000;
     HANDLE section=CreateFileMappingW((HANDLE)_get_osfhandle(fd),NULL,writable?PAGE_READWRITE:PAGE_READONLY,0,0,NULL);
     assert(section);
     view=MapViewOfFile(section,writable?(shared?FILE_MAP_WRITE:FILE_MAP_COPY):FILE_MAP_READ,
@@ -140,6 +141,18 @@ static int void_vm_unmap_file(uint32_t address) {
     if(seen_shared&&seen_writable)assert(FlushViewOfFile(view,0));
     assert(UnmapViewOfFile(view));view=NULL;return 1;
 }
+
+static int fail_copy_after_release,install_cache_at_begin,disable_cache_at_begin;
+static uint32_t void_vm_copy_view(const void *src,uint32_t size) {
+    assert(!blocking&&!mapping.cached);void_blocking_begin();
+    if(install_cache_at_begin){mapping.cached=(uint8_t *)malloc(65536);assert(mapping.cached);memset(mapping.cached,0xED,65536);mapping.cached_size=65536;mapping.cached_offset=0;install_cache_at_begin=0;}
+    if(disable_cache_at_begin){archive_cache_disabled=1;disable_cache_at_begin=0;}
+    if(fail_copy_after_release){fail_copy_after_release=0;void_blocking_end();last_error=8;return 0;}
+    uint32_t va=void_vm_alloc(0,size,0x3000u,0x04u);
+    if(va){memcpy(GPTR(va),src,size);uint32_t old;assert(void_vm_protect(va,size,0x02u,&old));}
+    void_blocking_end();return va;
+}
+
 #define malloc cache_malloc
 /* ACTUAL_BODIES */
 #undef malloc
@@ -189,7 +202,7 @@ int main(void) {
     unsigned log_sections=blocking_sections;
     args[0]=0x6000;args[1]=FILE_MAP_READ;args[2]=args[3]=args[4]=0;
     assert(MapViewOfFile_impl()==0x10000&&!blocking&&log_calls==1);
-    assert(blocking_sections==log_sections+1&&args[0]==0x6000);
+    assert(blocking_sections==log_sections+2&&args[0]==0x6000);
     void_verbose=clobber_log_arg=0;
     args[0]=0x10000;assert(UnmapViewOfFile_impl()==1);
     /* A read view of a writable mapping stays a shared file mapping. */
@@ -200,7 +213,7 @@ int main(void) {
     args[0]=0;assert(MapViewOfFile_impl()==0&&last_error==6&&backend_calls==before);
     args[0]=0x6000;args[3]=65537;assert(MapViewOfFile_impl()==0&&last_error==87&&backend_calls==before);
     args[3]=0;mapping.size=0;assert(MapViewOfFile_impl()==0&&last_error==87&&backend_calls==before);
-    assert(perf_calls==perfs&&!alloc_calls&&blocking_sections==log_sections+1);
+    assert(perf_calls==perfs&&!alloc_calls&&blocking_sections==log_sections+3);
     /* Read-only (archive) mappings: read windows are copied, not mapped. */
     for(unsigned i=0;i<sizeof file_bytes;++i)file_bytes[i]=(uint8_t)(i*131u+i/65536u+7u);
     assert(_lseek(fd,0,SEEK_SET)==0&&_write(fd,file_bytes,sizeof file_bytes)==sizeof file_bytes);
@@ -221,7 +234,7 @@ int main(void) {
     fail_alloc=1;unsigned sections=blocking_sections,reads=pread_calls,protects=protect_calls;
     args[0]=0x6000;args[1]=FILE_MAP_READ;
     assert(MapViewOfFile_impl()==0x10000&&backend_calls==before+2&&alloc_calls==allocs+1&&!seen_writable&&seen_shared);
-    assert(blocking_sections==sections&&pread_calls==reads&&protect_calls==protects&&perf_ns==7000&&perf_bytes==sizeof file_bytes);
+    assert(blocking_sections==sections+2&&pread_calls==reads&&protect_calls==protects&&perf_ns==7000&&perf_bytes==sizeof file_bytes);
     assert(!memcmp(view,file_bytes,sizeof file_bytes));args[0]=0x10000;assert(UnmapViewOfFile_impl()==1);
     fail_alloc=0;
     /* A read error is not data: the copy is released and the file mapping answers. */
@@ -257,7 +270,7 @@ int main(void) {
     args[0]=0x6000;args[1]=FILE_MAP_READ;args[2]=0;args[3]=0;args[4]=1024;
     assert(MapViewOfFile_impl()==0x200000&&!mapping.cached&&!memcmp(GPTR(alloc_va),file_bytes,1024));
     args[0]=alloc_va;assert(UnmapViewOfFile_impl());fail_cache_alloc=0;
-    /* Two overlapping archive windows need one64KiB read, with no handoff on hit. */
+    /* Two overlapping archive windows need one64KiB read, with a machine release on the hit. */
     mapping=(mapping_t){fd,sizeof file_bytes,PAGE_READONLY,1,123};
     args[0]=0x6000;args[1]=FILE_MAP_READ;args[2]=0;args[3]=0x10000;args[4]=2048;
     sections=blocking_sections;reads=pread_calls;dups=dup_calls;
@@ -265,11 +278,11 @@ int main(void) {
     assert(mapping.cached_offset==0x10000&&blocking_sections==sections+1&&pread_calls==reads+1);
     assert(!memcmp(GPTR(alloc_va),file_bytes+0x10000,2048));args[0]=alloc_va;assert(UnmapViewOfFile_impl());
     args[0]=0x6000;args[3]=0x10000+123;args[4]=48000;
-    assert(MapViewOfFile_impl()==0x200000&&blocking_sections==sections+1&&pread_calls==reads+1&&dup_calls==dups+1);
+    assert(MapViewOfFile_impl()==0x200000&&blocking_sections==sections+2&&pread_calls==reads+1&&dup_calls==dups+1);
     assert(!memcmp(GPTR(alloc_va),file_bytes+0x10000+123,48000));args[0]=alloc_va;assert(UnmapViewOfFile_impl());
     /* Cache cannot serve past its end; replacement is separate from guest views. */
     args[0]=0x6000;args[3]=0x20000;args[4]=4096;
-    assert(MapViewOfFile_impl()==0x200000&&mapping.cached_offset==0x20000&&blocking_sections==sections+2);
+    assert(MapViewOfFile_impl()==0x200000&&mapping.cached_offset==0x20000&&blocking_sections==sections+3);
     assert(!memcmp(GPTR(alloc_va),file_bytes+0x20000,4096));args[0]=alloc_va;assert(UnmapViewOfFile_impl());
     /* A mapping closed/reused during a read receives no cached bytes; the view survives. */
     args[0]=0x6000;args[3]=0;args[4]=1024;replace_mapping=1;
@@ -279,6 +292,23 @@ int main(void) {
     args[0]=0x6000;args[3]=0;args[4]=1024;replace_mapping=1;fail_read=1;
     assert(MapViewOfFile_impl()==0x10000&&!mapping.cached&&mapping.fd==-1);
     assert(!memcmp(view,file_bytes,1024));args[0]=0x10000;assert(UnmapViewOfFile_impl());mapping.fd=fd;fail_read=0;
+    /* Close/reuse before allocation or mmap: no mapping-table state is needed
+       while released, including on the OOM fallback path. */
+    args[0]=0x6000;args[3]=0;args[4]=1024;replace_at_begin=1;
+    assert(MapViewOfFile_impl()==0x200000&&!mapping.cached&&mapping.fd==-1);
+    assert(!memcmp(GPTR(alloc_va),file_bytes,1024));args[0]=alloc_va;assert(UnmapViewOfFile_impl());mapping.fd=fd;
+    args[0]=0x6000;replace_at_begin=1;fail_alloc=1;
+    assert(MapViewOfFile_impl()==0x10000&&!mapping.cached&&mapping.fd==-1);
+    assert(!memcmp(view,file_bytes,1024));args[0]=0x10000;assert(UnmapViewOfFile_impl());mapping.fd=fd;fail_alloc=0;
+    args[0]=0x6000;args[1]=FILE_MAP_COPY;replace_at_begin=1;
+    assert(MapViewOfFile_impl()==0x10000&&mapping.fd==-1&&seen_writable&&!seen_shared);
+    assert(!memcmp(view,file_bytes,1024));args[0]=0x10000;assert(UnmapViewOfFile_impl());mapping.fd=fd;args[1]=FILE_MAP_READ;
+    /* Descriptor exhaustion keeps the original descriptor protected by the
+       machine; it still maps successfully and never closes a borrowed fd. */
+    args[0]=0x6000;fail_dup=1;sections=blocking_sections;closes=close_calls;dups=dup_calls;
+    assert(MapViewOfFile_impl()==0x10000&&blocking_sections==sections&&close_calls==closes&&dup_fd<0);
+    assert(dup_calls==dups+2);
+    assert(!memcmp(view,file_bytes,1024));args[0]=0x10000;assert(UnmapViewOfFile_impl());fail_dup=0;
     /* A writer opts out permanently: a cached block cannot hide changed data. */
     args[0]=0x6000;args[3]=0;args[4]=1024;assert(MapViewOfFile_impl()==0x200000&&mapping.cached);
     args[0]=alloc_va;assert(UnmapViewOfFile_impl());archive_cache_disabled=1;
@@ -297,10 +327,27 @@ int main(void) {
     args[0]=0x6000;args[3]=sizeof file_bytes;args[4]=8192;assert(MapViewOfFile_impl()==0x200000&&pread_calls==reads);
     for(unsigned i=0;i<8192;++i)assert(!((uint8_t *)GPTR(alloc_va))[i]);
     args[0]=alloc_va;assert(UnmapViewOfFile_impl());
+
+    free(mapping.cached);mapping.cached=NULL;mapping.fd=fd;mapping.size=sizeof file_bytes;
+    args[0]=0x6000;args[3]=0;args[4]=1024;assert(MapViewOfFile_impl()==0x200000);args[0]=alloc_va;assert(UnmapViewOfFile_impl());
+    args[0]=0x6000;replace_at_begin=1;unsigned old_dups=dup_calls;
+    assert(MapViewOfFile_impl()==0x200000&&mapping.fd==-1&&!mapping.cached&&dup_calls==old_dups);
+    assert(!memcmp(GPTR(alloc_va),file_bytes,1024));args[0]=alloc_va;assert(UnmapViewOfFile_impl());mapping.fd=fd;
+    args[0]=0x6000;assert(MapViewOfFile_impl()==0x200000);args[0]=alloc_va;assert(UnmapViewOfFile_impl());
+    args[0]=0x6000;install_cache_at_begin=1;assert(MapViewOfFile_impl()==0x200000);
+    assert(mapping.cached&&mapping.cached[0]==0xED&&!memcmp(GPTR(alloc_va),file_bytes,1024));args[0]=alloc_va;assert(UnmapViewOfFile_impl());
+    free(mapping.cached);mapping.cached=NULL;
+    args[0]=0x6000;assert(MapViewOfFile_impl()==0x200000);args[0]=alloc_va;assert(UnmapViewOfFile_impl());
+    args[0]=0x6000;replace_at_begin=1;fail_copy_after_release=1;
+    assert(!MapViewOfFile_impl()&&mapping.fd==-1&&!mapping.cached&&!blocking);mapping.fd=fd;
+    args[0]=0x6000;assert(MapViewOfFile_impl()==0x200000);args[0]=alloc_va;assert(UnmapViewOfFile_impl());
+    args[0]=0x6000;disable_cache_at_begin=1;assert(MapViewOfFile_impl()==0x200000&&!mapping.cached);
+    assert(!memcmp(GPTR(alloc_va),file_bytes,1024));args[0]=alloc_va;assert(UnmapViewOfFile_impl());archive_cache_disabled=0;
+
     uint8_t *last_cache=mapping.cached;mapping.fd=-1;mapping_destroy(&object);assert(freed_cache==last_cache);
     mapping.cached=NULL;
     assert(_close(fd)==0&&!blocking);
-    puts("PASS actual MapViewOfFile: saved bytes/shared/COW unchanged; readonly copying and64KiB archive read-ahead; overlap hit skipsI/O/handoff, replacement/OOM/EOF/error/handle reuse/writer bypass safe;16MiB limit, protection, byte-exact results");
+    puts("PASS actual MapViewOfFile: saved bytes/shared/COW unchanged; readonly copying and64KiB archive read-ahead; overlap hit releases machine without I/O, replacement/OOM/EOF/error/handle reuse/writer bypass safe;16MiB limit, protection, byte-exact results");
     return 0;
 }
 '''

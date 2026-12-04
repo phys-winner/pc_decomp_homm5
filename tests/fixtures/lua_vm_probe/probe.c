@@ -779,7 +779,7 @@ int main(int argc, char **argv) {
     }
     if (argc > 1) {
         int flag = !strcmp(argv[1], "flag");
-        if(flag){FILE *f=fopen("lua-lifted","wb");if(!f)return 3;fclose(f);}
+        if(flag){FILE *f=fopen("lua-native","wb");if(!f)return 3;fclose(f);}
         for(int ed=0;ed<3;ed++) {
             build_world(ed,0,0);enter_regs();lua_vm_execute(ed);
             if(!g_ntr||g_tr[0].counter!=1)return 4;
@@ -787,15 +787,15 @@ int main(int argc, char **argv) {
                g_edi!=0x33333333u || g_ebp!=0x44444444u || g_fs_base!=FS ||
                MEM32(FS)!=0xFFFFFFFFu || MEM32(role_counter())!=0)return 8;
         }
-        if(flag)remove("lua-lifted");
-        else {FILE *f=fopen("lua-lifted","wb");if(!f)return 5;fclose(f);}
+        if(flag)remove("lua-native");
+        else {FILE *f=fopen("lua-native","wb");if(!f)return 5;fclose(f);}
         for(int ed=0;ed<3;ed++) {
             build_world(ed,0,0);enter_regs();lua_vm_execute(ed);
             if(!g_ntr||g_tr[0].counter!=1)return 6;
             if(g_esp!=ESP0+4 || MEM32(FS)!=0xFFFFFFFFu || MEM32(role_counter())!=0)return 9;
         }
-        remove("lua-lifted");
-        if(production_logs!=3||production_lifted_calls!=(flag?6:0))return 7;
+        remove("lua-native");
+        if(production_logs!=3||production_lifted_calls!=(flag?0:6))return 7;
         printf("PASS cache mode=%s entries=6 logs=3 lifted=%d counter=1\n",argv[1],production_lifted_calls);
         return 0;
     }

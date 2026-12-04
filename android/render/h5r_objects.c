@@ -285,9 +285,13 @@ static void texture_upload_rect(h5r_texture *t, uint32_t face, uint32_t level, u
         return;
     }
     void *owned = NULL;
-    uint32_t row;
-    const void *rows = gpu_rows(&t->img, data, w, h, pitch, &owned, &row);
-    d->be->image_upload(d, &t->img, face, level, x, y, w, h, 1, rows, row, 0);
+    uint32_t row = h5r_gpu_pitch(&t->img, w);
+    int queued = d->be->try_image_upload_guest &&
+        d->be->try_image_upload_guest(d, &t->img, face, level, x, y, w, h, data, pitch);
+    if (!queued) {
+        const void *rows = gpu_rows(&t->img, data, w, h, pitch, &owned, &row);
+        d->be->image_upload(d, &t->img, face, level, x, y, w, h, 1, rows, row, 0);
+    }
     d->upload_bytes += (uint64_t)row * h;
     d->upload_texture += (uint64_t)row * h;
     free(owned);

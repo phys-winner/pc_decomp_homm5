@@ -3,7 +3,10 @@
 import json
 import sys
 import unittest
-from test_static_tls import ROOT, compile_probe
+if __package__:
+    from .test_static_tls import ROOT, compile_probe
+else:
+    from test_static_tls import ROOT, compile_probe
 
 sys.path.insert(0, str(ROOT / 'tools'))
 import port_patches   # noqa: E402
@@ -24,6 +27,8 @@ class HighlightTest(unittest.TestCase):
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+void void_town_preload_init(void) {}
+void void_town_preload_frame(void) {}
 static unsigned char memory[0x200000];
 #define GPTR(p) (memory+(uint32_t)(p))
 #define MEM32(p) (*(uint32_t *)GPTR(p))

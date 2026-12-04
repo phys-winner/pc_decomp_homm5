@@ -52,7 +52,7 @@ static long sysconf(int name){assert(name==_SC_PAGESIZE);return page_size;}
 static int munmap(void *p,size_t n){(void)p;(void)n;return 0;}
 static int mprotect(void *p,size_t n,int prot) {
     uint32_t address=(uint32_t)((unsigned char *)p-memory);
-    assert(!(address%page_size) && !(n%page_size));++protect_calls;
+    n=(n+page_size-1)&~(size_t)(page_size-1);assert(!(address%page_size));++protect_calls;
     unsigned pages=(unsigned)(n/4096),first=address/4096;
     if(protect_calls==fail_protect_at){
         /* An OS failure may leave part of even the failed run changed. */
@@ -73,6 +73,10 @@ static void *mmap(void *p,size_t n,int prot,int flags,int fd,off_t offset) {
 static int madvise(void *p,size_t n,int advice){assert(advice==MADV_DONTNEED);memset(p,0,n);return 0;}
 int void_vm_free(uint32_t address,uint32_t size,uint32_t type);
 int void_vm_writable(uint32_t address,uint32_t size);
+
+static int blocking;static unsigned releases;static void (*during_release)(void);
+static void void_blocking_begin(void) { assert(!blocking&&!vm_locked);blocking=1;++releases;if(during_release){void (*f)(void)=during_release;during_release=NULL;f();} }
+static void void_blocking_end(void) { assert(blocking&&!vm_locked);blocking=0; }
 #include "vm_actual.h"
 static void check_host_map(uint32_t address,uint32_t size) {
     for(uint32_t page=address/4096;page<(address+size)/4096;++page)
@@ -126,6 +130,68 @@ static void check_failed_commit_release(void) {
         assert(void_vm_free(address,0,MEM_RELEASE_) && void_vm_available()==available);
     }
 }
+
+static uint32_t busy_base,busy_size;
+static void concurrent_vm_attempts(void) {
+    assert(blocking&&!vm_locked&&granule_used[busy_base/65536]);
+    assert(!void_vm_readable(busy_base,1));
+    assert(!void_vm_alloc(busy_base,busy_size,MEM_RESERVE_|MEM_COMMIT_,PAGE_READWRITE_));
+    assert(!void_vm_alloc(busy_base,busy_size,MEM_COMMIT_,PAGE_READWRITE_));
+    assert(!void_vm_free(busy_base,0,MEM_RELEASE_));
+    uint32_t old;assert(!void_vm_protect(busy_base,busy_size,PAGE_READWRITE_,&old));
+    uint32_t other=void_vm_alloc(0,busy_size,MEM_RESERVE_|MEM_COMMIT_,PAGE_READWRITE_);
+    assert(other&&other!=busy_base);unsigned saved_fail_remap=fail_remap;fail_remap=0;
+    assert(void_vm_free(other,0,MEM_RELEASE_));fail_remap=saved_fail_remap;
+}
+static void retired_access_denied(void) {
+    concurrent_vm_attempts();
+    unsigned end=(busy_base+busy_size+page_size-1)/page_size*page_size/4096;
+    for(unsigned p=busy_base/4096;p<end;++p)assert(cpu_protect[p]==PROT_NONE);
+}
+static void check_private_and_retired(void) {
+    const uint32_t sizes[]={1,4095,4096,4097,65536};
+    unsigned char src[65536];for(unsigned i=0;i<sizeof src;++i)src[i]=(unsigned char)(i*17u+3u);
+    for(unsigned i=0;i<sizeof sizes/sizeof *sizes;++i){
+        uint32_t available=void_vm_available(),size=sizes[i];
+        busy_base=0x10000;busy_size=size;during_release=concurrent_vm_attempts;
+        uint32_t va=void_vm_copy_view(src,size);assert(va==busy_base&&!blocking&&!vm_locked);
+        assert(!memcmp(GPTR(va),src,size)&&void_vm_readable(va,size)&&!void_vm_writable(va,size));
+        assert(page_protect[va/4096]==PAGE_READONLY_&&alloc_protect[va/4096]==PAGE_READWRITE_);
+        check_host_map(va,(size+4095)&~4095u);
+        during_release=retired_access_denied;assert(void_vm_unmap_file(va)&&!blocking);
+        assert(!granule_used[va/65536]&&void_vm_available()==available);
+    }
+    for(unsigned failed=1;failed<=2;++failed){
+        uint32_t available=void_vm_available();protect_calls=0;fail_protect_at=failed;
+        assert(!void_vm_copy_view(src,4097)&&!blocking&&last_error==ERROR_NOT_ENOUGH_MEMORY_);
+        assert(void_vm_available()==available&&!granule_used[1]);
+        assert(page_state[16]==ST_FREE&&!page_alloc[16]);fail_protect_at=0;
+    }
+    uint32_t va=void_vm_copy_view(src,65536);assert(va);
+    busy_base=va;busy_size=65536;during_release=retired_access_denied;fail_remap=1;
+    assert(!void_vm_unmap_file(va)&&!blocking&&last_error==ERROR_NOT_ENOUGH_MEMORY_);
+    assert(!memcmp(GPTR(va),src,65536)&&void_vm_readable(va,65536)&&!void_vm_writable(va,65536));
+    assert(page_alloc[va/4096]==va/4096&&granule_used[va/65536]);check_host_map(va,65536);
+    assert(void_vm_unmap_file(va));
+    /* A short view must retire the entire 16-KiB host page; rollback restores it. */
+    va=void_vm_copy_view(src,4097);assert(va);
+    busy_base=va;busy_size=4097;during_release=retired_access_denied;fail_remap=1;
+    assert(!void_vm_unmap_file(va));check_host_map(va,8192);
+    assert(!memcmp(GPTR(va),src,4097));assert(void_vm_unmap_file(va));
+    /* Preserve heterogeneous host-page protections on rollback. */
+    va=void_vm_copy_view(src,65536);assert(va);uint32_t old;
+    assert(void_vm_protect(va+page_size,page_size,PAGE_READWRITE_,&old));
+    fail_remap=1;assert(!void_vm_unmap_file(va));check_host_map(va,65536);
+    unsigned before_failure=releases;protect_calls=0;fail_protect_at=1;
+    assert(!void_vm_unmap_file(va)&&releases==before_failure);
+    check_host_map(va,65536);assert(void_vm_readable(va,65536));fail_protect_at=0;
+    assert(void_vm_unmap_file(va));
+    va=void_vm_alloc(0,65536,MEM_RESERVE_|MEM_COMMIT_,PAGE_READWRITE_);assert(va);
+    assert(void_vm_free(va+4096,4096,MEM_DECOMMIT_));unsigned before=releases;
+    assert(void_vm_unmap_file(va)&&releases==before);assert(!void_vm_unmap_file(va));
+    puts("PASS proposed VM: private copy + unmap; competing exact/general allocations, commit/free/protect rejected during release; syscall failure rollback; 4/16 KiB hosts; mixed-state fallback");
+}
+
 int main(void) {
     for(unsigned mode=0;mode<2;++mode){
         page_size=mode?16384:4096;
@@ -133,7 +199,7 @@ int main(void) {
         memset(page_alloc,0,sizeof page_alloc);memset(granule_used,0,sizeof granule_used);
         memset(cpu_protect,0,sizeof cpu_protect);protect_calls=fail_protect_at=fail_remap=0;
         assert(void_guest_reserve());uint32_t available=void_vm_available();
-        check_protection_failure();check_release_failure();check_failed_commit_release();
+        check_protection_failure();check_release_failure();check_failed_commit_release();check_private_and_retired();
         assert(void_vm_available()==available && !vm_locked);
     }
     puts("PASS VM pressure: 4/16-KiB host pages, later/partially failed mprotect rollback with content preservation, existing-reservation commit rollback, failed remap preserves live/reserved metadata and retry succeeds");

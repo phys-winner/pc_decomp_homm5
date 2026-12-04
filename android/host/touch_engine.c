@@ -4,6 +4,7 @@
 #include "touch_combat.h"
 #include "input.h"
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 enum { SCREEN_MENU, SCREEN_ADVENTURE, SCREEN_COMBAT, SCREEN_TOWN };
@@ -2377,6 +2378,552 @@ static int resource_snapshot(uint32_t self, int32_t stock[7], int32_t income[7])
     return output != 0;
 }
 
+/* Native income presentation is shared; legacy contracts map the proven UI ABI. */
+static struct {
+    uint32_t window, bar, screen, root, controller;
+    uint64_t until;
+} income_row;
+static int income_swallow;
+int void_android_resource_income_label(uint16_t *text, unsigned capacity);
+
+static uint32_t income_interface(uint32_t window)
+{
+    if (!window || !void_vm_readable(window, 0x14)) return 0;
+    uint32_t vb = read32(window + 0x10);
+    if (!vb || !void_vm_readable(vb, 12)) return 0;
+    uint32_t interface = window + 0x10 + read32(vb + 8);
+    return interface && void_vm_readable(interface, 4) ? interface : 0;
+}
+
+static int income_visibility(uint32_t window, uint32_t show)
+{
+    uint32_t interface = income_interface(window), table = interface ? read32(interface) : 0;
+    if (!table || !void_vm_readable(table, 0x48)) return 0;
+    uint32_t setter = object_method(interface, 0x44);
+    if (!setter) return 0;
+    void_call_guest_this(setter, interface, 1, &show);
+    return 1;
+}
+
+/* Called only inside income_present's saved-register scope. The DBID owns
+ * internal references: retain both guest allocations for the process lifetime. */
+static uint32_t income_create_map_row(uint32_t root, uint32_t bar)
+{
+    static uint32_t dbid, path, desc, attempted_root, created_row;
+    static int resolved;
+    static const char resource[] = "/UI/PortDailyIncome.(WindowSimple).xdb#xpointer(/WindowSimple)";
+    const char *stage = "root/bar";
+    uint32_t row = 0, parent = 0;
+    if (!root) return 0;
+    /* The caller's tree lookups run first and find a live row by name. Reaching here
+     * for the same root after a success means that row is gone (a new map screen
+     * reused the address): create again, never return the stale pointer. A failed
+     * attempt is not retried for the same root. */
+    if (root == attempted_root && !created_row) return 0;
+    attempted_root = root; created_row = 0;
+    if (!void_vm_readable(root, 4) || !bar || !void_vm_readable(bar, 0x2C)) goto failed;
+    parent = read32(bar + 0x28);
+    if (!parent || !void_vm_readable(parent, 0x6C)) goto failed;
+    stage = "descriptor resolve";
+    if (!resolved) {
+        resolved = 1; /* A failed resolve must not repeat on every resource tap. */
+        if (!void_dispatch_find(0x00BF6B70u) || !void_dispatch_find(0x009B0F60u)) goto failed;
+        dbid = void_galloc(0x20); path = void_galloc(sizeof resource);
+        if (!dbid || !path || !void_vm_readable(dbid, 0x20) ||
+            !void_vm_readable(path, sizeof resource)) goto failed;
+        memset(GPTR(dbid), 0, 0x20);
+        memcpy(GPTR(path), resource, sizeof resource);
+        void_call_guest_this(0x00BF6B70u, dbid, 1, &path);
+        desc = void_call_guest_this(0x009B0F60u, dbid, 0, NULL);
+    }
+    if (!desc || !void_vm_readable(desc, 0x60)) goto failed;
+    stage = "create subtree";
+    if (!void_dispatch_find(0x00B8DBC0u)) goto failed;
+    row = void_call_guest_this(0x00B8DBC0u, desc, 0, NULL);
+    if (!row || !void_vm_readable(row, 0x2C)) goto failed;
+    stage = "AddChild interface";
+    uint32_t owner = income_interface(parent), child = income_interface(row);
+    if (!owner || !child) goto failed;
+    uint32_t table = read32(owner);
+    if (!table || !void_vm_readable(table, 0x90)) goto failed;
+    /* AddChild is IWindow +0x8C in ToE/HoF, +0x84 in Vanilla (contract).
+     * Vanilla +0x8C instead looks up a child by a byte-string name; ret 8 alone
+     * does not prove a matching ABI. Keep the child interface and flag arguments. */
+    uint32_t add = object_method(owner, 0x8C);
+    if (!add) goto failed;
+    /* Check visibility before attaching, so even a failed attach stays hidden. */
+    stage = "initial visibility";
+    table = read32(child);
+    if (!table || !void_vm_readable(table, 0x48) || !income_visibility(row, 0)) goto failed;
+    const uint32_t args[] = {child, 0};
+    void_call_guest_this(add, owner, 2, args);
+    stage = "AddChild attachment";
+    if (!void_vm_readable(row, 0x2C) || read32(row + 0x28) != parent) goto failed;
+    stage = "attached visibility";
+    if (!income_visibility(row, 0)) goto failed;
+    created_row = row;
+    void_log("[touch] income-row: created map row %08X under %08X (desc %08X)", row, parent, desc);
+    return row;
+failed:
+    void_log("[touch] income-row: map row failed at %s (root %08X, parent %08X, desc %08X)",
+             stage, root, parent, desc);
+    return 0;
+}
+
+static void income_hide(void)
+{
+    void_regs saved; void_regs_save(&saved);
+    /* A changed screen can have destroyed its windows: never follow stale pointers. */
+    if (income_row.window && current_screen() == income_row.screen &&
+        read32(income_row.screen + 0xA0) == income_row.root)
+        income_visibility(income_row.window, 0);
+    memset(&income_row, 0, sizeof income_row);
+    void_regs_load(&saved);
+}
+
+static int income_place(uint32_t window, float x, float y, float width, float height)
+{
+    uint32_t interface = income_interface(window), setter = object_method(interface, 0x58);
+    if (!setter || !isfinite(x) || !isfinite(y) || !isfinite(width) || !isfinite(height) ||
+        fabsf(x) > 16384 || fabsf(y) > 16384 || width <= 0 || width > 4096 || height <= 0 || height > 4096) return 0;
+    const float rectangle[] = {x, y, width, height};
+    uint32_t args[5] = {0, 0, 0, 0, 15};
+    memcpy(args, rectangle, sizeof rectangle);
+    /* IWindow::SetPlacement, COW resource + clipping/child layout, as touch_scale uses. */
+    void_call_guest_this(setter, interface, 5, args);
+    return 1;
+}
+
+static float income_label_width(const uint16_t *text, unsigned length)
+{
+    /* PIL ImageFont GOTHICB.TTF at 16px, individual glyph advances (no kerning). */
+    static const struct { uint16_t character; float advance; } advances[] = {
+        {0x0020, 4},
+        {0x0044, 11},
+        {0x0045, 8},
+        {0x0049, 4},
+        {0x0054, 7},
+        {0x0061, 11},
+        {0x0063, 10},
+        {0x0064, 11},
+        {0x0065, 10},
+        {0x0067, 11},
+        {0x0068, 10},
+        {0x0069, 4},
+        {0x006B, 9},
+        {0x006D, 15},
+        {0x006E, 10},
+        {0x006F, 10},
+        {0x0070, 11},
+        {0x0072, 5},
+        {0x0079, 9},
+        {0x007A, 7},
+        {0x00F3, 10},
+        {0x0414, 12},
+        {0x0432, 9},
+        {0x0434, 10},
+        {0x0435, 10},
+        {0x043D, 10},
+        {0x043E, 10},
+        {0x0445, 9},
+        {0x044C, 8}
+    };
+    float width = 8;
+    for (unsigned i = 0; i < length; ++i) {
+        float advance = 12;
+        for (unsigned j = 0; j < sizeof advances / sizeof advances[0]; ++j)
+            if (advances[j].character == text[i]) { advance = advances[j].advance; break; }
+        width += advance;
+    }
+    return fminf(162, fmaxf(40, width));
+}
+
+static int income_layout(uint32_t row, uint32_t bar)
+{
+    static const char *names[] = {"Wood", "Ore", "Mercury", "Crystal", "Sulfur", "Gem", "Gold"};
+    /* XML rows hang from the window referencing the bar; runtime map rows use
+     * the bar's parent. Subtract that row parent's absolute +0x64/+0x68. */
+    uint32_t parent = read32(row + 0x28), placement = window_placement(bar);
+    if (!parent || !placement) return 0;
+    float left = MEMF(bar + 0x64), bottom = MEMF(bar + 0x68) + MEMF(placement + 0xA8);
+    /* resource-bar-heavy on the map reports a near-zero placement height (device
+     * W57: the row covered the totals): take the lowest child bottom as well. */
+    uint32_t begin = read32(bar + 0xA4), end = read32(bar + 0xA8);
+    if (end > begin && end - begin <= 256 && !((end - begin) % 4) && void_vm_readable(begin, end - begin))
+        for (uint32_t at = begin; at < end; at += 4) {
+            uint32_t child = MEM32(at), own = child ? window_placement(child) : 0;
+            float edge = own ? MEMF(child + 0x68) + MEMF(own + 0xA8) : 0;
+            if (own && isfinite(edge) && edge > bottom && edge - MEMF(bar + 0x68) < 160) bottom = edge;
+        }
+    /* Cache the width while hidden, then retain it for income_pump relayouts.
+     * The launcher language is stable during a synchronous presentation. */
+    static float cached_label_width = 162;
+    float LABEL_W = 162;
+    if (!income_row.window) {
+        uint16_t label[128];
+        int length = void_android_resource_income_label(label, 128);
+        if (length <= 0 || length > 128) return 0;
+        cached_label_width = income_label_width(label, (unsigned)length);
+    }
+    LABEL_W = cached_label_width;
+    uint32_t stocks[7], sizes[7];
+    int complete = 1;
+    float stock_bottom = -INFINITY;
+    for (unsigned i = 0; i < 7; ++i) {
+        stocks[i] = choice_child(bar, names[i]);
+        sizes[i] = window_placement(stocks[i]);
+        if (!stocks[i] || !sizes[i]) { complete = 0; continue; }
+        float edge = MEMF(stocks[i] + 0x68) + MEMF(sizes[i] + 0xA8);
+        if (!isfinite(edge)) complete = 0;
+        else if (edge > stock_bottom) stock_bottom = edge;
+    }
+    float top = bottom + 2;
+    if (complete) top = stock_bottom + 2;
+    /* Five more UI units clear the strip's lower decorative border (gen25a). */
+    if (complete) top += 5;
+    float label_left = sizes[0] ? MEMF(stocks[0] + 0x64) - 8 - LABEL_W : left - 8 - LABEL_W;
+    left = fmaxf(label_left - 6, MEMF(parent + 0x64));
+    label_left = fmaxf(label_left, left + 6);
+    float right = sizes[6] ? MEMF(stocks[6] + 0x64) + MEMF(sizes[6] + 0xA4) + 2
+                           : MEMF(bar + 0x64) + MEMF(placement + 0xA4) + 2;
+    if (!income_place(row, left - MEMF(parent + 0x64), top - MEMF(parent + 0x68),
+                      right - left, 24)) return 0;
+    uint32_t label = choice_child(row, "Label");
+    if (!label || !income_place(label, label_left - left, 2, LABEL_W, 20)) return 0;
+    for (unsigned i = 0; i < 7; ++i) {
+        uint32_t stock = stocks[i], own = sizes[i], cell = choice_child(row, names[i]);
+        if (!cell) return 0;
+        /* Unreadable stock geometry keeps the XML cell and the old bar-bottom fallback. */
+        if (stock && own && !income_place(cell,
+                MEMF(stock + 0x64) - left, 2, MEMF(own + 0xA4), 20)) return 0;
+    }
+    /* A row created at runtime on the map keeps a stale absolute position after
+     * SetPlacement (device W59: placement 497,58, live 497,4): no layout pass reaches
+     * it. Lay it out in its parent's rectangle with CWindow::Layout (0x00A50560,
+     * thiscall, const float parent[4] = left, top, right, bottom; RET 4), which also
+     * places its children. The XML town row is laid out by the engine already. */
+    if (fabsf(MEMF(row + 0x68) - top) > 0.5f || fabsf(MEMF(row + 0x64) - left) > 0.5f) {
+        static uint32_t frame;
+        uint32_t outer = window_placement(parent);
+        float width = outer ? MEMF(outer + 0xA4) : 0, height = outer ? MEMF(outer + 0xA8) : 0;
+        if (!(width > 0) || !isfinite(width)) width = MEMF(0x00F74BE0u);
+        if (!(height > 0) || !isfinite(height)) height = MEMF(0x00F74BE4u);
+        if (!frame) frame = void_galloc(16);
+        if (!frame || !isfinite(width) || !isfinite(height) || width <= 0 || height <= 0) return 0;
+        const float rect[4] = {MEMF(parent + 0x64), MEMF(parent + 0x68),
+                               MEMF(parent + 0x64) + width, MEMF(parent + 0x68) + height};
+        memcpy(GPTR(frame), rect, sizeof rect);
+        void_call_guest_this(0x00A50560u, row, 1, &frame);
+    }
+    return choice_child(row, "Label") != 0;
+}
+
+static void income_pump(void)
+{
+    static uint32_t checked_screen, checked_root;
+    void_regs saved; void_regs_save(&saved);
+    /* ui_idle() observes the screen's work list, not user activity. Layout and
+     * visibility callbacks must not cancel our own six-second presentation;
+     * income_event handles input, and the identity checks handle navigation. */
+    if (income_row.window && (void_perf_now_ns() >= income_row.until ||
+        current_screen() != income_row.screen || read32(income_row.screen + 0xA0) != income_row.root ||
+        !same_screen() || !touch_mode ||
+        (gesture.kind == SCREEN_ADVENTURE && read32(income_row.screen + 0x5F4) != income_row.controller) ||
+        !income_layout(income_row.window, income_row.bar))) income_hide();
+    /* One diagnostic per shown row, 0.5 s in: live absolute rect and placement fields
+     * of the row and its parent (map row y snapped to the bar top on device W58). */
+    static uint32_t traced_row;
+    if (income_row.window && income_row.window != traced_row &&
+        void_perf_now_ns() + 5500000000ull >= income_row.until) {
+        uint32_t row = income_row.window, parent = read32(row + 0x28);
+        uint32_t own = window_placement(row), up = parent ? window_placement(parent) : 0;
+        traced_row = row;
+        if (own)
+            void_log("[touch] income-row: live row %.1f,%.1f pos %.1f,%.1f mode h%u v%u size %.1fx%.1f "
+                     "margins %.1f,%.1f/%.1f,%.1f; parent %08X %.1f,%.1f size %.1fx%.1f mode h%u v%u",
+                     MEMF(row + 0x64), MEMF(row + 0x68), MEMF(own + 0x88), MEMF(own + 0x8C),
+                     read32(own + 0x9C), read32(own + 0x94), MEMF(own + 0xA4), MEMF(own + 0xA8),
+                     MEMF(own + 0xB0), MEMF(own + 0xB4), MEMF(own + 0xBC), MEMF(own + 0xC0), parent,
+                     parent ? MEMF(parent + 0x64) : 0.0f, parent ? MEMF(parent + 0x68) : 0.0f,
+                     up ? MEMF(up + 0xA4) : -1.0f, up ? MEMF(up + 0xA8) : -1.0f,
+                     up ? read32(up + 0x9C) : 99u, up ? read32(up + 0x94) : 99u);
+    }
+    /* Returning from a modal screen may reuse the HUD. Resolve its row afresh,
+     * instead of retaining/dereferencing a window from the previous screen. */
+    if (!income_row.window) {
+        uint32_t screen = current_screen(), root = read32(screen + 0xA0);
+        if (screen != checked_screen || root != checked_root) {
+            checked_screen = screen; checked_root = root;
+            const uint32_t cast[] = {root, 0, 0x00F2DAF4u, 0x00F2DA88u, 0};
+            uint32_t window = root ? void_call_guest(0x00D119FCu, 5, cast, 0) : 0;
+            uint32_t row = window ? choice_child(window, "PortDailyIncome") : 0;
+            uint32_t placement = window_placement(row);
+            if (row && placement && MEM8(placement + 0x70)) income_visibility(row, 0);
+        }
+    } else { checked_screen = income_row.screen; checked_root = income_row.root; }
+    void_regs_load(&saved);
+}
+
+static uint32_t resource_cell_at(float x, float y);
+/* Bounded depth-first search for the row anywhere below `window` (map HUD). */
+static uint32_t income_find_at(uint32_t window, unsigned depth, unsigned *budget)
+{
+    uint32_t begin = read32(window + 0xA4), end = read32(window + 0xA8);
+    if (!window || depth > 6 || end <= begin || end - begin > 1024 || (end - begin) % 4 ||
+        !void_vm_readable(begin, end - begin)) return 0;
+    for (uint32_t at = begin; at < end && *budget; at += 4, --*budget) {
+        uint32_t child = MEM32(at), found;
+        if (choice_named(child, "PortDailyIncome")) return child;
+        if ((found = income_find_at(child, depth + 1, budget))) return found;
+    }
+    return 0;
+}
+
+static uint32_t income_find(uint32_t window)
+{
+    unsigned budget = 4000;
+    uint32_t row = window ? income_find_at(window, 0, &budget) : 0;
+    void_log("[touch] income-row: tree search below %08X -> %08X (parent %08X, %u nodes left)",
+             window, row, row ? read32(row + 0x28) : 0, budget);
+    return row;
+}
+
+/* Diagnostic for a missing row: list the names of the bar parent's children. On the map
+ * the AdventureScreen-Heavy root has the expected 20+1 children, yet no name matched. */
+static void income_diagnose(uint32_t bar)
+{
+    uint32_t parent = read32(bar + 0x28), begin = read32(parent + 0xA4), end = read32(parent + 0xA8);
+    if (!parent || end <= begin || end - begin > 128 || (end - begin) % 4 || !void_vm_readable(begin, end - begin)) return;
+    for (uint32_t at = begin; at < end; at += 4) {
+        uint32_t child = MEM32(at), placement = window_placement(child);
+        uint32_t name = placement ? read32(placement + 0x58) : 0, stop = placement ? read32(placement + 0x5C) : 0;
+        int length = name && stop >= name && stop - name < 48 && void_vm_readable(name, stop - name) ? (int)(stop - name) : -1;
+        void_log("[touch] income-row: parent %08X child %u = %08X vtbl=%08X placement=%08X name(%d)=%.*s",
+                 parent, (at - begin) / 4, child, read32(child), placement, length,
+                 length > 0 ? length : 0, length > 0 ? (const char *)ADDR(name) : "");
+    }
+}
+
+/* Vanilla's income cache can still be empty after loading a save. Mirror the
+ * read-only queries in its native world income collector into scratch vectors;
+ * never run the collector itself (it writes every player's economy caches).
+ * Only Vanilla's contract opts in. ToE/HoF retain the existing payload path. */
+#ifdef HOMM5_LEGACY_UI
+static int income_preview(int32_t values[7])
+{
+    static const unsigned income_preview_offsets[] = {0, 0, 0, 0};
+    if (!income_preview_offsets[0]) return 0;
+    uint32_t world = 0, player = 0;
+    if (gesture.kind == SCREEN_ADVENTURE && gesture.controller) {
+        world = read32(gesture.controller + income_preview_offsets[0]);
+        player = read32(gesture.controller + income_preview_offsets[1]);
+    } else if (gesture.kind == SCREEN_TOWN) {
+        world = read32(gesture.screen + income_preview_offsets[2]);
+        player = read32(gesture.screen + income_preview_offsets[3]);
+    }
+    if (!world || !player || !void_vm_readable(world, 0x5C) || !same_screen()) return 0;
+    uint32_t get_player = object_method(world, 0x64), heroes_method = object_method(player, 0xC0);
+    if (!get_player || !heroes_method) return 0;
+    uint32_t floors = read32(world + 0x30), floors_end = read32(world + 0x34);
+    if (floors_end < floors || (floors_end - floors) % 4 ||
+        floors_end - floors > 32 * 4 || !void_vm_readable(floors, floors_end - floors)) return 0;
+    uint32_t heroes = void_call_guest_this(heroes_method, player, 0, NULL);
+    uint32_t begin = read32(heroes), end = read32(heroes + 4);
+    if (!heroes || end < begin || (end - begin) % 4 || end - begin > 4096 * 4 ||
+        !void_vm_readable(begin, end - begin) || !same_screen()) return 0;
+    uint32_t buffer = void_galloc(0x400);
+    if (!buffer) return 0;
+    uint32_t total[7] = {0};
+    uint32_t week = read32(world + 0x58);
+    int success = 0;
+    for (uint32_t at = begin; at < end; at += 4) {
+        uint32_t hero = read32(at), calculate = object_method(hero, 0x138);
+        if (!calculate || !same_screen()) goto done;
+        memset(GPTR(buffer), 0, 0x400);
+        const uint32_t args[] = {buffer, 1, buffer + 32, week};
+        void_call_guest_this(calculate, hero, 4, args);
+        for (unsigned i = 0; i < 7; ++i) total[i] += MEM32(buffer + i * 4);
+    }
+    /* 8444D0..844500: the world owns floors; each floor's +28 getter
+     * returns its flagged-object vector (towns/mines), not the floor itself. */
+    for (uint32_t floor_at = floors; floor_at < floors_end; floor_at += 4) {
+        uint32_t floor = read32(floor_at), flagged_method = object_method(floor, 0x28);
+        if (!flagged_method || !same_screen()) goto done;
+        uint32_t flagged = void_call_guest_this(flagged_method, floor, 0, NULL);
+        if (!flagged || !void_vm_readable(flagged, 8)) goto done;
+        uint32_t objects = read32(flagged), objects_end = read32(flagged + 4);
+        if (objects_end < objects || (objects_end - objects) % 4 ||
+            objects_end - objects > 65536 * 4 || !void_vm_readable(objects, objects_end - objects)) goto done;
+        for (uint32_t at = objects; at < objects_end; at += 4) {
+            uint32_t object = read32(at), owner_method = object_method(object, 0);
+            if (!owner_method || !same_screen()) goto done;
+            uint32_t owner = void_call_guest_this(owner_method, object, 0, NULL);
+            uint32_t candidate = void_call_guest_this(get_player, world, 1, &owner);
+            if (candidate != player) continue;
+            uint32_t base = virtual_base(object, 8), query = object_method(base, 0x70);
+            if (!query) goto done;
+            uint32_t modifier = void_call_guest_this(query, base, 0, NULL), tribute = 0;
+            if (modifier) {
+                uint32_t method = object_method(modifier, 0x4C);
+                if (!method) goto done;
+                tribute = void_call_guest_this(method, modifier, 1, &world);
+            }
+            uint32_t calculate = object_method(object, 0x10);
+            if (!calculate || !same_screen()) goto done;
+            memset(GPTR(buffer), 0, 0x400);
+            const uint32_t args[] = {buffer, 1u - tribute, buffer + 32, tribute, week};
+            void_call_guest_this(calculate, object, 5, args);
+            /* Native collector 8445C3..8445D7: week 59 doubles flagged-object income. */
+            for (unsigned i = 0; i < 7; ++i) total[i] += MEM32(buffer + i * 4) * (week == 59 ? 2u : 1u);
+        }
+    }
+    if (!same_screen()) goto done;
+    for (unsigned i = 0; i < 7; ++i) values[i] = (int32_t)total[i] < 0 ? 0 : (int32_t)total[i];
+    VLOG("[touch] income-preview player=%08X income=%d,%d,%d,%d,%d,%d,%d", player,
+         values[0],values[1],values[2],values[3],values[4],values[5],values[6]);
+    success = 1;
+done:
+    void_gfree(buffer);
+    return success;
+}
+#endif
+
+static int income_present(const int32_t income[7])
+{
+    void_regs saved; void_regs_save(&saved);
+    int success = 0;
+    uint32_t buffer = 0, row = 0;
+    const char *stage = "dispatch/screen";
+    char chain[224];
+#if defined(HOMM5_EDITION) && defined(HOMM5_LEGACY_UI)
+    int32_t preview[7];
+    if (income_preview(preview)) income = preview;
+#endif
+    income_hide();
+    if (!void_dispatch_find(0x00B29560u) || !same_screen()) goto done;
+    stage = "bar";
+    uint32_t cell = resource_cell_at(resource_x, resource_y), bar = cell;
+    for (unsigned depth = 0; bar && depth < 16 && !choice_named(bar, "resource-bar"); ++depth)
+        bar = read32(bar + 0x28);
+    if (!bar || !choice_named(bar, "resource-bar")) goto done;
+    stage = "row";
+    /* port_ui.daily_income adds the row to the window that references
+     * resource-bar(-heavy); on the map that is an ancestor above the bar's parent. */
+    for (uint32_t up = read32(bar + 0x28), depth = 0; up && !row && depth < 8; ++depth) {
+        row = choice_child(up, "PortDailyIncome");
+        up = read32(up + 0x28);
+    }
+    if (!row) {
+        /* same_screen() validated the gesture's screen before this lookup. */
+        uint32_t root = read32(gesture.screen + 0xA0);
+        const uint32_t cast[] = {root, 0, 0x00F2DAF4u, 0x00F2DA88u, 0};
+        uint32_t window = root ? void_call_guest(0x00D119FCu, 5, cast, 0) : 0;
+        row = window ? choice_child(window, "PortDailyIncome") : 0;
+        /* The map HUD root lists only the original children: search the whole tree. */
+        if (!row) row = income_find(window ? window : read32(bar + 0x28));
+    }
+    if (!row && gesture.kind == SCREEN_ADVENTURE)
+        row = income_create_map_row(gesture.root, bar);
+    if (!row) {
+        uint32_t up = bar;
+        int used = snprintf(chain, sizeof chain, "row: no PortDailyIncome; ancestors(children): ");
+        for (unsigned depth = 0; up && depth < 8 && used < (int)sizeof chain - 24; ++depth, up = read32(up + 0x28))
+            used += snprintf(chain + used, sizeof chain - used, "%08X(%u) ", up,
+                             (read32(up + 0xA8) - read32(up + 0xA4)) / 4);
+        stage = chain;
+        income_diagnose(bar);
+        goto done;
+    }
+    /* Fetch and retain the actual caption before the first layout/presentation. */
+    uint16_t label_text[128];
+    stage = "label";
+    int label_length = void_android_resource_income_label(label_text, 128);
+    if (label_length <= 0 || label_length > 128) goto done;
+    stage = "layout";
+    if (!income_layout(row, bar)) goto done;
+    stage = "alloc";
+    buffer = void_galloc(512);
+    if (!buffer) goto done;
+    memcpy(GPTR(buffer), "count", 6);
+    /* 401B20 builds an 8-bit {begin,end,capacity} key, including a trailing
+     * NUL outside [begin,end). Keep it separate from the UTF-16 value at +8. */
+    MEM32(buffer + 20) = buffer;
+    MEM32(buffer + 24) = buffer + 5;
+    MEM32(buffer + 28) = buffer + 6;
+    static const char *names[] = {"Label", "Wood", "Ore", "Mercury", "Crystal", "Sulfur", "Gem", "Gold"};
+    for (unsigned i = 0; i < 8; ++i) {
+        uint32_t window = choice_child(row, names[i]);
+        const uint32_t cast[] = {window, 0, 0x00F2DA88u, 0x00F2DAA0u, 0};
+        uint32_t view = window ? void_call_guest(0x00D119FCu, 5, cast, 0) : 0;
+        /* The cast yields the UITextView subobject; B29560 expects the ITextView
+         * virtual base, as the original callers compute it (545FAA..545FBD:
+         * this = view + 4 + vbtable[8/4]). The unadjusted slot +4 is a string
+         * method that takes an argument and consumed a stale ESI (town crash). */
+        view = view ? virtual_base(view, 8) : 0;
+        stage = names[i];
+        if (!view || object_method(view, 4) != 0x00A769D0u || !object_method(view, 0)) goto done;
+        unsigned length;
+        uint16_t text[128];
+        if (!i) {
+            stage = "label";
+            length = (unsigned)label_length;
+            memcpy(text, label_text, length * sizeof *text);
+        } else {
+            char number[48];
+            int32_t value = income[i - 1];
+            double magnitude = fabs((double)value);
+            if (i == 7 && magnitude >= 1000000) snprintf(number, sizeof number, "%+.1fm", value / 1000000.0);
+            else if (i == 7 && magnitude >= 1000) snprintf(number, sizeof number, "%+.1fk", value / 1000.0);
+            else snprintf(number, sizeof number, "%+d", value);
+            length = (unsigned)strlen(number);
+            for (unsigned j = 0; j < length; ++j) text[j] = (uint8_t)number[j];
+        }
+        memcpy(GPTR(buffer + 32), text, length * 2);
+        MEM32(buffer + 8) = buffer + 32;
+        MEM32(buffer + 12) = buffer + 32 + length * 2;
+        MEM32(buffer + 16) = buffer + 32 + length * 2;
+        /* B29560 -> B8F230 -> 434070/A49160 widens the 8-bit key object;
+         * B8F2B4 copies the UTF-16 value, then B29585 refreshes ITextView. */
+        const uint32_t args[] = {buffer + 20, buffer + 8};
+        void_call_guest_this(0x00B29560u, view, 2, args);
+    }
+    stage = "visibility";
+    if (!same_screen() || !income_visibility(row, 1)) goto done;
+    income_row.window = row; income_row.bar = bar;
+    income_row.screen = gesture.screen; income_row.root = gesture.root;
+    income_row.controller = gesture.controller;
+    income_row.until = void_perf_now_ns() + 6000000000ull;
+    success = 1;
+done:
+    if (buffer) void_gfree(buffer);
+    if (!success && row && same_screen()) income_visibility(row, 0);
+    if (!success) void_log("[touch] income-row rejected at %s (row=%08X); Android panel fallback", stage, row);
+    void_regs_load(&saved);
+    return success;
+}
+
+static int income_event(const void_touch_event *event)
+{
+    if (event->kind == TOUCH_BEGIN && income_row.window && !mouse.dragging) {
+        income_hide(); income_swallow = 1;
+    }
+    if (event->kind == TOUCH_ABORT || event->kind == TOUCH_POINTER || event->kind == TOUCH_POINTER_CLICK ||
+        event->kind == TOUCH_MOUSE_MOVE || event->kind == TOUCH_MOUSE_BUTTON || event->kind == TOUCH_MOUSE_WHEEL) {
+        income_hide(); income_swallow = 0;
+    }
+    if (!income_swallow) return 0;
+    if (event->kind == TOUCH_END || event->kind == TOUCH_ABORT) income_swallow = 0;
+    return 1;
+}
+
+static void resource_present(const int32_t stock[7], const int32_t income[7])
+{
+#ifdef VOID_ANDROID_APP
+    if (income_present(income)) return;
+#endif
+    void_android_resource_panel(stock, income);
+}
+
 /* CResourceTooltip callback registered at DB22A0, invoked through 673230's function pointer. */
 static void resource_tooltip(void)
 {
@@ -2403,7 +2950,7 @@ static void resource_tooltip(void)
     }
     if (wanted && resource_requested && same_screen()) {
         resource_requested = 0;
-        void_android_resource_panel(stock, income);
+        resource_present(stock, income);
     } else VLOG("[touch] resource-tooltip reject delivery wanted=%d requested=%d same=%d", wanted, resource_requested, same_screen());
     void_regs_load(&result);
 }
@@ -2490,12 +3037,13 @@ static int resource_tap(float x, float y)
     VLOG("[touch] resource-tap entry point=%.1f,%.1f",x,y);
     if (!touch_mode || !gesture.active || mouse.dragging) return 0;
     if (!resource_near(x, y, &rx, &ry)) { VLOG("[touch] resource-tap reject near"); return 0; }
+    resource_x = rx; resource_y = ry;
     if (resource_cache.valid && resource_cache.screen == gesture.screen &&
         void_perf_now_ns() <= resource_cache.until && resource_cache.cell == resource_cell_at(rx, ry) && same_screen()) {
         resource_cache.valid = 0;
         resource_requested = 0;
         VLOG("[touch] resource-cache delivered cell=%08X", resource_cache.cell);
-        void_android_resource_panel(resource_cache.stock, resource_cache.income);
+        resource_present(resource_cache.stock, resource_cache.income);
         return 1;
     }
     /* The named CWindow owns its current tooltip at +24; that tooltip owns the payload at +C.
@@ -2508,7 +3056,7 @@ static int resource_tap(float x, float y)
     if (same_screen() && resource_snapshot(payload, stock, income) && same_screen()) {
         resource_requested = 0;
         VLOG("[touch] resource-live delivered cell=%08X tooltip=%08X payload=%08X", cell, tooltip, payload);
-        void_android_resource_panel(stock, income);
+        resource_present(stock, income);
         return 1;
     }
     uint32_t method = object_method(gesture.root, 0x70), point = logical_point(rx, ry);
@@ -3132,6 +3680,9 @@ static void touch_hint_pump(void)
 
 void void_touch_ui_pump(void)
 {
+#ifdef VOID_ANDROID_APP
+    income_pump();
+#endif
     combat_pending_pump();
     console_open_pump();
 #ifdef VOID_ANDROID_APP
@@ -4261,6 +4812,7 @@ void void_touch_engine_event(const void_touch_event *event)
         !isfinite(event->dx) || !isfinite(event->dy) || !isfinite(event->scale) ||
         !isfinite(event->rotation)) return;
 #ifdef VOID_ANDROID_APP
+    if (income_event(event)) return;
     if (event->kind == TOUCH_BEGIN || event->kind == TOUCH_ABORT || event->kind == TOUCH_POINTER ||
         event->kind == TOUCH_POINTER_CLICK || event->kind == TOUCH_MOUSE_MOVE ||
         event->kind == TOUCH_MOUSE_BUTTON || event->kind == TOUCH_MOUSE_WHEEL)

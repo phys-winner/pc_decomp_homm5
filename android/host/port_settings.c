@@ -88,6 +88,15 @@ static uint32_t port_ui_item_storage;     /* guest float: the list's item index 
 static float port_ui_item_seen, port_ui_value_seen;
 static int port_ui_list_synced;
 static pthread_mutex_t port_lock = PTHREAD_MUTEX_INITIALIZER;
+static int port_restore_render_pending;
+
+/* Android UI thread: guest registers/profile storage are touched only by the frame pump. */
+void void_port_request_render_scale_restore(void)
+{
+    pthread_mutex_lock(&port_lock);
+    port_restore_render_pending = 1;
+    pthread_mutex_unlock(&port_lock);
+}
 
 /* Java's saved values seed the defaults (they predate the profile variables). */
 void void_port_set_default(int which, float value)
@@ -433,6 +442,15 @@ static void port_ui_list_pump(void)
 void void_port_settings_pump(void)
 {
     if (port_state != 2) return;
+    pthread_mutex_lock(&port_lock);
+    int restore_render = port_restore_render_pending;
+    port_restore_render_pending = 0;
+    pthread_mutex_unlock(&port_lock);
+    if (restore_render) {
+        port_set_variable(port_names[PORT_RENDER], 1.0f);
+        /* Same all-edition profile/global-config save used by the army-actions suggestion. */
+        void_call_guest(0x008353E0u, 0, NULL, 0);
+    }
     port_ui_list_pump();
     float ui = port_value(PORT_UI, 0.5f, 2.0f), render = port_value(PORT_RENDER, 0.25f, 1.0f);
     if (ui != port_applied[PORT_UI]) {
