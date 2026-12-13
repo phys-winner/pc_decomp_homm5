@@ -536,7 +536,9 @@ uint32_t h5r_device_present(h5r_device *d)
     wait_window("present");
     uint64_t begin = void_perf_now_ns();
     h5r_xt_flush(d);
+    h5r_present_hold = void_touch_present_hold();
     d->be->present(d);
+    h5r_present_hold = 0;
     h5r_journal_present();
     d->ui_active = 0;                 /* the next frame's UI promotes its scene again */
     d->ui_depth_source = NULL;

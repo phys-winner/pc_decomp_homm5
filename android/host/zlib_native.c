@@ -8,6 +8,8 @@
 #include <zlib.h>
 #include "native_mode.h"
 #include "zlib_deflate_native.h"
+#include "zlib_adler_native.h"
+void void_zlib_writer_init(void);
 
 /* Native deflate calls with at least this much input run with the guest machine released (ToE). */
 #define DEFLATE_RELEASE_BYTES 32768u
@@ -22,6 +24,30 @@ typedef struct back_stream {
 } back_stream;
 static back_stream *streams;
 static void_fn original_init, original_back, original_end;
+static void_fn original_adler;
+
+/* All three editions import the same zlib1.dll export. ICALL resolves through
+ * the engine dispatch even when the original body lives in libhomm5_common.so.
+ * No generated body/call shape changes: strict existing PGO stays valid. */
+static void native_adler(void)
+{
+    uint32_t seed = MEM32(g_esp + 4), buffer = MEM32(g_esp + 8), length = MEM32(g_esp + 12);
+    if ((!buffer && length == 1) ||
+        (buffer && length && !void_vm_readable(buffer, length))) {
+        original_adler(); return;
+    }
+    /* Keep machine ownership throughout: this is live world/terrain memory. */
+    g_eax = h5z_adler32(seed, buffer ? GPTR(buffer) : NULL, length);
+    /* Reproduce the DLL's volatile-register outputs as well as its cdecl ABI. */
+    g_ecx = buffer ? g_eax & 65535u : seed & 65535u;
+    if (buffer) g_edx = length == 1 ? MEM8(buffer) : g_eax >> 16;
+    /* Every non-NULL return ends in OR eax,ecx. NULL (except len 1)
+     * returns MOV eax,1 with the preceding TEST esi,esi flags still live. */
+    g_flag_k = FK_TEST;
+    g_flag_a = g_flag_b = buffer ? g_eax : 0;
+    g_flag_cf = 0;
+    g_esp += 4;
+}
 
 static back_stream *back_find(uint32_t guest)
 {
@@ -111,6 +137,7 @@ typedef struct back_cached {
     uint64_t key;
     uint32_t in_len, consumed, out_len, chunk_count, window_size;
     int result;
+    unsigned pins;                    /* borrowed across guest callbacks/check mode */
     uint8_t *in, *out;
     uint32_t *chunks;
 } back_cached;
@@ -156,6 +183,20 @@ static void back_cached_free(back_cached *e)
     free(e->in); free(e->out); free(e->chunks); free(e);
 }
 
+static void back_cache_trim(void)
+{
+    while (back_cache_bytes > BACK_CACHE_BUDGET) {
+        back_cached **tail = NULL;
+        for (back_cached **link = &back_cache; *link; link = &(*link)->next)
+            if (!(*link)->pins) tail = link;
+        if (!tail) break;
+        back_cached *old = *tail;
+        *tail = old->next;
+        back_cached_free(old);
+        ++back_cache_stats.evictions;
+    }
+}
+
 static int back_record_grow(void **p, uint32_t *cap, uint32_t need, uint32_t unit)
 {
     if (need <= *cap) return 1;
@@ -165,6 +206,24 @@ static int back_record_grow(void **p, uint32_t *cap, uint32_t need, uint32_t uni
     if (!q) return 0;
     *p = q; *cap = n;
     return 1;
+}
+
+/* A failure on cached output must publish that callback's input prefix, not
+ * the successful recording's final consumed count. Native inflateBack keeps
+ * its input cursor private until return, so recover it with a private decoder
+ * only on failure. No guest callback is repeated and guest window mutations
+ * made by the failed callback remain untouched. Allocate/init before replay:
+ * if that fails we can still take ordinary inflate with no prior side effects. */
+typedef struct { uint32_t index, fail_at; } back_prefix;
+static unsigned back_prefix_input(void *opaque, z_const unsigned char **buffer)
+{
+    (void)opaque; *buffer = NULL; return 0;
+}
+static int back_prefix_output(void *opaque, unsigned char *buffer, unsigned count)
+{
+    back_prefix *prefix = opaque;
+    (void)buffer; (void)count;
+    return prefix->index++ == prefix->fail_at;
 }
 #endif
 
@@ -269,33 +328,57 @@ static void native_back(void)
             }
         }
         if (hit && back_cache_mode == 1) {
+            uint8_t *private_window = malloc(s->window_size);
+            z_stream repair = {0};
+            unsigned bits = 0;
+            for (uint32_t w = s->window_size; w > 1; w >>= 1) ++bits;
+            int ready = private_window && inflateBackInit(&repair, (int)bits, private_window) == Z_OK;
+            if (!ready) {
+                free(private_window);
+                hit = NULL; /* ordinary inflate below; guest has observed no replay */
+                goto back_no_replay;
+            }
+            ++hit->pins;
+            s->busy = 1;
             int result = hit->result;
-            uint32_t pos = 0;
+            uint32_t pos = 0, consumed = hit->consumed;
             for (uint32_t i = 0; i < hit->chunk_count; ++i) {
                 const uint32_t off = hit->chunks[2u * i], len = hit->chunks[2u * i + 1u];
                 memcpy(GPTR(s->window + off), hit->out + pos, len);
                 pos += len;
                 const uint32_t args[] = {c.out_desc, s->window + off, len};
                 if (void_call_guest(c.output, 3, args, 0)) {   /* the inflate would have stopped here too */
-                    result = Z_BUF_ERROR;
+                    back_prefix prefix = {0, i};
+                    repair.next_in = hit->in;
+                    repair.avail_in = hit->in_len;
+                    void_blocking_begin();
+                    result = inflateBack(&repair, back_prefix_input, &prefix, back_prefix_output, &prefix);
+                    void_blocking_end();
+                    consumed = (uint32_t)(repair.next_in - hit->in);
                     ++back_cache_stats.replay_failures;
                     void_log("[zlib-cache] replay: output callback failed at chunk %u/%u", i, hit->chunk_count);
                     break;
                 }
             }
             ++back_cache_stats.hits;
-            back_cache_stats.saved_bytes += hit->out_len;
-            MEM32(guest) = input + hit->consumed;
-            MEM32(guest + 4) = count - hit->consumed;
+            if (result == Z_STREAM_END) back_cache_stats.saved_bytes += pos;
+            MEM32(guest) = input + consumed;
+            MEM32(guest + 4) = count - consumed;
             MEM32(guest + 24) = 0;   /* inflateBack clears msg; Z_STREAM_END leaves it NULL */
+            inflateBackEnd(&repair);
+            free(private_window);
+            s->busy = 0;
+            --hit->pins;
             back_cache_log();
             back_return(result);
             return;
         }
+back_no_replay:;
         uint64_t *seen = &back_seen[key & 4095u];
         if (hit || *seen == key) c.recording = 1;
         else *seen = key;
     }
+    if (hit) ++hit->pins; /* check mode also keeps a hit across real callbacks */
 #endif
     s->native.next_in = input ? GPTR(input) : NULL;
     s->native.avail_in = input ? count : 0;
@@ -346,19 +429,13 @@ static void native_back(void)
                 e->next = back_cache; back_cache = e;
                 back_cache_bytes += (size_t)count + e->out_len + (size_t)e->chunk_count * 8u;
                 ++back_cache_stats.stores;
-                while (back_cache_bytes > BACK_CACHE_BUDGET && back_cache->next) {
-                    back_cached **tail = &back_cache;
-                    while ((*tail)->next) tail = &(*tail)->next;
-                    back_cached *old = *tail;
-                    *tail = NULL;
-                    back_cached_free(old);
-                    ++back_cache_stats.evictions;
-                }
+                back_cache_trim();
             } else { free(e); free(in); }
         }
     }
     free(c.rec);
     free(c.chunks);
+    if (hit) --hit->pins;
 #endif
     back_return(result);
 }
@@ -594,7 +671,10 @@ static void native_deflate_end(void)
 
 void void_zlib_init(void)
 {
-    if (original_init || original_deflate_run) return;
+    if (original_adler || original_init || original_deflate_run) return;
+    original_adler = void_dispatch_find(0x15001000u);
+    if (original_adler) void_dispatch_add(0x15001000u, native_adler);
+    void_zlib_writer_init();
     void_fn init = void_dispatch_find(BACK_INIT), run = void_dispatch_find(BACK_RUN), end = void_dispatch_find(BACK_END);
     if (init && run && end) {
         original_init = init; original_back = run; original_end = end;

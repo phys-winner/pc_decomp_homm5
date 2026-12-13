@@ -24,6 +24,18 @@ public class RefreshRateCheck extends RefreshRateCheckBase {
     private Surface lastNativeSurface;
     /* GameActivity's engine state: loaded, and the DXVK modes' surface hand-back (OpenGL ES here). */
     private boolean nativeReady = true, resumed, surfaceHidden;
+    /* Platform GameState delivery is tested separately; retain the Activity's resume hint. */
+    static class FirmwareGameState {
+        static final int GAMEPLAY = 2;
+        int updates;
+        void update(RefreshRateCheck activity, boolean loading, int mode) {
+            assert activity.resumed && loading == activity.firmwareLoading && mode == activity.firmwareMode;
+            updates++;
+        }
+    }
+    private final FirmwareGameState firmwareGameState = new FirmwareGameState();
+    private boolean firmwareLoading = true;
+    private int firmwareMode = FirmwareGameState.GAMEPLAY;
     Window getWindow() { return window; }
     void hideSystemUi() { hides++; }
     void releaseAll() { releases++; }
@@ -139,6 +151,7 @@ public class RefreshRateCheck extends RefreshRateCheckBase {
     void lifecycle() {
         onResume(); onWindowFocusChanged(true);
         assert window.writes==0 && pauses==1 && touch.requests==0;
+        assert firmwareGameState.updates==1;
         startupFocusPending=true;onWindowFocusChanged(true);
         assert touch.requests==1 && !startupFocusPending;
         onWindowFocusChanged(true);

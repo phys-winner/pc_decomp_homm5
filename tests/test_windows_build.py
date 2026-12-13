@@ -335,7 +335,7 @@ class WindowsTransformsTest(unittest.TestCase):
                 self.assertEqual(source.read_bytes(),raw)
                 self.assertEqual(builder.prepare_generated(source,output).read_bytes(),expected)
                 if source.name=='msvcr71_0003.c':
-                    self.assertIn(b'void_lift_trap(0x130041DBu,',expected)
+                    self.assertIn(b'lift32_env(ADDR(ecx + 0x8), 0, 0, 1, 0x130041DBu); /* 0x130041DB: fnsave dword ptr [ecx + 8] */', expected)
                 if source.name=='fmod_0014.c':
                     self.assertIn(b'static void *const _jt[',expected)
                     self.assertIn(b'void sub_1102BC0B(void) {',expected)

@@ -46,6 +46,15 @@ public class GameActivity extends ActivityBase {
  static class Launch {int ready;void firstFrame(FrameLayout game){assert game!=null;ready++;}}
  class ArmyActions {int offers;boolean popup;void offerForMouse(){offers++;if(popup)touch.focused=false;}}
  boolean ready,firstFrameShown,startupFocusPending;
+ /* The optional Android service is covered separately; observe the actual ready hint here. */
+ static class FirmwareGameState {
+  static final int GAMEPLAY=2;int updates;
+  void update(GameActivity activity,boolean loading,int mode){
+   assert activity.firstFrameShown&&!activity.firmwareLoading&&!loading&&mode==activity.firmwareMode;updates++;
+  }
+ }
+ final FirmwareGameState firmwareGameState=new FirmwareGameState();
+ boolean firmwareLoading=true;int firmwareMode=FirmwareGameState.GAMEPLAY;
  long loadingStart=System.currentTimeMillis();int loadingExpected=2600;
  float loadingShown;int work=500;final int T_LOADING=0;
  View loading=new View(),done=loading;FrameLayout game=new FrameLayout();Touch touch=new Touch();
@@ -64,6 +73,7 @@ public class GameActivity extends ActivityBase {
  void runReady(boolean focused){
   window=focused;loadingTick.run();assert loading!=null&&!firstFrameShown&&touch.requests==0&&handler.posts==1;
   ready=true;loadingTick.run();assert loading==null&&firstFrameShown&&launch.ready==1&&preferences.writes==1;
+  assert !firmwareLoading&&firmwareGameState.updates==1;
   assert touch.requests==0 : "focus moved before loading fade ended";
   onWindowFocusChanged(focused);assert touch.requests==0 : "focus moved while overlay fading";
   done.animation.end();assert game.removed==done&&loadingImage.drawable==null&&startupArtwork==null&&armyActions.offers==1;
@@ -76,6 +86,7 @@ public class GameActivity extends ActivityBase {
   assert a.touch.requests==1&&!a.touch.focused&&!a.startupFocusPending : "Startup focus request repeated";
   assert a.hideCalls==2&&a.refreshCalls==2&&a.releases==1;
   a.loadingTick.run();assert a.touch.requests==1;
+  assert a.firmwareGameState.updates==1;
  }
  static void deferred(){
   GameActivity a=new GameActivity();a.runReady(false);

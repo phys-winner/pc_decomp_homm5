@@ -77,6 +77,9 @@ uint32_t g_enter_trace[RECOMP_ENTER_SIZE],g_enter_idx;
 uint64_t g_mm[8];xmm_t g_xmm[8];uint32_t g_mxcsr;
 double g_st_win[RECOMP_X87_SLOTS];int64_t g_st_i64_win[RECOMP_X87_SLOTS];int g_fp_sp;
 int g_fp_top,void_fpu_cmp;uint16_t g_fpu_cw;
+uint16_t g_fpu_sw, g_fpu_tw = 0xffff; unsigned g_fpu_top_bias;
+void void_lift_trap(uint32_t address, const char *instruction) { fprintf(stderr, "LIFT TRAP %08X %s\n", address, instruction ? instruction : ""); exit(3); }
+int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc) { (void)memory; (void)bytes; (void)write; (void)pc; return 1; }
 void (*recomp_yield_hook)(void);
 static const char *void_data_dir(void) {return ".";}
 static unsigned logs,original_calls,callbacks,yields,events,policy,yp,case_number,object_calls,reference_selector_calls;

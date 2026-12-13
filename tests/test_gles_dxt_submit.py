@@ -55,13 +55,24 @@ typedef int GLint, GLsizei;
 #define GL_RGBA 0x1908
 #define GL_UNSIGNED_BYTE 0x1401
 #include "formats.h"
-static int fail_alloc, worker_running, logs, uploads, replies, wraps;
+static int fail_alloc, worker_running, logs, uploads, replies, wraps,void_verbose;
+typedef struct h5r_dxt_job {void *rgba;} h5r_dxt_job;
+static int h5q_creator_mask;
+static h5r_dxt_job *h5r_dxt_submit(int conv,const uint8_t *src,uint32_t w,uint32_t h,uint32_t pitch,const void *mask);
+static const void *h5r_dxt_wait(h5r_dxt_job *j){return j->rgba;}
+static void h5r_dxt_release(h5r_dxt_job *j){free(j->rgba);free(j);}
 static void *checked_malloc(size_t size) {
     if (fail_alloc) return NULL;
     return malloc(size);
 }
 #define malloc checked_malloc
 #include "decoder.h"
+static h5r_dxt_job *h5r_dxt_submit(int conv,const uint8_t *src,uint32_t w,uint32_t h,uint32_t pitch,const void *mask){
+    (void)mask;if(w<256 || fail_alloc)return NULL;
+    h5r_dxt_job *j=malloc(sizeof *j);if(!j)return NULL;
+    d3d_format f={0};f.conv=conv;f.gl_bits=32;size_t n;
+    if(!d3d_format_convert(&f,src,w,h,pitch,&j->rgba,&n,0)){free(j);return NULL;}return j;
+}
 #define H5Q_BYTES 4096u
 typedef struct h5q_record { uint32_t size, unused; void (*run)(void *); } h5q_record;
 static uint8_t *h5q_ring;
@@ -150,6 +161,12 @@ int main(void) {
     assert(h5q_upload_dxt(0x8515,0,0,0,4,4,CONV_DXT5,0,0,block,16));
     fail_alloc = 1; h5q_wait(h5q_written); fail_alloc = 0;
     assert(logs == 1 && uploads == 74);
+    int before=uploads;int old_waits=replies;
+    enqueue(CONV_DXT5,256,259,32,0,2); /* job metadata only, source freed before GL */
+    assert(replies==old_waits && uploads==before);
+    h5q_wait(h5q_written);assert(uploads==before+1);
+    enqueue(CONV_DXT3,257,259,16,1,1); /* pooled pixels feed the unchanged ETC2 stage */
+    h5q_wait(h5q_written);assert(uploads==before+2 && encoding==2);
     h5q_active = 0;
     assert(!h5q_upload_dxt(0x8515,0,0,0,4,4,CONV_DXT5,0,0,block,16));
     free(h5q_ring);

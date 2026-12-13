@@ -47,6 +47,10 @@ static void fail(const char *what) {
     exit(2);
 }
 static void unresolved(void) {fprintf(stderr,"unadmitted external helper\n");exit(81);}
+void void_lift_trap(uint32_t address, const char *instruction) {
+    fprintf(stderr, "LIFT TRAP %08X %s\n", address, instruction ? instruction : "");
+    exit(3);
+}
 void sub_00C357A0(void) {unresolved();}
 void sub_00C67B90(void) {unresolved();}
 recomp_func_t void_resolve(uint32_t va) {(void)va;unresolved();return 0;}

@@ -28,8 +28,10 @@ class BuildGuards(unittest.TestCase):
 
     def test_silent_fpu_memory_operations_trap_at_the_original_address(self):
         source = (ROOT / "generated/msvcr71-x86/msvcr71_0003.c").read_bytes()
-        self.assertIn(b'void_lift_trap(0x130041DBu,', builder.guard_fpu_memory(source))
-        self.assertIn(b'void_lift_trap(0x130041E7u,', builder.guard_fpu_memory(source))
+        guarded = builder.guard_fpu_memory(source)
+        # Replay lowered the same fnsave/frstor sites from the static trap to lift32_env.
+        self.assertIn(b'lift32_env(ADDR(ecx + 0x8), 0, 0, 1, 0x130041DBu); /* 0x130041DB: fnsave dword ptr [ecx + 8] */', guarded)
+        self.assertIn(b'lift32_env(ADDR(ecx + 0x8), 0, 1, 1, 0x130041E7u); /* 0x130041E7: frstor dword ptr [ecx + 8] */', guarded)
         legacy = b'/* fnsave: FPU state is not a memory image here */ /* 0x130041DB: fnsave dword ptr [ecx + 8] */'
         self.assertIn(b'void_lift_trap(0x130041DBu, "unsupported x87 fnsave memory image");', builder.guard_fpu_memory(legacy))
         self.assertEqual(builder.guard_fpu_memory(b"fp_push(1.0);"), b"fp_push(1.0);")

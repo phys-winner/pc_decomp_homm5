@@ -6,6 +6,7 @@ import subprocess
 import sys
 import unittest
 
+from test_static_tls import ensure_instruction_math
 from test_user32_startup import body
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,6 +14,17 @@ sys.path.insert(0, str(ROOT / "tools"))
 import build_android
 import build_windows
 import prepare_windows_runtime
+
+
+def tag_helpers():
+    """The production tag word lives in instruction_math.h / recomp_types.h.
+    Projection TUs paste the window helpers without that header."""
+    math = (ROOT / "android/runtime/instruction_math.h").read_text(encoding="utf-8")
+    header = (ROOT / "android/runtime/recomp_types.h").read_text(encoding="utf-8")
+    return (body(math, "static inline void lift32_clear_c1(void) {")
+            + body(header, "static inline int lift32_tags_have_empty(void) {")
+            + body(header, "static inline void lift32_stack_push_tag(")
+            + body(header, "static inline unsigned lift32_stack_pop_tag("))
 
 
 def run_probe(mutation=None, thin=False, arm=False):
@@ -25,12 +37,13 @@ def run_probe(mutation=None, thin=False, arm=False):
         receipt = {"platform": "Android ARM64", "original_header_sha256": build_windows.sha(original)}
     else:
         receipt = prepare_windows_runtime.prepare(runtime)
+    ensure_instruction_math(runtime)
     header_path = runtime / "recomp_types.h"
     header = header_path.read_text()
     if mutation == "stale_tail":
-        old = "    g_st[7] = 0.0;\n    g_st_i64[7] = 0;"
+        old = "    g_st[7] = value;\n    g_st_i64[7] = shadow;"
         assert header.count(old) == 1
-        header = header.replace(old, "    /* omitted logical tail zeros */", 1)
+        header = header.replace(old, "    /* omitted inactive-tail preservation */", 1)
     elif mutation == "lost_shadow":
         old = "    memmove(g_st_i64_win + to, g_st_i64_win + g_fp_sp, sizeof g_st_i64);"
         assert header.count(old) == 1
@@ -50,8 +63,32 @@ def run_probe(mutation=None, thin=False, arm=False):
         "ACTUAL_REGISTER_DEFS": definitions, "CURRENT_STATE": state,
         "CURRENT_SAVE": body(core, "void void_regs_save("),
         "CURRENT_LOAD": body(core, "void void_regs_load("),
-        "BASE_PUSH": body(original_header, "static inline void fp_push_impl(").replace("fp_push_impl", "baseline_push").replace("g_st_i64", "baseline_i64"),
-        "BASE_POP": body(original_header, "static inline double fp_pop_impl(").replace("fp_pop_impl", "baseline_pop").replace("g_st_i64", "baseline_i64"),
+        "BASE_PUSH": (
+            "static uint16_t baseline_tw = 0xffff;\nstatic unsigned baseline_bias;\n"
+            "static inline int baseline_tags_have_empty(void) {\n"
+            "    for (unsigned i = 0; i < 8; i++) if (((baseline_tw >> (2 * i)) & 3) == 3) return 1;\n"
+            "    return 0;\n"
+            "}\n"
+            "static inline void baseline_stack_push_tag(int *top) {\n"
+            "    lift32_clear_c1();\n"
+            "    unsigned p=(baseline_bias-(unsigned)*top)&7;\n"
+            "    int occupied=((baseline_tw>>(2*p))&3)!=3;\n"
+            "    if(occupied && *top<=8 && baseline_tags_have_empty()) { --*top; baseline_bias=(baseline_bias-1)&7; }\n"
+            "    baseline_tw &= ~(3u<<(2*p));\n"
+            "}\n"
+            "static inline unsigned baseline_stack_pop_tag(int *top) {\n"
+            "    unsigned p=(baseline_bias-(unsigned)*top)&7;\n"
+            "    unsigned empty=((baseline_tw>>(2*p))&3)==3;\n"
+            "    if(empty && *top<=8) { baseline_tw |= 3u<<(2*p); baseline_bias=(baseline_bias+1)&7; return 1; }\n"
+            "    if(*top-1<8) baseline_tw |= 3u<<(2*p);\n"
+            "    return 0;\n"
+            "}\n"
+            + body(original_header, "static inline void fp_push_impl(")
+            .replace("fp_push_impl", "baseline_push").replace("g_st_i64", "baseline_i64")
+            .replace("lift32_stack_push_tag", "baseline_stack_push_tag")),
+        "BASE_POP": body(original_header, "static inline double fp_pop_impl(")
+            .replace("fp_pop_impl", "baseline_pop").replace("g_st_i64", "baseline_i64")
+            .replace("lift32_stack_pop_tag", "baseline_stack_pop_tag"),
     }
     for tag, text in replacements.items():
         assert fixture.count("/* " + tag + " */") == 1
@@ -128,10 +165,11 @@ def run_projection_probe(thin=False, arm=False, outlined=False):
     region = region[:region.index("    ecx = MEM32(esi); /* 0x0087E5D3:")]
     # Both fixture bodies must retain the literal generated arithmetic and stores.
     assert fixture.count(region.rstrip()) == 2
-    fixture = fixture.replace("/* ACTUAL_WINDOW_HELPERS */", helpers)
+    fixture = fixture.replace("/* ACTUAL_WINDOW_HELPERS */", tag_helpers() + helpers)
     fixture = fixture.replace("/* BASELINE_WINDOW_HELPERS */", baseline)
     source = out / "probe.c"
     source.write_text(fixture)
+    ensure_instruction_math(out)
     cc, linker, env = build_windows.compiler_environment()
     flags = ["/nologo", "/O2", "/W0", "/std:c11", "/D_CRT_SECURE_NO_WARNINGS",
              "/clang:--target=i686-pc-windows-msvc", "/clang:-fwrapv",
@@ -196,9 +234,11 @@ class X87WindowTest(unittest.TestCase):
                 self.assertIn("4096 current-vs-unhinted x87 window projection comparisons", result.stdout)
 
     def test_outlining_computed_nan_regression_is_detected(self):
+        # Forcing recentre noinline used to change a NaN payload. The window
+        # pop keeps that payload in the slot, so outlining must now match.
         result = run_projection_probe(outlined=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Mismatch case=", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Mismatch case=", result.stderr)
 
     def test_arm64_hot_projection_build_for_device_oracle(self):
         result = run_projection_probe(arm=True)

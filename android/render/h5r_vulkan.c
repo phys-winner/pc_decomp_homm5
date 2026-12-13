@@ -22,6 +22,8 @@
 #include "replacements/vulkan_driver.h"
 #include <android/native_window.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -2009,25 +2011,64 @@ static VkPipeline pipeline_get(const vk_pipe_key *k, const vk_module *vs, const 
     return pipe;
 }
 
-static void pipeline_cache_save(void)
+/* The blob is taken on the render thread (VkPipelineCache is internally synchronized);
+ * the file is written by a detached thread so a periodic save never stalls a frame.
+ * A kill during the write leaves the previous file: tmp + rename. */
+typedef struct { char path[1200]; size_t size; unsigned char data[]; } pcache_job;
+static atomic_int pcache_writing;
+
+static void pcache_write(const pcache_job *job)
+{
+    char tmp[1210];
+    snprintf(tmp, sizeof tmp, "%s.tmp", job->path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    int ok = fwrite(job->data, 1, job->size, f) == job->size;
+    if (fclose(f) == 0 && ok) rename(tmp, job->path); else unlink(tmp);
+}
+
+static void *pcache_thread(void *arg)
+{
+    pcache_job *job = arg;
+    pcache_write(job);
+    free(job);
+    atomic_store(&pcache_writing, 0);
+    return NULL;
+}
+
+static void pipeline_cache_save_mode(int background)
 {
     if (!V.pcache || !V.cache_dir[0] || !V.pipes_new) return;
+    if (atomic_load(&pcache_writing)) {
+        if (background) return;        /* retried at the next period: pipes_new stays */
+        while (atomic_load(&pcache_writing)) usleep(1000);
+    }
     size_t size = 0;
     if (vkGetPipelineCacheData(V.dev, V.pcache, &size, NULL) != VK_SUCCESS || !size) return;
-    void *data = malloc(size);
-    if (vkGetPipelineCacheData(V.dev, V.pcache, &size, data) == VK_SUCCESS) {
-        char path[1200], tmp[1210];
-        snprintf(path, sizeof path, "%s/pipelines.bin", V.cache_dir);
-        snprintf(tmp, sizeof tmp, "%s.tmp", path);
-        FILE *f = fopen(tmp, "wb");
-        if (f) {
-            int ok = fwrite(data, 1, size, f) == size;
-            if (fclose(f) == 0 && ok) rename(tmp, path); else unlink(tmp);
-        }
-        V.pipes_new = 0;
+    pcache_job *job = malloc(sizeof *job + size);
+    if (!job) return;
+    job->size = size;
+    if (vkGetPipelineCacheData(V.dev, V.pcache, &job->size, job->data) != VK_SUCCESS) { free(job); return; }
+    snprintf(job->path, sizeof job->path, "%s/pipelines.bin", V.cache_dir);
+    V.pipes_new = 0;
+    if (background) {
+        pthread_attr_t attr;
+        pthread_t thread;
+        atomic_store(&pcache_writing, 1);
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        void_native_worker_affinity_begin();
+        int rc = pthread_create(&thread, &attr, pcache_thread, job);
+        void_native_worker_affinity_end();
+        pthread_attr_destroy(&attr);
+        if (rc == 0) return;
+        atomic_store(&pcache_writing, 0);
     }
-    free(data);
+    pcache_write(job);
+    free(job);
 }
+
+static void pipeline_cache_save(void) { pipeline_cache_save_mode(0); }
 
 /* ============================================================= samplers */
 static VkSampler sampler_for(const uint32_t *ss, uint32_t levels, int compare_ok)
@@ -2954,7 +2995,7 @@ static void vk_present(h5r_device *d)
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) h5r_renderer_presented();
     slot_next();
     if (!(d->frame & 63)) buffers_trim();
-    if (V.pipes_new && (d->frame % 600) == 0) pipeline_cache_save();
+    if (V.pipes_new && (d->frame % 600) == 0) pipeline_cache_save_mode(1);
 }
 
 /* ============================================================== queries */
@@ -3497,7 +3538,9 @@ static int vk_init(h5r_device *d)
     const char *iext[2] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME };
     VkInstanceCreateInfo ii = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ii.pApplicationInfo = &app; ii.enabledExtensionCount = 2; ii.ppEnabledExtensionNames = iext;
+    void_native_worker_affinity_begin();
     VkResult r = vkCreateInstance(&ii, NULL, &V.instance);
+    void_native_worker_affinity_end();
     if (r != VK_SUCCESS) { LOGVK("vkCreateInstance failed: %d", (int)r); h5r_start_error("vkCreateInstance: %d", (int)r); return 0; }
     if (!h5r_vk_load_instance(V.instance, error, sizeof error)) { LOGVK("%s", error); h5r_start_error("%s", error); return 0; }
     V.phys = port_vulkan_physical_device(V.instance, vkEnumeratePhysicalDevices, vkGetPhysicalDeviceProperties, &V.props);
@@ -3583,11 +3626,15 @@ static int vk_init(h5r_device *d)
             }
         }
     }
+    void_native_worker_affinity_begin();
     r = vkCreateDevice(V.phys, &di, NULL, &V.dev);
+    void_native_worker_affinity_end();
     if (r != VK_SUCCESS && di.pNext) {
         LOGVK("vkCreateDevice with MSRTSS failed: %d, using explicit MSAA", (int)r);
         di.pNext = NULL; di.enabledExtensionCount = 1;
+        void_native_worker_affinity_begin();
         r = vkCreateDevice(V.phys, &di, NULL, &V.dev);
+        void_native_worker_affinity_end();
     }
     if (r != VK_SUCCESS) { LOGVK("vkCreateDevice failed: %d", (int)r); h5r_start_error("vkCreateDevice: %d", (int)r); return 0; }
     if (!h5r_vk_load_device(V.dev, error, sizeof error)) { LOGVK("%s", error); h5r_start_error("%s", error); return 0; }

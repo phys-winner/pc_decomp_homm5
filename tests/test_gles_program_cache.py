@@ -100,8 +100,18 @@ typedef struct {uint8_t vs[96],ps[96];unsigned vs_hash,ps_hash;} FF;
 typedef struct {const h5r_lib_shader *vs,*ps;FF ff;unsigned alpha_func,fog,fog_depth,ui_filter;} h5r_draw;
 typedef struct {int unused;} h5r_device;
 /*TYPES*/
-static struct {gl_stage *stages[256];gl_program *programs[256];unsigned next_uid;int simulate_black;} G;
-static int h5r_trace_frame;
+static struct {gl_stage *stages[256];gl_program *programs[256];unsigned next_uid;int simulate_black;uint64_t frame;} G;
+static int h5r_trace_frame, void_verbose;
+static uint64_t test_clock(void) {static uint64_t n;return ++n;}
+#define H5GL_NOW_NS test_clock
+#include "timing.h"
+static int h5q_active;
+static h5gl_timing_args queued_timing;
+static void (*queued_timing_run)(void *);
+static void *h5q_begin(void (*run)(void *), size_t size) {
+ assert(size==sizeof queued_timing);queued_timing_run=run;return &queued_timing;
+}
+static void h5q_end(void *data,int sync) {assert(sync);queued_timing_run(data);}
 static uint64_t h5r_decode_modes(h5r_device *d,const h5r_lib_shader *s,int pixel,uint8_t modes[16]) {
  (void)d;(void)s;(void)pixel;memset(modes,0,16);return 0;
 }
@@ -201,16 +211,26 @@ class GlesProgramCacheTest(unittest.TestCase):
             self.assertIn('h5q_end(p, 1);', wrapper)
 
     def test_program_cache(self):
+        self.program_cache(False)
+
+    def test_legacy_program_cache(self):
+        self.program_cache(True)
+
+    def program_cache(self, legacy):
         source = (ROOT / 'android/render/h5r_gles.c').read_text(encoding='utf8')
+        if legacy:
+            from port_patches import legacy_ui_branch
+            source = legacy_ui_branch(source.encode(), True).decode()
         types = source[source.index('typedef struct gl_stage {'):source.index('typedef struct gl_query')]
         programs = source[source.index('static const char *program_source('):source.index('/* ------------------------------------------------------------- uniforms */')]
         harness = HARNESS.replace('/*TYPES*/', types).replace('/*PROGRAMS*/', programs)
         harness = harness.replace('/*LINK_PROGRAM*/', function(source, 'static GLuint link_program('))
-        compile_probe('gles_program_cache', harness, {
+        compile_probe('gles_program_cache_legacy' if legacy else 'gles_program_cache', harness, {
+            'timing.h': (ROOT / 'android/render/h5r_gles_timing.h').read_text(encoding='utf8'),
             'cache.h': (ROOT / 'android/render/h5r_gl_program_cache.h').read_text(encoding='utf8'),
             'dirent.h': DIRENT,
             'unistd.h': '#include <io.h>\n#include <process.h>\n#define access _access\n#define unlink _unlink\n#define getpid _getpid\n#define F_OK 0\n',
-        }, extra_flags=('/I' + str(ROOT / 'build/tests/gles_program_cache'),))
+        }, extra_flags=('/I' + str(ROOT / ('build/tests/gles_program_cache_legacy' if legacy else 'build/tests/gles_program_cache')),))
 
 
 if __name__ == '__main__':

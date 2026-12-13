@@ -139,6 +139,47 @@ static inline int no_handover(uint64_t edges)
 /* EDX light {int16 x, y, z, w}, ECX colour float[3], EBX vertex count,
  * [esp+4] accumulator vector {begin..}, [esp+8] vertex stream (normal at +8,
  * stride 20); RET 8. */
+/* The production body of 00CF8D80 keeps this prefix on the live window (fild,
+ * fmul, faddp, fcomp, fstp, then three fld/fmul/fstp/fistp). fistp leaves
+ * void_fpu_cmp as 0x10000|sw, including C1 when the rounding stepped up. */
+static int point_too_short(int32_t x, int32_t y, int32_t z, uint32_t *status_ax)
+{
+    fp_push((double)z);
+    fp_push((double)y);
+    fp_push((double)x);
+    { double v = g_st[0]; int64_t s = g_st_i64[0]; fp_push(v); g_st_i64[0] = s; }
+    g_st_i64[0] = 0; g_st[0] *= g_st[1]; g_st[0] = fp_pc(g_st[0]);
+    { double v = g_st[2]; int64_t s = g_st_i64[2]; fp_push(v); g_st_i64[0] = s; }
+    g_st_i64[0] = 0; g_st[0] *= g_st[3]; g_st[0] = fp_pc(g_st[0]);
+    g_st_i64[1] = 0; { double v = fp_pop(); g_st[0] += v; } g_st[0] = fp_pc(g_st[0]);
+    { double v = g_st[3]; int64_t s = g_st_i64[3]; fp_push(v); g_st_i64[0] = s; }
+    g_st_i64[0] = 0; g_st[0] *= g_st[4]; g_st[0] = fp_pc(g_st[0]);
+    g_st_i64[1] = 0; { double v = fp_pop(); g_st[0] += v; } g_st[0] = fp_pc(g_st[0]);
+    void_fpu_cmp = FPU_CMP(g_st[0], (double)ldf(VERTEX_POINT_MIN));
+    fp_pop();
+    lift32_occupy(&g_fpu_tw, &g_fp_top, &g_fpu_top_bias, 0); fp_pop();
+    *status_ax = lift32_status();
+    lift32_occupy(&g_fpu_tw, &g_fp_top, &g_fpu_top_bias, 0); fp_pop();
+    lift32_occupy(&g_fpu_tw, &g_fp_top, &g_fpu_top_bias, 0); fp_pop();
+    return __builtin_parity(((*status_ax >> 8) & 5u));
+}
+
+static int32_t point_colour_word(float component, float scale, uint32_t float_at, uint32_t int_at)
+{
+    fp_push((double)component);
+    g_st_i64[0] = 0;
+    g_st[0] *= (double)scale;
+    g_st[0] = fp_pc(g_st[0]);
+    const float bits = fp_f32(fp_pop());
+    stf(float_at, bits);
+    fp_push(bits);
+    const uint64_t q = lift32_fist_status(g_st[0], g_st_i64[0], 32, g_fpu_cw, 0);
+    fp_pop();
+    const int32_t word = (int32_t)q;
+    st32(int_at, (uint32_t)word);
+    return word;
+}
+
 static int vertex_point(void)
 {
     const uint32_t E = g_esp, dir = g_edx, color = g_ecx, count = g_ebx;
@@ -169,43 +210,22 @@ static int vertex_point(void)
     st32(S, (uint32_t)x);
     st32(S - 4u, g_esi);
     st32(S - 8u, g_edi);
-    const double dx = (double)x, dy = (double)y, dz = (double)z;
-    double sum = fp_pc_round(dx * dx);
-    const double yy = fp_pc_round(dy * dy);
-    sum = fp_pc_round(sum + yy);
-    const double zz = fp_pc_round(dz * dz);
-    sum = fp_pc_round(sum + zz);
-    const int cmp = FPU_CMP(sum, (double)ldf(VERTEX_POINT_MIN));
-    void_fpu_cmp = cmp;
-    const uint32_t status = (cmp >= 0x10000) ? (uint32_t)(cmp & 0x4700) : cmp == 2 ? 0x4500u :
-                            cmp < 0 ? 0x0100u : cmp == 0 ? 0x4000u : 0u;
-    if (__builtin_parity((status >> 8) & 5u)) {      /* test ah, 5; jnp: the light is too short */
+    uint32_t status = 0;
+    if (point_too_short(x, y, z, &status)) {      /* test ah, 5; jnp: the light is too short */
         g_eax = ((uint32_t)x & 0xFFFF0000u) | status;
         g_esp = E + 12u;
         return 1;
     }
 
     /* Colour words: each float * scale, stored as a float, reloaded and FISTP'd. */
-    const double scale = (double)ldf(VERTEX_POINT_SCALE);
-    double red = fp_pc_round((double)ldf(color) * scale);
+    const float scale = ldf(VERTEX_POINT_SCALE);
     st16(S + 0x18u, 0x8000u); st16(S + 0x1Au, 0x8000u); st16(S + 0x1Cu, 0x8000u);
-    const float red32 = fp_f32_round(red);
-    stf(S, red32);
+    const int32_t red_word = point_colour_word(ldf(color), scale, S, S + 4u);
     st16(S + 8u, 0x1000u); st16(S + 0xCu, 0x1000u); st16(S + 0xEu, 0); st16(S + 0xAu, 0);
-    const int32_t red_word = (int32_t)fp_round_i32((double)red32, g_fpu_cw);
-    st32(S + 4u, (uint32_t)red_word);
-    double green = fp_pc_round((double)ldf(color + 4u) * scale);
     st16(S + 0x14u, (uint16_t)red_word);
-    const float green32 = fp_f32_round(green);
-    stf(S + 4u, green32);
-    const int32_t green_word = (int32_t)fp_round_i32((double)green32, g_fpu_cw);
-    st32(S, (uint32_t)green_word);
-    double blue = fp_pc_round((double)ldf(color + 8u) * scale);
+    const int32_t green_word = point_colour_word(ldf(color + 4u), scale, S + 4u, S);
     st16(S + 0x12u, (uint16_t)green_word);
-    const float blue32 = fp_f32_round(blue);
-    stf(S + 4u, blue32);
-    const int32_t blue_word = (int32_t)fp_round_i32((double)blue32, g_fpu_cw);
-    st32(S, (uint32_t)blue_word);
+    const int32_t blue_word = point_colour_word(ldf(color + 8u), scale, S + 4u, S);
     st16(S + 0x10u, (uint16_t)blue_word);
     const uint64_t mm7 = ld64(S + 0x10u), mm5 = ld64(S + 8u);
     st32(S + 8u, dir);

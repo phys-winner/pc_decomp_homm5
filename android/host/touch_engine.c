@@ -2711,15 +2711,28 @@ static void income_diagnose(uint32_t bar)
 #ifdef HOMM5_LEGACY_UI
 static int income_preview(int32_t values[7])
 {
-    static const unsigned income_preview_offsets[] = {0, 0, 0, 0};
+    static const unsigned income_preview_offsets[] = {0, 0, 0, 0, 0, 0, 0, 0};
     if (!income_preview_offsets[0]) return 0;
-    uint32_t world = 0, player = 0;
+    uint32_t world = 0, player = 0, displayed = 0;
     if (gesture.kind == SCREEN_ADVENTURE && gesture.controller) {
         world = read32(gesture.controller + income_preview_offsets[0]);
         player = read32(gesture.controller + income_preview_offsets[1]);
     } else if (gesture.kind == SCREEN_TOWN) {
         world = read32(gesture.screen + income_preview_offsets[2]);
         player = read32(gesture.screen + income_preview_offsets[3]);
+    } else if (gesture.kind == SCREEN_MENU && read32(gesture.screen) == 0x00E3584Cu) {
+        /* Vanilla 681E40 stores world/player/hero/second hero at 19C/700/1A8/1AC.
+         * 6820A8 calls hero->owner(+0)->heroes(+C0). Resolve on every tap;
+         * an exchange or a foreign hero must keep the native payload. */
+        if (!same_screen() || !income_preview_offsets[7] ||
+            !void_vm_readable(gesture.screen, income_preview_offsets[5] + 4) ||
+            read32(gesture.screen + income_preview_offsets[7])) return 0;
+        world = read32(gesture.screen + income_preview_offsets[4]);
+        displayed = read32(gesture.screen + income_preview_offsets[6]);
+        uint32_t owner_method = object_method(displayed, 0);
+        if (!owner_method || !same_screen()) return 0;
+        player = void_call_guest_this(owner_method, displayed, 0, NULL);
+        if (!same_screen() || player != read32(gesture.screen + income_preview_offsets[5])) return 0;
     }
     if (!world || !player || !void_vm_readable(world, 0x5C) || !same_screen()) return 0;
     uint32_t get_player = object_method(world, 0x64), heroes_method = object_method(player, 0xC0);
@@ -2731,6 +2744,12 @@ static int income_preview(int32_t values[7])
     uint32_t begin = read32(heroes), end = read32(heroes + 4);
     if (!heroes || end < begin || (end - begin) % 4 || end - begin > 4096 * 4 ||
         !void_vm_readable(begin, end - begin) || !same_screen()) return 0;
+    if (displayed) {
+        int owned = 0;
+        for (uint32_t at = begin; at < end; at += 4) owned |= read32(at) == displayed;
+        if (!owned || read32(gesture.screen + income_preview_offsets[6]) != displayed ||
+            read32(gesture.screen + income_preview_offsets[7]) || !same_screen()) return 0;
+    }
     uint32_t buffer = void_galloc(0x400);
     if (!buffer) return 0;
     uint32_t total[7] = {0};
@@ -2778,6 +2797,10 @@ static int income_preview(int32_t values[7])
         }
     }
     if (!same_screen()) goto done;
+    if (displayed && (read32(gesture.screen + income_preview_offsets[4]) != world ||
+        read32(gesture.screen + income_preview_offsets[5]) != player ||
+        read32(gesture.screen + income_preview_offsets[6]) != displayed ||
+        read32(gesture.screen + income_preview_offsets[7]))) goto done;
     for (unsigned i = 0; i < 7; ++i) values[i] = (int32_t)total[i] < 0 ? 0 : (int32_t)total[i];
     VLOG("[touch] income-preview player=%08X income=%d,%d,%d,%d,%d,%d,%d", player,
          values[0],values[1],values[2],values[3],values[4],values[5],values[6]);
@@ -2823,6 +2846,13 @@ static int income_present(const int32_t income[7])
         if (!row) row = income_find(window ? window : read32(bar + 0x28));
     }
     if (!row && gesture.kind == SCREEN_ADVENTURE)
+        row = income_create_map_row(gesture.root, bar);
+    /* HeroScreen3 is mod-owned: its fallback XML row is inside the 44/52-high
+     * bar, whose native render clip cuts off the row below it. Use the existing
+     * creator to attach a sibling, keeping the bar's geometry and clip intact.
+     * Subsequent taps find that sibling in the ancestor lookup above. */
+    if (read32(gesture.screen) == 0x00E3584Cu &&
+        (!row || read32(row + 0x28) == bar))
         row = income_create_map_row(gesture.root, bar);
     if (!row) {
         uint32_t up = bar;
@@ -2992,10 +3022,8 @@ static int resource_background(uint32_t hit)
 static int resource_near(float x, float y, float *rx, float *ry)
 {
     if ((gesture.kind != SCREEN_TOWN && gesture.kind != SCREEN_ADVENTURE
-#ifndef HOMM5_LEGACY_UI
          /* HeroScreen3 shares the resource bar, but is classified as a menu. */
          && !(gesture.kind == SCREEN_MENU && read32(gesture.screen) == 0x00E3584Cu)
-#endif
         ) || !same_screen() || !ui_idle()) {
         VLOG("[touch] resource-near reject screen kind=%d same=%d idle=%d", gesture.kind, same_screen(), ui_idle()); return 0;
     }
@@ -3300,32 +3328,22 @@ static int army_actions_cell_at(float x,float y,troop_cell *cell)
 
 /* A stationary hold released on a town stack opens the PC double-click window. Delay until
  * release so hold-drag and two-finger split keep their existing ownership. No hero is required. */
-#ifndef HOMM5_LEGACY_UI
 static int town_stack_details(float x, float y, int explicit_double)
-#else
-static int town_stack_details(float x, float y)
-#endif
 {
     troop_cell cell;
     uint32_t count, type;
-#ifndef HOMM5_LEGACY_UI
     /* HeroScreen3 is a menu, but its army helper needs the same initial press/release.
      * Only explicit double taps borrow this path; hero holds keep their existing owner. */
     int hero_double = explicit_double && gesture.kind == SCREEN_MENU && read32(gesture.screen) == 0x00E3584Cu;
     if ((gesture.kind != SCREEN_TOWN && !hero_double) || (!gesture.held && !explicit_double) || gesture.panning || gesture.committed ||
-#else
-    if (gesture.kind != SCREEN_TOWN || !gesture.held || gesture.panning || gesture.committed ||
-#endif
         gesture.second_troop || gesture.dnd_pressed || gesture.pressed) {
         VLOG("[touch] town-details reject gesture kind=%d held=%d pan=%d committed=%d second=%d dnd=%d pressed=%d",
              gesture.kind,gesture.held,gesture.panning,gesture.committed,gesture.second_troop,gesture.dnd_pressed,gesture.pressed);
         return 0;
     }
-#ifndef HOMM5_LEGACY_UI
     if (hero_double) {
         if (!same_screen() || !ui_idle()) return 0;
     } else
-#endif
     if (!town_army_ready()) { VLOG("[touch] town-details reject town-ready screen=%08X table=%08X idle=%d",gesture.screen,read32(gesture.screen),ui_idle()); return 0; }
     if (!troop_cell_at(x, y, &cell)) { VLOG("[touch] town-details reject cell point=%.1f,%.1f",x,y); return 0; }
     if (!troop_count(&cell, &count, &type) || !count || !same_screen()) { VLOG("[touch] town-details reject count/screen"); return 0; }
@@ -3387,13 +3405,9 @@ static void ui_event(const void_touch_event *event)
         if (gesture.committed || gesture.held || gesture.panning) break;
         if (choice.icon) { gesture.committed = 1; break; }
         if (resource_tap(event->x, event->y)) { gesture.committed = 1; break; }
-#ifndef HOMM5_LEGACY_UI
         /* Selection consumes the first tap: restore the native press/release before details. */
         if (event->kind == TOUCH_DOUBLE_TAP && town_stack_details(event->x, event->y, 1)) break;
         if (void_port_army_actions() && event->kind == TOUCH_TAP) {
-#else
-        if (void_port_army_actions() && (event->kind==TOUCH_TAP || gesture.kind==SCREEN_TOWN)) {
-#endif
             troop_cell action_cell;
             int found=army_actions_cell_at(event->x,event->y,&action_cell);
             int selected=found && army_actions_select(&action_cell,event->x,event->y);
@@ -3629,11 +3643,7 @@ static void ui_event(const void_touch_event *event)
             ui_release(0);
             break;
         }
-#ifndef HOMM5_LEGACY_UI
         if (town_stack_details(event->x, event->y, 0)) {
-#else
-        if (town_stack_details(event->x, event->y)) {
-#endif
             /* As with an ordinary double tap, let native deferred reactions finish first. */
             gesture.retiring = 1; gesture.release_frame = touch_frame; break;
         }

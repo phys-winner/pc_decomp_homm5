@@ -87,25 +87,13 @@ static inline int names_yield_inside(uint64_t count)
  * scanned length, +1 when greater), EDX untouched. */
 static uint32_t names_strncmp(uint32_t s1, uint32_t s2, uint32_t n)
 {
+    /* No guest writes, calls or handovers occur in the two original scans.
+     * Their result is exactly unsigned strncmp: the first unequal byte or
+     * s1's first NUL, bounded by n. One libc pass avoids scanning every equal
+     * candidate twice and retains the normalized guest return value. */
     if (!n) return 0;
-    uint32_t scanned = 0;           /* repne scasb: bytes of s1 up to and including a NUL, at most n */
-    while (scanned < n) {
-        const uint8_t c = ld8(s1 + scanned);
-        ++scanned;
-        if (!c) break;
-    }
-    uint32_t i = 0;                 /* repe cmpsb over `scanned` bytes: stops after the first difference */
-    uint8_t a = 0, b = 0;
-    while (i < scanned) {
-        a = ld8(s2 + i);
-        b = ld8(s1 + i);
-        ++i;
-        if (a != b) break;
-    }
-    /* mov al,[esi-1]; cmp al,[edi-1]: the last compared bytes (s2 vs s1). */
-    if (a > b) return 0xFFFFFFFFu;
-    if (a == b) return 0;
-    return 1;
+    int result = strncmp((const char *)GPTR(s1), (const char *)GPTR(s2), n);
+    return result < 0 ? UINT32_MAX : result > 0 ? 1u : 0u;
 }
 
 void void_ai_name_find(void)
@@ -114,7 +102,30 @@ void void_ai_name_find(void)
     const uint32_t key = ld32(esp0 + 4u), text = ld32(key);
     /* The hash loop: h = 5h + (signed char), one backward branch per byte. */
     uint32_t hash = 0, length = 0;
-    for (uint8_t c; (c = ld8(text + length)) != 0; ++length) hash = hash * 5u + (uint32_t)(int32_t)(int8_t)c;
+    for (;;) {
+        uint32_t at = text + length;
+        /* Bound speculative loads to the currently readable guest page. The
+         * terminating NUL may be its final byte; never touch the next page.
+         * Non-ASCII lanes keep the original signed-byte recurrence. */
+        if ((at & 4095u) <= 4088u) {
+            uint64_t word;
+            memcpy(&word, GPTR(at), 8);
+            if (!(word & UINT64_C(0x8080808080808080)) &&
+                !((word - UINT64_C(0x0101010101010101)) & ~word & UINT64_C(0x8080808080808080))) {
+                hash = hash * 390625u + (uint32_t)(word & 255u) * 78125u +
+                       (uint32_t)((word >> 8) & 255u) * 15625u + (uint32_t)((word >> 16) & 255u) * 3125u +
+                       (uint32_t)((word >> 24) & 255u) * 625u + (uint32_t)((word >> 32) & 255u) * 125u +
+                       (uint32_t)((word >> 40) & 255u) * 25u + (uint32_t)((word >> 48) & 255u) * 5u +
+                       (uint32_t)(word >> 56);
+                length += 8;
+                continue;
+            }
+        }
+        uint8_t c = ld8(at);
+        if (!c) break;
+        hash = hash * 5u + (uint32_t)(int32_t)(int8_t)c;
+        ++length;
+    }
     const uint32_t buckets = (uint32_t)((int32_t)(ld32(ecx0 + 8u) - ld32(ecx0 + 4u)) >> 2);
     if (!buckets) { sub_00BD1150(); return; }       /* the lifted div's zero case: keep it literal */
     const uint32_t remainder = hash % buckets, head = ld32(ld32(ecx0 + 4u) + 4u * remainder);

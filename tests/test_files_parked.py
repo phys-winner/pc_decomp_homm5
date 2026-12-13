@@ -1,4 +1,5 @@
 """Profiles and saves: parked read handles skip repeated opens and closes on shared storage (files.c)."""
+import re
 import unittest
 from test_static_tls import ROOT, compile_probe
 
@@ -201,9 +202,8 @@ class ParkedHandlesTest(unittest.TestCase):
 
     def test_mapped_save_views(self):
         text = (ROOT / "android/host/files.c").read_text(encoding="utf-8")
-        start = text.index("/* ------------------------------------------------------------- mappings */")
-        code = text[start:text.index("static void mapping_destroy(")]
-        code = code.replace("static uint64_t mapping_identity;", "")
+        code = re.search(r"typedef struct \{[^{}]*\} mapping_t;", text).group()
+        code += "\n" + text[text.index("#define USER_VIEW_MAPPED"):text.index("static void mapping_destroy(")]
         compile_probe("files_user_views", USER_VIEW.replace("/* MAPPING */", code), {})
 
 

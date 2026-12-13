@@ -43,6 +43,8 @@ static void *void_com_host(uint32_t guest){
 /* ACTUAL_COM_MACRO */
 void void_touch_render_pump(void);
 void void_touch_scale_pump(void);
+int void_touch_scale_unfitted(void){return 0;}
+int void_touch_combat_unfitted(void){return 0;}
 int void_touch_engine_ready(int kind){(void)kind;return 1;}
 void void_touch_engine_event(const void_touch_event *e){(void)e;++events;}
 void void_touch_ui_pump(void){++uis;}

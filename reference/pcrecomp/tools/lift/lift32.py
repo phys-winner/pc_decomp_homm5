@@ -9,6 +9,11 @@ generation from flag-setters to flag-consumers.
 
 from dataclasses import dataclass, field
 from typing import Optional
+import re
+
+# Arithmetic consumes any exact FILD shadow before it changes the double slot.
+# This is separate from the deliberately double-backed x87 precision model.
+SHADOW_ARITH = set('fadd faddp fiadd fsub fsubr fsubp fsubrp fisub fisubr fmul fmulp fimul fdiv fdivr fdivp fdivrp fidiv fidivr fsqrt fchs fabs fscale fprem fprem1 fptan fpatan fyl2x fyl2xp1 f2xm1 fsin fcos fsincos'.split())
 try:                                    # as tools.lift.lift32 (difftest) or from tools/lift
     from .lift32_sse import lift_sse
 except ImportError:
@@ -34,6 +39,7 @@ MMX_REGS = {X86_REG_MM0 + i: i for i in range(8)}
 # Packed operations, as C expressions over two uint64_t. The bitwise ones need no
 # helper; everything element-wise lives beside the register file in the runtime.
 MMX_BINOPS = {
+    'pmaxsw':    'lift32_mmx_pmaxsw({a}, {b})',
     'pand':      '({a} & {b})',
     'pandn':     '(~{a} & {b})',
     'por':       '({a} | {b})',
@@ -322,6 +328,8 @@ class Lifter:
         if op.type == X86_OP_REG and op.reg in MMX_REGS:
             return f"_mm[{MMX_REGS[op.reg]}]"
         if op.type == X86_OP_MEM:
+            if getattr(self,'_safe_mmx_memory',False):
+                return f"lift32_read(ADDR({self._fmt_mem_addr(op.mem)}), 8)"
             return f"MEM64({self._fmt_mem_addr(op.mem)})"
         return f"(uint64_t)({self._fmt_read(op)})"
 
@@ -419,6 +427,9 @@ class Lifter:
         if not parts:
             parts.append("0")
         addr = ' + '.join(parts)
+        # 67 in protected mode wraps the offset before applying FS/GS.
+        if getattr(self, '_address16', False):
+            addr = f"(uint16_t)({addr})"
         # Segment override: fs/gs are thread-relative (TIB/TEB) and must NOT be
         # treated as flat. Route them through a runtime base so e.g. `fs:[0]`
         # (the SEH chain head) reads the simulated TIB instead of VA 0.
@@ -439,6 +450,8 @@ class Lifter:
     def _fmt_mem_read(self, mem, size: int) -> str:
         """Format a memory read."""
         addr = self._fmt_mem_addr(mem)
+        if getattr(self, '_math_memory', False):
+            return f"lift32_read(ADDR({addr}), {size})"
         if size == 1:
             return f"MEM8({addr})"
         elif size == 2:
@@ -752,8 +765,30 @@ class Lifter:
         else:
             return f"/* flag from {setter} */ {cmp_macro}({ops})"
 
+    def _begin_instruction(self, insn):
+        address_size = getattr(insn,'addr_size',None)
+        if address_size is None:
+            # The project's decoded-instruction records keep bytes/operands,
+            # but do not necessarily retain Capstone's addr_size property.
+            prefixes=[]
+            for byte in insn.bytes:
+                if byte not in (0xF0,0xF2,0xF3,0x2E,0x36,0x3E,0x26,0x64,0x65,0x66,0x67):break
+                prefixes.append(byte)
+            self._address16 = 0x67 in prefixes
+        else:
+            self._address16 = address_size == 2
+        self._math_memory = insn.mnemonic in ('div','idiv','imul')
+        self._safe_mmx_memory = insn.mnemonic in ('pmaxsw','punpcklwd','punpckhwd','packssdw')
+
     def lift_instruction(self, insn) -> list:
-        """Lift one instruction, recording the runtime flag kind if it wrote flags."""
+        """Instruction addressing is valid only while this instruction is lifted."""
+        self._begin_instruction(insn)
+        try:
+            return self._lift_instruction_flags(insn)
+        finally:
+            self._address16=False;self._math_memory=False;self._safe_mmx_memory=False
+
+    def _lift_instruction_flags(self, insn):
         seq0 = self._flag_seq
         self._insn_flag_width = 32    # only this instruction's _flag_capture narrows it
         lines = self._lift_instruction(insn)
@@ -981,7 +1016,16 @@ class Lifter:
             # flags word, the way POPFD's does.
             a = self._fmt_read(ops[0])
             w = ops[0].size
-            if w == 1 and m == 'mul':
+            if m == 'imul':
+                acc = 'LO8(eax)' if w == 1 else 'LO16(eax)' if w == 2 else 'eax'
+                lines.append(f"{{ uint32_t _ov; uint64_t _r = lift32_imul({acc}, (uint32_t)({a}), {w*8}, &_ov); {comment}")
+                if w == 1:
+                    lines.append("  SET_LO16(eax, (uint32_t)_r);")
+                elif w == 2:
+                    lines.append("  SET_LO16(eax, (uint32_t)_r); SET_LO16(edx, (uint32_t)(_r >> 16));")
+                else:
+                    lines.append("  eax = (uint32_t)_r; edx = (uint32_t)(_r >> 32);")
+            elif w == 1 and m == 'mul':
                 lines.append(f"{{ uint32_t _r = (uint32_t)LO8(eax) * (uint8_t)({a}); {comment}")
                 lines.append("  SET_LO16(eax, _r); uint32_t _ov = (_r >> 8) != 0;")
             elif w == 1:
@@ -1004,55 +1048,18 @@ class Lifter:
             self._flag_state = None
 
         elif m == 'imul':
-            if len(ops) == 2:
-                a = self._fmt_read(ops[0])
-                b = self._fmt_read(ops[1])
-                lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)((int32_t){a} * (int32_t){b})')}; {comment}")
-            elif len(ops) == 3:
-                b = self._fmt_read(ops[1])
-                c = self._fmt_read(ops[2])
-                lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)((int32_t){b} * (int32_t){c})')}; {comment}")
+            w = ops[0].size
+            a = self._fmt_read(ops[0] if len(ops) == 2 else ops[1])
+            b = self._fmt_read(ops[1] if len(ops) == 2 else ops[2])
+            lines.append(f"{{ uint32_t _ov; uint64_t _r = lift32_imul((uint32_t)({a}), (uint32_t)({b}), {w*8}, &_ov); {comment}")
+            lines.append(f"  {self._fmt_write(ops[0], '(uint32_t)_r')};")
+            lines.append("  _flag_k = FK_EFLAGS; _flag_a = _ov ? 0x801u : 0u; _flag_b = 0; _cf = _ov; }")
+            self._flag_state = None
 
         elif m in ('div', 'idiv'):
-            if len(ops) == 1:
-                divisor = self._fmt_read(ops[0])
-                # Evaluate the divisor once (it may be a memory read with side effects)
-                # and guard against divide-by-zero. On real x86 a zero divisor raises
-                # #DE; the original relied on never hitting it (or caught it via SEH),
-                # so producing 0 and continuing is the safe recomp behaviour instead of
-                # crashing the host process (e.g. degenerate spans / z=0 in the
-                # perspective-divide texture mappers).
-                #
-                # The width picks the registers: AX / r8 -> AL, AH; DX:AX / r16 ->
-                # AX, DX; EDX:EAX / r32 -> EAX, EDX. `div cl` lifted as the 32-bit
-                # form overwrote EDX, and SimCity 2000 kept a pointer there.
-                # Signed INT_MIN / -1 is #DE on the CPU and undefined in C, so it
-                # takes the zero-divisor path too.
-                w = ops[0].size
-                if w == 1 and m == 'div':
-                    lines.append(f"{{ uint32_t _n = LO16(eax), _d = (uint8_t)({divisor}); {comment}")
-                    lines.append("  SET_LO16(eax, _d ? ((_n % _d) << 8) | ((_n / _d) & 0xFFu) : 0u); }")
-                elif w == 1:
-                    lines.append(f"{{ int32_t _n = (int16_t)LO16(eax), _d = (int8_t)({divisor}); {comment}")
-                    lines.append("  SET_LO16(eax, _d ? (((uint32_t)(_n % _d) & 0xFFu) << 8)"
-                                 " | ((uint32_t)(_n / _d) & 0xFFu) : 0u); }")
-                elif w == 2 and m == 'div':
-                    lines.append(f"{{ uint32_t _n = (LO16(edx) << 16) | LO16(eax), _d = (uint16_t)({divisor}); {comment}")
-                    lines.append("  SET_LO16(eax, _d ? _n / _d : 0u); SET_LO16(edx, _d ? _n % _d : 0u); }")
-                elif w == 2:
-                    lines.append(f"{{ int32_t _n = (int32_t)((LO16(edx) << 16) | LO16(eax)), _d = (int16_t)({divisor}); {comment}")
-                    lines.append("  int _ok = _d && !(_d == -1 && _n == INT32_MIN);")
-                    lines.append("  SET_LO16(eax, _ok ? (uint32_t)(_n / _d) : 0u); SET_LO16(edx, _ok ? (uint32_t)(_n % _d) : 0u); }")
-                elif m == 'div':
-                    lines.append(f"{{ uint64_t _dividend = ((uint64_t)edx << 32) | eax; uint32_t _dv = (uint32_t){divisor}; {comment}")
-                    lines.append(f"  if (_dv) {{ eax = (uint32_t)(_dividend / _dv); edx = (uint32_t)(_dividend % _dv); }}")
-                    lines.append(f"  else {{ eax = 0; edx = 0; }} }}")
-                else:
-                    lines.append(f"{{ int64_t _dividend = ((int64_t)(int32_t)edx << 32) | eax; int32_t _dv = (int32_t){divisor}; {comment}")
-                    lines.append(f"  if (_dv && !(_dv == -1 && _dividend == INT64_MIN)) {{ eax = (uint32_t)((int32_t)(_dividend / _dv)); edx = (uint32_t)((int32_t)(_dividend % _dv)); }}")
-                    lines.append(f"  else {{ eax = 0; edx = 0; }} }}")
+            divisor = self._fmt_read(ops[0])
+            lines.append(f"lift32_divide(&eax, &edx, (uint32_t)({divisor}), {ops[0].size}, {int(m == 'idiv')}, 0x{insn.address:08X}u); {comment}")
 
-        # --- Logical ---
         elif m == 'and':
             if len(ops) == 2:
                 a = self._fmt_read(ops[0])
@@ -1599,7 +1606,8 @@ class Lifter:
                         addr = self._fmt_mem_addr(ops[0].mem)
                         lines.append(f"fp_push(fp_ld80((const uint8_t*)ADDR({addr}))); {comment}")
                 else:
-                    lines.append(f"fp_push(_st[{ops[0].reg - X86_REG_ST0}]); {comment}")  # ST(i) hack
+                    i = ops[0].reg - X86_REG_ST0
+                    lines.append(f"{{ double _v = _st[{i}]; int64_t _s = g_st_i64[{i}]; fp_push(_v); g_st_i64[0] = _s; }} {comment}")
 
         elif m == 'fild':
             if ops and ops[0].type == X86_OP_MEM:
@@ -1631,7 +1639,7 @@ class Lifter:
                     # st(i-1). Writing `_st[i] = fp_pop()` (pop first, then store) is
                     # off by one -- and for fstp st(0) it wrongly keeps the popped top.
                     i = ops[0].reg - X86_REG_ST0
-                    lines.append(f"{{ _st[{i}] = _st[0]; g_st_i64[{i}] = g_st_i64[0]; fp_pop(); }} {comment}")
+                    lines.append(f"{{ _st[{i}] = _st[0]; g_st_i64[{i}] = g_st_i64[0]; fp_occupy({i}); fp_pop(); }} {comment}")
 
         elif m == 'fst':
             if ops and ops[0].type == X86_OP_MEM:
@@ -1641,19 +1649,14 @@ class Lifter:
                 elif ops[0].size == 8:
                     lines.append(f"*(double*)ADDR({addr}) = _st[0]; {comment}")
 
-        elif m in ('fistp', 'fist'):
-            # Round by the control word (fp_to_int), not by C's truncating cast.
-            if ops and ops[0].type == X86_OP_MEM:
-                addr = self._fmt_mem_addr(ops[0].mem)
-                src = 'fp_pop()' if m == 'fistp' else '_st[0]'
-                if ops[0].size == 2:
-                    lines.append(f"MEM16({addr}) = (int16_t)fp_to_int({src}); {comment}")
-                elif ops[0].size == 4:
-                    lines.append(f"MEM32({addr}) = (uint32_t)(int32_t)fp_to_int({src}); {comment}")
-                else:
-                    pop = ' (void)fp_pop();' if m == 'fistp' else ''
-                    lines.append(f"{{ int64_t _q = fp_st0_to_i64(_st[0], g_st_i64[0], _fpu_cw);{pop} "
-                                 f"MEM64({addr}) = (uint64_t)_q; }} {comment}")
+        elif m in ('fistp', 'fist', 'fisttp'):
+            addr = self._fmt_mem_addr(ops[0].mem)
+            bits = ops[0].size*8
+            pop = ' (void)fp_pop();' if m != 'fist' else ''
+            lines.append(f"{{ uint64_t _q = lift32_fist_status(_st[0], g_st_i64[0], {bits}, _fpu_cw, {int(m == 'fisttp')}); lift32_write(ADDR({addr}), _q, {bits//8});{pop} }} {comment}")
+
+        elif m in ('faddp','fsubp','fsubrp','fmulp','fdivp','fdivrp') and ops and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ST0:
+            lines.append(self._fpu_selfpop(m, comment))
 
         elif m == 'fadd':
             if ops:
@@ -1699,7 +1702,7 @@ class Lifter:
 
         elif m == 'fdivp':
             d = self._fpu_popdst(ops)
-            lines.append(f"{{ double _v = fp_pop(); {d} = _v == 0.0 ? {d} : {d} / _v; }} {comment}")
+            lines.append(f"{{ double _v = fp_pop(); {d} = {d} / _v; }} {comment}")
 
         elif m == 'fdivr':
             if ops:
@@ -1707,13 +1710,13 @@ class Lifter:
 
         elif m == 'fdivrp':
             d = self._fpu_popdst(ops)
-            lines.append(f"{{ double _v = fp_pop(); {d} = {d} == 0.0 ? _v : _v / {d}; }} {comment}")
+            lines.append(f"{{ double _v = fp_pop(); {d} = _v / {d}; }} {comment}")
 
         elif m == 'fchs':
-            lines.append(f"_st[0] = -_st[0]; {comment}")
+            lines.append(f"{{ lift32_shadow_sign(&g_st_i64[0], 0); _st[0] = -_st[0]; }} {comment}")
 
         elif m == 'fabs':
-            lines.append(f"_st[0] = fabs(_st[0]); {comment}")
+            lines.append(f"{{ lift32_shadow_sign(&g_st_i64[0], 1); _st[0] = fabs(_st[0]); }} {comment}")
 
         elif m in ('fimul', 'fiadd', 'fisub', 'fisubr', 'fidiv', 'fidivr'):
             # The memory operand is a 16- or 32-bit INTEGER, not a float.
@@ -1790,46 +1793,11 @@ class Lifter:
             if m in ('fcomp', 'fucomp'):
                 lines.append(f"fp_pop();")
 
-        elif m == 'fnstsw' or m == 'fstsw':
-            # The x87 status word, built from the last compare.
-            #
-            # MSVC's float comparison is `fcom*; fnstsw ax; test ah, 0x41; jcc`,
-            # and this was a comment -- so `ah` kept whatever happened to be in
-            # it. With ah = 0, `test ah, 0x41` always set ZF and the `je` was
-            # always taken. In Force Commander that made sub_006AB3B0 -- a
-            # convergence loop that subtracts a constant until the value crosses
-            # a threshold -- spin forever, and there are 5,369 fnstsw sites in
-            # that one binary, every one of them a float comparison branching on
-            # a stale register.
-            #
-            # The compares leave EFLAGS alone, so this is the only way their
-            # result reaches a branch. The status word has to be real.
-            #
-            # C0 is bit 8, C2 bit 10, C3 bit 14. With no NaN modelling only the
-            # three ordered outcomes arise:
-            #     st0 <  src -> C0=1  -> 0x0100, ah = 0x01
-            #     st0 == src -> C3=1  -> 0x4000, ah = 0x40
-            #     st0 >  src ->       -> 0x0000, ah = 0x00
-            # which is exactly what `test ah, 0x41` is written to distinguish.
-            # Unordered (a NaN operand) sets C3, C2 and C0 together: 0x4500.
-            # Without it a NaN read as "equal" (C3 only), and MSVC's
-            # `while (x >= 1.0) x -= 1.0` wrap loop -- which exits on C0 --
-            # spun forever on x = NaN in the MxO client's frame loop.
-            # An fxam result is carried as 0x10000 | its C3..C0 bits (tested as
-            # >= 0x10000: the fcom "less" state is -1, which has bit 16 set) and
-            # reported verbatim.
-            sw = ("((_fpu_cmp >= 0x10000) ? (uint32_t)(_fpu_cmp & 0x4700) : "
-                  "_fpu_cmp == 2 ? 0x4500u : _fpu_cmp < 0 ? 0x0100u : "
-                  "_fpu_cmp == 0 ? 0x4000u : 0x0000u)")
-            if ops and ops[0].type == X86_OP_REG:
-                lines.append(f"eax = (eax & 0xFFFF0000u) | {sw}; {comment}")
-            elif ops and ops[0].type == X86_OP_MEM:
-                addr = self._fmt_mem_addr(ops[0].mem)
-                lines.append(f"MEM16({addr}) = (uint16_t){sw}; {comment}")
+        elif m in ('fnstsw', 'fstsw'):
+            if ops and ops[0].type == X86_OP_MEM:
+                lines.append(f"lift32_write(ADDR({self._fmt_mem_addr(ops[0].mem)}), lift32_status(), 2); {comment}")
             else:
-                lines.append(f"eax = (eax & 0xFFFF0000u) | {sw}; {comment}")
-            # The flag state is left alone: `fnstsw` changes no flags. A
-            # following `sahf` (2 sites in Focom.exe) loads them from ah.
+                lines.append(f"SET_LO16(eax, lift32_status()); {comment}")
 
         elif m == 'lahf':
             # ah <- SF ZF 0 AF 0 PF 1 CF, from whatever the lazy state holds.
@@ -1946,16 +1914,18 @@ class Lifter:
             lines.append(f"_st[0] = fmod(_st[0], _st[1]); _fpu_cmp = 1; {comment}")
 
         elif m == 'fscale':
-            lines.append(f"_st[0] *= pow(2.0, (double)(int)_st[1]); {comment}")
+            lines.append(f"_st[0] = lift32_fscale(_st[0], _st[1]); {comment}")
 
         elif m == 'fnclex' or m == 'fclex':
-            lines.append(f"/* fclex: no exception state modelled */ {comment}")
+            lines.append(f"lift32_fnclex(); {comment}")
 
-        elif m == 'fnsave' or m == 'fsave' or m == 'frstor':
-            # The register file is ours, not a 108-byte x87 image; a save/restore
-            # pair round-trips through memory we never interpret, so as long as
-            # both sides are no-ops the stack is exactly where it was.
-            lines.append(f"/* {m}: FPU state is not a memory image here */ {comment}")
+        elif m in ('fnsave', 'fsave', 'frstor', 'fnstenv', 'fstenv', 'fldenv'):
+            addr = self._fmt_mem_addr(ops[0].mem)
+            prefix_end = 0
+            while prefix_end < len(insn.bytes) and insn.bytes[prefix_end] in (0xF0,0xF2,0xF3,0x2E,0x36,0x3E,0x26,0x64,0x65,0x66,0x67,0x9B):
+                prefix_end += 1
+            small = int(0x66 in insn.bytes[:prefix_end])
+            lines.append(f"lift32_env(ADDR({addr}), {small}, {int(m in ('frstor','fldenv'))}, {int(m in ('fnsave','fsave','frstor'))}, 0x{insn.address:08X}u); {comment}")
 
         elif m == 'fld1':
             lines.append(f"fp_push(1.0); {comment}")
@@ -1986,7 +1956,7 @@ class Lifter:
             lines.append(f"_st[0] = pow(2.0, _st[0]) - 1.0; {comment}")
 
         elif m == 'fscale':
-            lines.append(f"_st[0] = _st[0] * pow(2.0, (int)_st[1]); {comment}")
+            lines.append(f"_st[0] = lift32_fscale(_st[0], _st[1]); {comment}")
 
         elif m == 'frndint':
             # Round by the control word, like fist. `(double)(int)x` always
@@ -2117,11 +2087,13 @@ class Lifter:
                 addr = self._fmt_mem_addr(ops[0].mem)
                 lines.append(f"_fpu_cw = MEM16({addr}); {comment}")
 
-        elif m == 'fninit' or m == 'finit':
-            lines.append(f"/* finit */ {comment}")
+        elif m in ('fninit', 'finit'):
+            lines.append(f"lift32_fninit(); {comment}")
 
         elif m in MMX_BINOPS:
-            expr = MMX_BINOPS[m].format(a=self._mm_read(ops[0]), b=self._mm_read(ops[1]))
+            source = (f"lift32_read(ADDR({self._fmt_mem_addr(ops[1].mem)}), 4)"
+                      if m == 'punpcklwd' and ops[1].type == X86_OP_MEM else self._mm_read(ops[1]))
+            expr = MMX_BINOPS[m].format(a=self._mm_read(ops[0]), b=source)
             lines.append(f"{self._mm_write(ops[0], expr)}; {comment}")
 
         elif m in MMX_SHIFTS:
@@ -2157,6 +2129,15 @@ class Lifter:
             # after a label, and C requires a label to be followed by a statement.
             lines.append(f"; /* UNIMPLEMENTED: {insn.mnemonic} {insn.op_str} */ {comment}")
 
+        if m in SHADOW_ARITH - {'fabs','fchs'} and lines and not (m in ('faddp','fsubp','fsubrp','fmulp','fdivp','fdivrp') and ops and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ST0):
+            destinations = set(re.findall(r'_st\[([0-7])\]\s*(?:\+=|-=|\*=|/=|=(?!=))', ' '.join(lines)))
+            if m in ('faddp','fsubp','fsubrp','fmulp','fdivp','fdivrp','fpatan','fyl2x','fyl2xp1'):
+                # Those bodies pop first and then address the shifted slot.
+                destinations = {str(int(i)+1) for i in destinations}
+            if destinations:
+                prefix = ' '.join(f'g_st_i64[{i}] = 0;' for i in sorted(destinations))
+                lines[0] = '{ ' + prefix + ' /* invalidate FILD shadow */ ' + lines[0]
+                lines[-1] += ' }'
         return lines
 
     def _lift_dos(self, insn, m, ops, comment) -> list:
@@ -2221,6 +2202,30 @@ class Lifter:
             # ST(i) register
             return f"_st[{op.reg - X86_REG_ST0}]"
         return "_st[1]"
+
+    def _fpu_selfpop(self, m, comment):
+        """ST(0) aliases both inputs; its result remains in the popped payload.
+
+        Round the exact represented significand (including FILD shadows) to
+        guest PC/RC before discarding it. Integer limbs make PE/C1 independent
+        of host precision and avoid overflowing signed arithmetic.
+        """
+        code = ['{ double _x = _st[0], _r; int64_t _s = g_st_i64[0]; unsigned _flags = 0;']
+        if m in ('fdivp','fdivrp'):
+            code += ['if (_x == 0.0 || isinf(_x)) { _r = copysign(NAN, -1.0); _flags = 1; } else if (isnan(_x)) { uint64_t _u; memcpy(&_u, &_x, 8); _flags = (_u & UINT64_C(0x8000000000000)) ? 0 : 1; _r = _x + _x; } else _r = 1.0;']
+        elif m in ('fsubp','fsubrp'):
+            code += ['if (isinf(_x)) { _r = copysign(NAN, -1.0); _flags = 1; } else if (isnan(_x)) { uint64_t _u; memcpy(&_u, &_x, 8); _flags = (_u & UINT64_C(0x8000000000000)) ? 0 : 1; _r = _x + _x; } else _r = ((_fpu_cw >> 10) & 3) == 1 ? -0.0 : 0.0;']
+        else:
+            code += ['if (isnan(_x)) { uint64_t _u; memcpy(&_u, &_x, 8); _flags = (_u & UINT64_C(0x8000000000000)) ? 0 : 1; _r = _x + _x; } else if (isinf(_x) || _x == 0.0) {']
+            code += ['_r = _x;' if m == 'faddp' else '_r = fabs(_x);']
+            code += ['} else { uint64_t _hi, _lo = 0; int _e; unsigned _neg = signbit(_x) != 0; if (_s && _x == (double)_s) { _hi = _s < 0 ? -(uint64_t)_s : (uint64_t)_s; _e = 63; while (!(_hi >> 63)) { _hi <<= 1; --_e; } } else { double _f = frexp(fabs(_x), &_e); _hi = (uint64_t)ldexp(_f, 64); --_e; }']
+            if m == 'fmulp':
+                code += ['uint64_t _a = _hi >> 32, _b = (uint32_t)_hi, _cross = _a * _b; _hi = _a * _a; _lo = _b * _b; for (unsigned _i = 0; _i < 2; ++_i) { uint64_t _old = _lo; _lo += _cross << 32; _hi += (_cross >> 32) + (_lo < _old); } _e *= 2; if (_hi >> 63) ++_e; else { _hi = (_hi << 1) | (_lo >> 63); _lo <<= 1; } _neg = 0;']
+            else:
+                code += ['++_e;']
+            code += ['unsigned _pc = (_fpu_cw >> 8) & 3, _p = _pc == 0 ? 24 : _pc == 2 ? 53 : 64, _shift = 64 - _p; uint64_t _keep = _hi, _lost = _lo, _half = UINT64_C(1) << 63; unsigned _above, _tie; if (_shift) { _keep = _hi >> _shift; _lost = _hi & ((UINT64_C(1) << _shift) - 1); _half = UINT64_C(1) << (_shift - 1); _above = _lost > _half || (_lost == _half && _lo); _tie = _lost == _half && !_lo; } else { _above = _lost > _half; _tie = _lost == _half; } unsigned _any = _lost != 0 || _lo != 0, _rc = (_fpu_cw >> 10) & 3; unsigned _inc = _any && (_rc == 0 ? _above || (_tie && (_keep & 1)) : _rc == 1 ? _neg : _rc == 2 ? !_neg : 0); if (_any) _flags = 0x20 | (_inc ? 0x200 : 0); if (_inc) { ++_keep; if (!_keep || (_p < 64 && _keep == (UINT64_C(1) << _p))) { _keep = UINT64_C(1) << (_p - 1); ++_e; } } _r = ldexp((double)_keep, _e - (int)(_p - 1)); if (_neg) _r = -_r; }']
+        code += ['(void)_s; uint16_t _sw = (lift32_status() & ~0x200u) | _flags; g_fpu_sw = _sw; void_fpu_cmp = 0x10000 | (_sw & 0x4700); g_st_i64[0] = 0; _st[0] = _r; (void)fp_pop(); } ' + comment]
+        return ' '.join(code)
 
     def _fpu_popdst(self, ops) -> str:
         """Destination of `fOPp st(i), st(0)`.

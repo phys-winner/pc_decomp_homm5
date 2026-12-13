@@ -88,11 +88,28 @@ static inline void stf(uint32_t va, float v) { memcpy(GPTR(va), &v, 4); }
 static inline float f32(uint32_t bits) { float v; memcpy(&v, &bits, 4); return v; }
 
 /* FPU_CMP (-1 less, 0 equal, 1 greater, 2 unordered) as fnstsw's AH */
-static inline unsigned x87_ah(int cmp) { return cmp == 2 ? 0x45u : cmp < 0 ? 0x01u : cmp == 0 ? 0x40u : 0x00u; }
+static inline unsigned x87_ah(int cmp) {
+    if (cmp >= 0x10000) return (unsigned)((cmp & 0x4700) >> 8);
+    return cmp == 2 ? 0x45u : cmp < 0 ? 0x01u : cmp == 0 ? 0x40u : 0x00u;
+}
 static inline int x87_compare(double a, double b)
 {
-    const int cmp = FPU_CMP(a, b);
+    /* fld; fcomp. A tag hole can undo the push, so the pop is not always net zero. */
+    fp_push(a);
+    const int cmp = FPU_CMP(_st[0], b);
     void_fpu_cmp = cmp;
+    (void)fp_pop();
+    return cmp;
+}
+static inline int x87_fucompp(double a, double b)
+{
+    /* fld b; fld a; fucompp. Both loads hit the tag word. */
+    fp_push(b);
+    fp_push(a);
+    const int cmp = FPU_CMP(_st[0], _st[1]);
+    void_fpu_cmp = cmp;
+    (void)fp_pop();
+    (void)fp_pop();
     return cmp;
 }
 /* x86 PF of a byte: set for an even number of 1 bits */
@@ -234,7 +251,8 @@ static uint32_t pn_positions(const pn_call_state *s, uint32_t inst, uint32_t ins
     do {
         const uint32_t rec = ld32(buffer + 0x20u) + rec_off;
         const int32_t birth = (int16_t)ld16(rec);
-        const float birth_f = fp_f32((double)birth);                                  /* fild; fstp [esp+0x1C] */
+        fp_push((double)birth);
+        const float birth_f = fp_f32(fp_pop());                                       /* fild; fstp [esp+0x1C] */
         int show = 0;
         if (!(x87_ah(x87_compare((double)ldf(inst), (double)birth_f)) & 0x01u)) {     /* fcomp; test ah, 1; jne */
             const int32_t death = (int16_t)ld16(rec + 2u);
@@ -270,14 +288,20 @@ static uint32_t pn_positions(const pn_call_state *s, uint32_t inst, uint32_t ins
                 const uint32_t wy = ld32(self + 0xBCu);
                 edx = wy;
                 v = fp_pc(v / (double)f32(wx));
-                int32_t k = (int32_t)fp_to_int((double)fp_f32(v));                    /* fstp; fld; fistp */
+                /* fstp; fld; fistp. lift32_fist_status is what the lifted body
+                 * leaves in void_fpu_cmp; fp_to_int does not. */
+                fp_push((double)fp_f32(v));
+                int32_t k = (int32_t)lift32_fist_status(_st[0], g_st_i64[0], 32, g_fpu_cw, 0);
+                (void)fp_pop();
                 v = fp_pc((double)k * (double)f32(wx));
                 v = fp_pc(v + (double)ldf(esp0 + 0x64u));
                 stf(esp0 + 0x64u, fp_f32(v));
                 v = (double)f32(oy);
                 v = fp_pc(v - (double)ldf(esp0 + 0x68u));
                 v = fp_pc(v / (double)f32(wy));
-                k = (int32_t)fp_to_int((double)fp_f32(v));
+                fp_push((double)fp_f32(v));
+                k = (int32_t)lift32_fist_status(_st[0], g_st_i64[0], 32, g_fpu_cw, 0);
+                (void)fp_pop();
                 v = fp_pc((double)k * (double)f32(wy));
                 v = fp_pc(v + (double)ldf(esp0 + 0x68u));
                 stf(esp0 + 0x68u, fp_f32(v));
@@ -493,7 +517,7 @@ static int pn_build(int *positions_final)
 
     /* the wrap cell: this+0xB8 != 0 (or unordered) wraps the positions around the camera's (0x00BF5282) */
     {
-        int c = x87_compare((double)ldf(self + 0xB8u), (double)ldf(PN_F_ZERO));
+        int c = x87_fucompp((double)ldf(self + 0xB8u), (double)ldf(PN_F_ZERO));
         if (!parity_even(x87_ah(c) & 0x44u)) {   /* jnp 0x00BF545C: equal */
             s.wrap = 0;
             s.ox = s.oy = 0;
@@ -505,14 +529,40 @@ static int pn_build(int *positions_final)
             const uint32_t cz = ld32(s.cam + 0x2Cu);
             r.ecx = s.ox;
             r.edx = s.oy;
-            c = x87_compare((double)ldf(s.cam + 0x20u), (double)ldf(PN_F_ZERO));
+            c = x87_fucompp((double)ldf(s.cam + 0x20u), (double)ldf(PN_F_ZERO));
             if (parity_even(x87_ah(c) & 0x44u)) {
-                double t = (double)f32(cz);
-                t = fp_pc(t / (double)ldf(s.cam + 0x20u));
-                const double tx = fp_pc(t * (double)ldf(s.cam + 0x18u));
-                const float ty = fp_f32(fp_pc(t * (double)ldf(s.cam + 0x1Cu)));
-                const float ox = fp_f32(fp_pc((double)f32(s.ox) - tx));
-                const float oy = fp_f32(fp_pc((double)f32(s.oy) - (double)ty));
+                /* 0x00BF52CC..0x00BF52FE: the same fld/fdiv/fld/fmul/fxch/fstp
+                 * sequence, including the fstp st(0) that drops the quotient. */
+                fp_push((double)f32(cz));
+                g_st_i64[0] = 0;
+                _st[0] /= (double)ldf(s.cam + 0x20u);
+                _st[0] = fp_pc(_st[0]);
+                {
+                    double _v = _st[0];
+                    int64_t _s = g_st_i64[0];
+                    fp_push(_v);
+                    g_st_i64[0] = _s;
+                }
+                g_st_i64[0] = 0;
+                _st[0] *= (double)ldf(s.cam + 0x18u);
+                _st[0] = fp_pc(_st[0]);
+                fp_xch(1);
+                g_st_i64[0] = 0;
+                _st[0] *= (double)ldf(s.cam + 0x1Cu);
+                _st[0] = fp_pc(_st[0]);
+                const float ty = fp_f32(fp_pop());
+                fp_push((double)f32(s.ox));
+                g_st_i64[0] = 0;
+                _st[0] -= _st[1];
+                _st[0] = fp_pc(_st[0]);
+                const float ox = fp_f32(fp_pop());
+                fp_occupy(0);
+                (void)fp_pop();
+                fp_push((double)f32(s.oy));
+                g_st_i64[0] = 0;
+                _st[0] -= (double)ty;
+                _st[0] = fp_pc(_st[0]);
+                const float oy = fp_f32(fp_pop());
                 memcpy(&s.ox, &ox, 4);
                 memcpy(&s.oy, &oy, 4);
             }

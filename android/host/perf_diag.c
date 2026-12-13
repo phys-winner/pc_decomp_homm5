@@ -1295,8 +1295,15 @@ static void configure(unsigned options, const char *info, float display_hz, cons
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&attr, 256u << 10);
-    if (pthread_create(&thread, &attr, sampler_main, NULL)) void_log("[hyperos] sampler thread not started");
-    if (options & PERF_OPT_INJECT) pthread_create(&thread, &attr, inject_main, NULL);
+    void_native_worker_affinity_begin();
+    int sampler_result = pthread_create(&thread, &attr, sampler_main, NULL);
+    void_native_worker_affinity_end();
+    if (sampler_result) void_log("[hyperos] sampler thread not started");
+    if (options & PERF_OPT_INJECT) {
+        void_native_worker_affinity_begin();
+        pthread_create(&thread, &attr, inject_main, NULL);
+        void_native_worker_affinity_end();
+    }
     pthread_attr_destroy(&attr);
 }
 

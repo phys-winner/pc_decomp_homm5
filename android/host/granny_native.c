@@ -104,12 +104,24 @@ static inline void pf(uint32_t va) { __builtin_prefetch(GPTR(va), 0, 3); }
 static inline void pfw(uint32_t va) { __builtin_prefetch(GPTR(va), 1, 3); }
 
 /* fnstsw's AH after a compare (FPU_CMP: -1 less, 0 equal, 1 greater, 2 unordered) */
-static inline unsigned x87_ah(int cmp) { return cmp == 2 ? 0x45u : cmp < 0 ? 0x01u : cmp == 0 ? 0x40u : 0x00u; }
+static inline unsigned x87_ah(int cmp) {
+    if (cmp >= 0x10000) return (unsigned)((cmp & 0x4700) >> 8);
+    return cmp == 2 ? 0x45u : cmp < 0 ? 0x01u : cmp == 0 ? 0x40u : 0x00u;
+}
 static inline int x87_compare(double a, double b)
 {
     const int cmp = FPU_CMP(a, b);
     void_fpu_cmp = cmp;
     return cmp;
+}
+/* Production fcomp is fp_push plus fp_pop inside one H5_LF_CANONICAL block.
+ * The push slides the window down and the pop slides it back, so g_fp_sp is
+ * unchanged and tags already match without this kernel touching them. The
+ * old cache-pop model left the window one slot lower; that is not what the
+ * lifted body does. A scalar compare stands in for that fcomp and must not
+ * move the window. */
+static void gn_slide_fcomp(void)
+{
 }
 /* x86 PF of a byte: set for an even number of 1 bits */
 static inline int parity_even(unsigned byte) { return !(__builtin_popcount(byte & 0xFFu) & 1); }
@@ -358,6 +370,7 @@ typedef struct gn_knot {
     uint32_t handovers;       /* gn_handovers when it was found */
     int32_t result;
     uint32_t edges;
+    unsigned cmps;            /* fcomps the lifted search executed (each slides the window) */
     int cmp;                  /* the last FPU_CMP (count > 1 compares at least once) */
 } gn_knot;
 
@@ -365,8 +378,10 @@ static void gn_knot_search(gn_knot *out, int32_t count, uint32_t knots, uint32_t
 {
     int32_t c = count, base = 0;
     uint32_t p = knots, edges = 0;
+    unsigned cmps = 0;
     int cmp = 0;
     out->edges = 0;
+    out->cmps = 0;
     if (c <= 1) { out->result = base + 1; out->cmp = -3; return; }
     const double t = (double)f32(clock);
     for (;;) {
@@ -374,13 +389,16 @@ static void gn_knot_search(gn_knot *out, int32_t count, uint32_t knots, uint32_t
         const int32_t half = c / 2;               /* cdq; sub; sar: toward zero */
         c = half;
         cmp = FPU_CMP(t, (double)ldf(p + 4u * (uint32_t)half));
+        ++cmps;
         const unsigned ah = x87_ah(cmp);
         if (!odd) {
             if (!(ah & 0x41u)) {
                 cmp = FPU_CMP(t, (double)ldf(p + 4u * (uint32_t)half + 4u));
+                ++cmps;
                 if (!parity_even(x87_ah(cmp) & 0x41u)) {      /* jnp */
                     out->result = base + half + 1;
                     out->edges = edges;
+                    out->cmps = cmps;
                     out->cmp = cmp;
                     return;
                 }
@@ -400,12 +418,14 @@ static void gn_knot_search(gn_knot *out, int32_t count, uint32_t knots, uint32_t
     }
     out->result = base + 1;
     out->edges = edges;
+    out->cmps = cmps;
     out->cmp = cmp;
 }
 
 static int32_t gn_knot_effects(const gn_knot *found, uint32_t esp)
 {
     if (found->cmp != -3) void_fpu_cmp = found->cmp;
+    for (unsigned i = 0; i < found->cmps; ++i) gn_slide_fcomp();
     for (uint32_t i = 0; i < found->edges; ++i) gn_edge(esp);
     return found->result;
 }
@@ -598,6 +618,35 @@ static double gn_mask(uint32_t mask, uint32_t index)
 #undef fp_f32
 #define fp_pc(v) gs_pc((v), gs_round_mask)
 #define fp_f32(v) gs_f32((v), gs_store_mask)
+/* A C expression `a * b` keeps the right-hand NaN. The lifted body is
+ * `_st[0] *= mem` / `_st[0] += mem` on a memory slot, which keeps the left
+ * one. The volatile slot is that store. Finite results match either form. */
+static float gn_st_mul(float left, float right, uint64_t rm, uint64_t sm)
+{
+    volatile double s = (double)left;
+    s *= (double)right;
+    return gs_f32(gs_pc(s, rm), sm);
+}
+static float gn_st_muladd(float left, float right, float add, uint64_t rm, uint64_t sm)
+{
+    volatile double s = (double)left;
+    s *= (double)right;
+    double t = gs_pc(s, rm);
+    t += (double)add;
+    return gs_f32(gs_pc(t, rm), sm);
+}
+static float gn_st_add(float left, float right, uint64_t rm, uint64_t sm)
+{
+    volatile double s = (double)left;
+    s += (double)right;
+    return gs_f32(gs_pc(s, rm), sm);
+}
+static double gn_st_mul_d(float left, float right, uint64_t rm)
+{
+    volatile double s = (double)left;
+    s *= (double)right;
+    return gs_pc(s, rm);
+}
 
 /* 0x50028950: the transform at `xf` into the pose entry of `bone` with `weight`
  * (float bits); mode 1 negates the orientation's weight, mode 2 when the
@@ -611,43 +660,48 @@ static void gn_pose_add(uint32_t pose, uint32_t bone, uint32_t weight, uint32_t 
         v6 = -w;
     } else if (mode == 2u) {
         const uint32_t r = ld32(reference + 8u) + 0x9Cu * bone;
-        double dot = fp_pc((double)ldf(r + 0x24u) * (double)ldf(xf + 0x1Cu));
-        dot = fp_pc(dot + fp_pc((double)ldf(r + 0x20u) * (double)ldf(xf + 0x18u)));
-        dot = fp_pc(dot + fp_pc((double)ldf(r + 0x1Cu) * (double)ldf(xf + 0x14u)));
-        dot = fp_pc(dot + fp_pc((double)ldf(r + 0x18u) * (double)ldf(xf + 0x10u)));
+        volatile double dot = gn_st_mul_d(ldf(r + 0x24u), ldf(xf + 0x1Cu), gs_round_mask);
+        dot += gn_st_mul_d(ldf(r + 0x20u), ldf(xf + 0x18u), gs_round_mask);
+        dot = fp_pc(dot);
+        dot += gn_st_mul_d(ldf(r + 0x1Cu), ldf(xf + 0x14u), gs_round_mask);
+        dot = fp_pc(dot);
+        dot += gn_st_mul_d(ldf(r + 0x18u), ldf(xf + 0x10u), gs_round_mask);
+        dot = fp_pc(dot);
         if (x87_ah(x87_compare(dot, (double)ldf(GN_F_ZERO))) & 0x01u) v6 = -w;
+        gn_slide_fcomp(); /* 0x5002899E: fld/fcomp, cache pop leaves the window lower */
     }
     const uint32_t entry = ld32(pose + 4u) + 80u * bone;
     if (ld32(entry + 0x4Cu) == ld32(pose + 0x0Cu)) {
         st32(entry + 0x08u, ld32(entry + 0x08u) | ld32(xf));
         for (uint32_t j = 0; j < 3u; ++j) {
             const uint32_t d = entry + 0x0Cu + 4u * j;
-            stf(d, fp_f32(fp_pc(fp_pc(w * (double)ldf(xf + 0x04u + 4u * j)) + (double)ldf(d))));
+            stf(d, gn_st_muladd(f32(weight), ldf(xf + 0x04u + 4u * j), ldf(d), gs_round_mask, gs_store_mask));
         }
         for (uint32_t j = 0; j < 4u; ++j) {
             const uint32_t d = entry + 0x18u + 4u * j;
-            stf(d, fp_f32(fp_pc(fp_pc(v6 * (double)ldf(xf + 0x10u + 4u * j)) + (double)ldf(d))));
+            stf(d, gn_st_muladd((float)v6, ldf(xf + 0x10u + 4u * j), ldf(d), gs_round_mask, gs_store_mask));
         }
         for (uint32_t j = 0; j < 9u; ++j) {
             const uint32_t d = entry + 0x28u + 4u * j;
-            stf(d, fp_f32(fp_pc(fp_pc(w * (double)ldf(xf + 0x20u + 4u * j)) + (double)ldf(d))));
+            stf(d, gn_st_muladd(f32(weight), ldf(xf + 0x20u + 4u * j), ldf(d), gs_round_mask, gs_store_mask));
         }
         st32(entry + 0x04u, ld32(entry + 0x04u) + 1u);
-        stf(entry, fp_f32(fp_pc(w + (double)ldf(entry))));
+        stf(entry, gn_st_add(f32(weight), ldf(entry), gs_round_mask, gs_store_mask));
         return;
     }
     const unsigned ah = x87_ah(x87_compare(w, (double)ldf(GN_F_ONE)));
+    gn_slide_fcomp(); /* 0x50028ABE: fld/fcomp, cache pop leaves the window lower */
     if (!parity_even(ah & 0x44u)) {           /* equal: the whole transform as it is */
         for (uint32_t j = 0; j < 17u; ++j) st32(entry + 0x08u + 4u * j, ld32(xf + 4u * j));
     } else {
         st32(entry + 0x08u, ld32(xf));
         for (uint32_t j = 0; j < 3u; ++j)
-            stf(entry + 0x0Cu + 4u * j, fp_f32(fp_pc(w * (double)ldf(xf + 0x04u + 4u * j))));
+            stf(entry + 0x0Cu + 4u * j, gn_st_mul(f32(weight), ldf(xf + 0x04u + 4u * j), gs_round_mask, gs_store_mask));
         for (uint32_t j = 0; j < 9u; ++j)
-            stf(entry + 0x28u + 4u * j, fp_f32(fp_pc(w * (double)ldf(xf + 0x20u + 4u * j))));
+            stf(entry + 0x28u + 4u * j, gn_st_mul(f32(weight), ldf(xf + 0x20u + 4u * j), gs_round_mask, gs_store_mask));
     }
     for (uint32_t j = 0; j < 4u; ++j)
-        stf(entry + 0x18u + 4u * j, fp_f32(fp_pc(v6 * (double)ldf(xf + 0x10u + 4u * j))));
+        stf(entry + 0x18u + 4u * j, gn_st_mul((float)v6, ldf(xf + 0x10u + 4u * j), gs_round_mask, gs_store_mask));
     st32(entry, weight);
     st32(entry + 0x04u, 1u);
     st32(entry + 0x4Cu, ld32(pose + 0x0Cu));

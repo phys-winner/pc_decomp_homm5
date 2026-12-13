@@ -1,8 +1,7 @@
 """Execute the production native render-scale request/reset/rollback path."""
 from pathlib import Path
 import unittest
-from test_static_tls import compile_probe
-from test_touch_scale import LAYER_STUBS
+from test_touch_scale import LAYER_STUBS, compile_probe
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -314,6 +313,7 @@ static uint32_t void_call_guest(uint32_t va,int n,const uint32_t *args,int pops)
 }
 ''')
         scale = (ROOT / 'android/host/touch_scale.c').read_text(encoding='utf-8')
+        root = function(scale, 'static uint32_t scale_root(')
         scale = (LAYER_STUBS + function(scale, 'static int scale_safe_screen(') + function(scale, 'void void_touch_set_scale(') +
                  function(scale, 'static int scale_pump(') + function(scale, 'void void_touch_scale_pump('))
         fixture += r'''
@@ -341,6 +341,7 @@ static void void_touch_combat_frame(uint32_t s,float w,float h,float hud,float a
 }
 static uint32_t void_galloc(uint32_t n){assert(n==16);return 0x80000;}
 static int scale_viewport_ready(float w,float h){(void)w;(void)h;viewport.root=0x24000;return 1;}
+/* ACTUAL_ROOT */
 static uint32_t scale_screen_root(uint32_t s){(void)s;return 0x24000;}
 static int scale_is_root(uint32_t r){(void)r;return 1;}
 static int scale_fits(uint32_t r,int a,float w,float h,float bw,float bh,int requested){
@@ -348,6 +349,7 @@ static int scale_fits(uint32_t r,int a,float w,float h,float bw,float bh,int req
 }
 #include "touch_scale_impl.h"
 '''
+        fixture = fixture.replace('/* ACTUAL_ROOT */', root)
         initialization = HARNESS[HARNESS.index(' for(int i=0;i<14;i++)'):HARNESS.index(' unsigned char ui_and_config')]
         fixture += RESYNC_MAIN.replace(' /* INITIALIZE */', initialization)
         return fixture, {'touch_render_impl.h': source, 'touch_scale_impl.h': scale}
@@ -418,9 +420,9 @@ void void_touch_legacy_resize(uint32_t width,uint32_t height){
                     ROOT / 'build/tests' / ('matching-render-' + edition), edition)
                 scale = path.read_text(encoding='utf-8')
                 # Replace the two fixture root helpers with the actual mapped implementations.
-                for signature in ('static uint32_t scale_screen_root(',):
+                for signature in ('static uint32_t scale_root(', 'static uint32_t scale_screen_root('):
                     fixture = fixture.replace(function(fixture, signature),
-                        function(scale, 'static uint32_t scale_root(') + function(scale, signature))
+                        function(scale, signature))
                 body = (LAYER_STUBS + function(scale, 'static uint32_t scale_virtual_base(') +
                         function(scale, 'static int scale_safe_screen(') +
                         function(scale, 'void void_touch_legacy_root_rect(') +

@@ -63,6 +63,72 @@ static uint32_t fsw_of(int cmp) {
     if (cmp == 0) return 0x4000u;
     return 0;
 }
+/* The lifted VM leaves the architectural file in the 8-slot model: a balanced
+ * fld/fstp rotates the popped value into st(7), and fstp st(0) is fp_occupy
+ * plus pop. Guest results already match; these sequences keep g_st, the
+ * integer shadows and g_fp_top identical to that body. */
+static void lua_fld_fstp(double v) {
+    fp_push(v);
+    fp_pop();
+}
+static void lua_fchs_fstp(double v) {
+    fp_push(v);
+    lift32_shadow_sign(&g_st_i64[0], 0);
+    _st[0] = -_st[0];
+    fp_pop();
+}
+static double lua_stack_binop(int op, double x, double y) {
+    /* st(0) is the second load. A C `y + x` is not that instruction: two
+     * NaNs keep a different operand. The fstp value is this result. */
+    fp_push(x);
+    fp_push(y);
+    if (op == 25 || op == 27) fp_xch(1); /* fsub/fdiv reverse the loaded pair */
+    g_st_i64[0] = 0;
+    if (op == 23) _st[0] += _st[1];
+    else if (op == 25) _st[0] -= _st[1];
+    else if (op == 26) _st[0] *= _st[1];
+    else _st[0] /= _st[1];
+    _st[0] = fp_pc(_st[0]);
+    double out = fp_pop();
+    fp_occupy(0);
+    fp_pop();
+    return out;
+}
+static double lua_stack_addi(double y, double k) {
+    fp_push(y);
+    fp_push(k);
+    g_st_i64[0] = 0;
+    _st[0] += _st[1];
+    _st[0] = fp_pc(_st[0]);
+    double out = fp_pop();
+    fp_occupy(0);
+    fp_pop();
+    return out;
+}
+static uint32_t lua_fcomp(double a, double b) {
+    fp_push(a);
+    _fpu_cmp = FPU_CMP(_st[0], b);
+    fp_pop();
+    return lift32_status();
+}
+/* FORLOOP: fld step; fadd index; fst index; fld step; fcomp 0; fcomp limit.
+ * The sum stays live under the step compare, so two free fcomps are not the
+ * same file. */
+static void lua_forloop_fpu(double step, double idx, double lim, double zero,
+                            uint32_t *sw_step, uint32_t *sw_idx, double *stored) {
+    fp_push(step);
+    g_st_i64[0] = 0;
+    _st[0] += idx;
+    _st[0] = fp_pc(_st[0]);
+    *stored = _st[0];
+    fp_push(step);
+    _fpu_cmp = FPU_CMP(_st[0], zero);
+    fp_pop();
+    *sw_step = lift32_status();
+    _fpu_cmp = FPU_CMP(_st[0], lim);
+    fp_pop();
+    *sw_idx = lift32_status();
+}
 /* Last values published to the helper-visible globals. One automatic
  * Ctx per lua_vm_execute invocation. A nested execute has its own Ctx.
  * A file-static Ctx is shared across recursion and threads. */
@@ -239,6 +305,7 @@ static void lua_vm_execute(void) {
             int32_t k = sex_s(instr);
             wr32(g_esp + 0x14, (uint32_t)k);
             wr32(SLOT(top), 2);
+            lua_fld_fstp((double)k);
             wrd(SLOT(top) + 8, (double)k);
             wr32(g_ebx, top + 1); break;
         }
@@ -249,10 +316,12 @@ static void lua_vm_execute(void) {
         }
         case 8: { /* PUSHNUM */
             double d = rdd(rd32(proto + 4) + (instr >> 6) * 8);
+            lua_fld_fstp(d);
             wr32(SLOT(top), 2); wrd(SLOT(top) + 8, d); wr32(g_ebx, top + 1); break;
         }
         case 9: { /* PUSHNEGNUM */
             double d = rdd(rd32(proto + 4) + (instr >> 6) * 8);
+            lua_fchs_fstp(d);
             wr32(SLOT(top), 2); wrd(SLOT(top) + 8, -d); wr32(g_ebx, top + 1); break;
         }
         case 10: { /* PUSHUPVALUE */
@@ -406,11 +475,8 @@ static void lua_vm_execute(void) {
             st = rd32(g_esi + 0x10); top = rd32(g_ebx);
             x = SLOT(top - 2); y = SLOT(top - 1);
             {
-                double xv = rdd(x + 8), yv = rdd(y + 8), r;
-                if (op == 23) r = fp_pc(yv + xv);
-                else if (op == 25) r = fp_pc(xv - yv);
-                else if (op == 26) r = fp_pc(yv * xv);
-                else r = fp_pc(xv / yv);
+                double xv = rdd(x + 8), yv = rdd(y + 8);
+                double r = lua_stack_binop(op, xv, yv);
                 wr32(x, 2); wrd(x + 8, r); wr32(g_ebx, top - 1);
             }
             break;
@@ -428,6 +494,7 @@ static void lua_vm_execute(void) {
                 g_ecx = y; ncall(&cx, e->tonum);
                 if (g_eax != 0) {
                     st = rd32(g_esi + 0x10); top = rd32(g_ebx);
+                    lua_fld_fstp((double)k);
                     wr32(SLOT(top), 2); wrd(SLOT(top)+8, (double)k);
                     g_edi = top + 1;
                     g_eax = 5; g_ecx = g_esi; ncall(&cx, e->arith);
@@ -435,7 +502,7 @@ static void lua_vm_execute(void) {
                 }
                 st = rd32(g_esi + 0x10); y = SLOT(rd32(g_ebx) - 1);
             }
-            wr32(y, 2); wrd(y + 8, fp_pc((double)k + rdd(y + 8)));
+            wr32(y, 2); wrd(y + 8, lua_stack_addi(rdd(y + 8), (double)k));
             break;
         }
         case 28: { /* POW */
@@ -460,6 +527,7 @@ static void lua_vm_execute(void) {
             g_edx = st;
             if ((int)rd32(y) == 2 || (g_ecx = y, ncall(&cx, e->tonum), g_eax == 0)) {
                 st = rd32(g_esi + 0x10); top = rd32(g_ebx); y = SLOT(top - 1);
+                lua_fchs_fstp(rdd(y + 8));
                 wr32(y, 2); wrd(y + 8, -rdd(y + 8));
             } else {
                 wr32(SLOT(top), 1);
@@ -472,7 +540,9 @@ static void lua_vm_execute(void) {
         case 31: { /* NOT: nil -> const 1.0 number, else nil */
             uint32_t y = SLOT(top - 1);
             if ((int)rd32(y) == 1) {
-                wr32(y, 2); wrd(y + 8, rdd(e->c_not));
+                double one = rdd(e->c_not);
+                lua_fld_fstp(one);
+                wr32(y, 2); wrd(y + 8, one);
             } else wr32(y, 1);
             break;
         }
@@ -552,8 +622,8 @@ static void lua_vm_execute(void) {
                  * Skip stores top-3 and adds the displacement. */
                 double step = rdd(objs[0] + 8), init = rdd(objs[2] + 8), lim = rdd(objs[1] + 8);
                 double zero = rdd(e->c_zero);
-                uint32_t sw_step = fsw_of(fcmp_ord(step, zero));
-                uint32_t sw_il = fsw_of(fcmp_ord(init, lim));
+                uint32_t sw_step = lua_fcomp(step, zero);
+                uint32_t sw_il = lua_fcomp(init, lim);
                 int skip;
                 if ((sw_step & 0x4100u) == 0) {
                     skip = (sw_il & 0x4100u) == 0;
@@ -572,18 +642,15 @@ static void lua_vm_execute(void) {
                 g_edx = e->str_fl; g_ecx = g_esi; ncall(&cx, e->err);
             }
             {
-                double v = rdd(SLOT(top - 1) + 8);
-                wr32(idx, 2);
-                v += rdd(idx + 8);
-                v = fp_pc(v);
-                wrd(idx + 8, v);
                 double step = rdd(SLOT(top - 1) + 8);
                 double lim = rdd(SLOT(top - 2) + 8);
                 double zero = rdd(e->c_zero);
+                double v;
                 int cont;
                 uint32_t sw_step, sw_idx;
-                sw_step = fsw_of(fcmp_ord(step, zero));
-                sw_idx = fsw_of(fcmp_ord(v, lim));
+                lua_forloop_fpu(step, rdd(idx + 8), lim, zero, &sw_step, &sw_idx, &v);
+                wr32(idx, 2);
+                wrd(idx + 8, v);
                 if ((sw_step & 0x4100u) != 0) {
                     uint32_t ah = (sw_idx >> 8) & 0xFFu;
                     cont = recomp_parity8((uint8_t)(ah & 5u)) != 0;

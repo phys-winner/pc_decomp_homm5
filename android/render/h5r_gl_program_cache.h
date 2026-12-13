@@ -1,4 +1,4 @@
-/* ToE only. Renderer bookkeeping and I/O run on the producer; all GL calls
+/* Shared by all editions. Renderer bookkeeping and I/O run on the producer; all GL calls
  * use the existing h5q proxies when the context belongs to the submit worker.
  * No additional locks. Files share the old layer's
  * app-cache gl/programs directory, with a separate h5r- filename namespace. */

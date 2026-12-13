@@ -1,4 +1,4 @@
-/* Native vertex relight kernel of the NGScene software lighting (ToE).
+/* Native vertex relight kernel of the NGScene software lighting (all editions).
  *
  * sub_00CF8C20 adds one light's diffuse term to a mesh's int16x4 colour accumulators. The spell effects
  * (Fire Wall, Fireball, ...) bring dynamic lights, and each new light relights whole meshes on the game thread:
@@ -20,12 +20,21 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifndef HOMM5_LEGACY_UI
 
 void sub_00CF8C20_lifted(void);
 
 #define GP(va) ((void *)ADDR(va))
 #define RELIGHT_K_ADDR 0x00E951A0u   /* float 32767.0 (colour scale) */
+
+/* Legacy binaries are admitted only with the proven kernel prologues and constants.
+ * These addresses are edition-adapted before compilation; mismatch keeps the lifted body. */
+#ifdef HOMM5_LEGACY_UI
+static int relight_legacy_valid(uint32_t entry, const char *signature, size_t size)
+{
+    return void_vm_readable(entry, (uint32_t)size) &&
+        !memcmp((const void *)ADDR(entry), signature, size);
+}
+#endif
 
 static int relight_mode;   /* 0 not read, 1 native, 2 native + check, -1 off */
 static uint64_t relight_calls, relight_mismatches;
@@ -172,10 +181,18 @@ static void relight_native(void)
     g_esp = esp0 + 12u;
 }
 
-/* NATIVE_OVERRIDES (ToE) */
+/* NATIVE_OVERRIDES (all editions, with legacy signature guards) */
 void sub_00CF8C20(void)
 {
     if (!relight_mode) {
+#ifdef HOMM5_LEGACY_UI
+        if (!relight_legacy_valid(0x00CF8C20u, "\x83\xec\x1c\xd9\x01\xb8\x00\x80\xff\xff", 10) ||
+            !void_vm_readable(RELIGHT_K_ADDR, 4) || MEM32(RELIGHT_K_ADDR) != 0x46FFFE00u) {
+            relight_mode = -1;
+            void_log("[relight] legacy signature mismatch; lifted fallback");
+        }
+        if (relight_mode < 0) { sub_00CF8C20_lifted(); return; }
+#endif
         char path[512];
         snprintf(path, sizeof path, "%s/relight_off", void_data_dir());
         if (!access(path, F_OK)) relight_mode = -1;
@@ -406,6 +423,16 @@ static void light_vectors_native(void)
 void sub_00CF96C0(void)
 {
     if (!light_mode) {
+#ifdef HOMM5_LEGACY_UI
+        if (!relight_legacy_valid(0x00CF96C0u,
+                "\x53\x8b\xdc\x83\xec\x08\x83\xe4\xf0\x83\xc4\x04\x55\x8b\x6b\x04", 16) ||
+            !void_vm_readable(LIGHT_K64_ADDR, 4) || MEM32(LIGHT_K64_ADDR) != 0x42800000u ||
+            !void_vm_readable(LIGHT_K8191_ADDR, 4) || MEM32(LIGHT_K8191_ADDR) != 0x45FFF800u) {
+            light_mode = -1;
+            void_log("[light-vec] legacy signature mismatch; lifted fallback");
+        }
+        if (light_mode < 0) { sub_00CF96C0_lifted(); return; }
+#endif
         char path[512];
         snprintf(path, sizeof path, "%s/relight_off", void_data_dir());
         if (!access(path, F_OK)) light_mode = -1;
@@ -499,4 +526,3 @@ void sub_00CF96C0(void)
                  (unsigned long long)light_mismatches);
     }
 }
-#endif

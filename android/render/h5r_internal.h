@@ -466,6 +466,7 @@ void h5r_scale_rect(const h5r_device *d, const uint32_t in[4], uint32_t out[4]);
 void h5r_scale_edges(const h5r_device *d, int32_t rect[4]);
 /* The image the present shows: the interface image while it is active, else the back buffer. */
 h5r_image *h5r_present_image(h5r_device *d);
+extern int h5r_present_hold;
 
 /* h5r_blur.c: the smooth battle-entry transition (port_battle_blur) */
 h5r_image *h5r_xt_target(h5r_device *d, const h5r_surface *s);    /* the backing a render target draws into */

@@ -332,12 +332,6 @@ static int deployment_zone_bounds(uint32_t screen, const float matrix[16],
     return 1;
 }
 
-static struct {
-    uint32_t camera, screen;
-    float height, centre, matrix[16];
-    unsigned valid;
-} deployment_projection;
-
 static struct { uint32_t screen, camera; float matrix[16]; int valid; } combat_projection;
 static struct {
     uint32_t generation, screen, actor;
@@ -496,16 +490,164 @@ unsigned void_touch_combat_route(uint32_t screen, uint32_t actor, int x, int y,
 static struct {
     uint32_t camera, screen, phase;
     float height, ratio, centre;
+    float width, hud_top, rendered_hud, rendered_centre, rendered_ratio;
+    unsigned held, grid_fitted, transitioning, presented, label_pending;
+    float label_target;
+    float correction_budget, ratio_budget;
     unsigned stage;
-    float idle_rod, idle_pitch, idle_fov, sample_pose[10];
-    unsigned stable, fitted;
+    float idle_rod, idle_pitch, idle_fov;
+    unsigned fitted;
+    unsigned duel, duel_ready, duel_turning;
+    uint32_t native_state, duel_army;
+    float duel_pose[10], duel_target, duel_from, duel_yaw;
+    float duel_hud, duel_height, duel_width;
+    uint64_t duel_wait;
 } framing;
 static void_fn original_projection;
+
+/* 8385A0's list stores primary interface pointers at node +8. CDuelInterface
+   +10 owns CDuelGame, NOT CCombat: its update (827E80) passes that game as
+   this to 8274E0, which reads the game's CCombat at +10. Both links are +10
+   in all three engines. Match the combat as well as the interface class. */
+static int duel_camera_info(uint32_t screen, uint32_t *hand)
+{
+    if (!void_vm_readable(screen, 0x3BC)) return 0;
+    uint32_t combat = MEM32(screen + 0x2A0);
+    if (!combat || !void_vm_readable(0x00FE719Cu, 4)) return 0;
+    uint32_t head = MEM32(0x00FE719Cu);
+    if (!void_vm_readable(head, 12)) return 0;
+    uint32_t node = MEM32(head);
+    for (unsigned count = 0; node != head && count < 64; ++count) {
+        if (!void_vm_readable(node, 12)) return 0;
+        uint32_t iface = MEM32(node + 8);
+        uint32_t game = void_vm_readable(iface, 0x14) && MEM32(iface) == 0x00E48A8Cu ?
+            MEM32(iface + 0x10) : 0;
+        if (void_vm_readable(game, 0x14) && MEM32(game + 0x10) == combat) {
+            *hand = MEM32(screen + 0x3B8);
+            return 1;
+        }
+        node = MEM32(node);
+    }
+    return 0;
+}
+
+/* 7D4CE0 stores the destination CameraPos at +118; 7D4EE0 interpolates
+   toward it. Measure that destination, never the moving camera or labels.
+   A side is identified by its army, so a manual pan/zoom cannot refit it. */
+static int duel_camera_fit(uint32_t camera, uint32_t output)
+{
+    uint32_t hand = 0;
+    if (!framing.duel || !framing.phase || framing.hud_top >= framing.height ||
+        !duel_camera_info(framing.screen, &hand) ||
+        !void_vm_readable(hand, 0x140) || MEM32(hand) != 0x00E4493Cu ||
+        !deployment_zone_prepare(framing.screen)) return 0;
+    uint32_t army = MEM32(deployment_zone.placement + 0x24);
+    float pose[10]; memcpy(pose, GPTR(hand + 0x118), sizeof pose);
+    if (framing.duel_ready && framing.duel_army == army &&
+        framing.duel_hud == framing.hud_top && framing.duel_height == framing.height &&
+        framing.duel_width == framing.width &&
+        /* Initialization can replace the destination before its first draw.
+           Once visible, manual camera destinations must not refit the army. */
+        (framing.presented || !memcmp(pose, framing.duel_pose, sizeof pose))) return 1;
+    for (unsigned i = 0; i < 10; ++i) if (!isfinite(pose[i])) return 0;
+    if (pose[0] <= 0 || pose[4] <= 0 || pose[4] >= 180) return 0;
+    void_regs entry;
+    void_regs_save(&entry);
+    float native[10]; memcpy(native, GPTR(camera + 0x70), sizeof native);
+    float centre = MEMF(camera + 0x60);
+    memcpy(GPTR(camera + 0x70), pose, sizeof pose);
+    MEMF(camera + 0x60) = centre;
+    uint32_t viewport = ARG(1);
+    if (void_vm_readable(viewport, 8)) {
+        float w = MEMF(viewport), h = MEMF(viewport + 4);
+        if (isfinite(w) && isfinite(h) && h > 0 && w / h > 1366.0f / 768.0f)
+            MEMF(camera + 0x80) = (float)(atan(tan(pose[4] * 0.008726646259971648) *
+                w / h * (768.0 / 1366.0)) * 114.59155902616465);
+    }
+    original_projection();
+    float top = 0, bottom = 0;
+    int ok = MEM32(output + 0x400) == 2 &&
+        deployment_zone_bounds(framing.screen, (const float *)GPTR(output + 0x100),
+            framing.width, framing.height, 0, &top, &bottom);
+    memcpy(GPTR(camera + 0x70), native, sizeof native);
+    MEMF(camera + 0x60) = centre;
+    void_regs_load(&entry);
+    if (!ok) return 0;
+    framing.duel_from = framing.centre;
+    framing.duel_yaw = native[2];
+    framing.duel_turning = framing.presented &&
+        fabsf(remainderf(pose[2] - native[2], 6.283185307179586f)) > .00001f;
+    framing.duel_target = fminf(0, 2 * (framing.hud_top - framing.height * .015f - bottom) / framing.height);
+    memcpy(framing.duel_pose, pose, sizeof pose);
+    framing.duel_army = army;
+    framing.duel_hud = framing.hud_top;
+    framing.duel_height = framing.height; framing.duel_width = framing.width;
+    framing.duel_ready = framing.fitted = framing.grid_fitted = 1;
+    framing.label_pending = 0;
+    VLOG("[touch] duel-fit army=%08X cells=%u hud=%.1f bottom=%.1f centre=%.4f entry=%u",
+         army, deployment_zone.count / 4, framing.hud_top, bottom, framing.duel_target, !framing.presented);
+    return 1;
+}
+
+static void duel_camera_centre(uint32_t camera)
+{
+    float distance = remainderf(framing.duel_pose[2] - framing.duel_yaw, 6.283185307179586f);
+    float travelled = remainderf(MEMF(camera + 0x78) - framing.duel_yaw, 6.283185307179586f);
+    float t = !framing.duel_turning || fabsf(distance) < .00001f ? 1 :
+        fminf(1, fmaxf(0, travelled / distance));
+    /* Native interpolation has a 1e-4 angular deadzone (7CEDA0).
+       Latch its endpoint too, so a later manual orbit cannot restart this fit. */
+    if (fabsf(remainderf(MEMF(camera + 0x78) - framing.duel_pose[2], 6.283185307179586f)) < .0001f) t = 1;
+    if (t >= 1) framing.duel_turning = 0;
+    framing.centre = framing.duel_from + t * (framing.duel_target - framing.duel_from);
+    framing.ratio = 1;
+}
+
+static int duel_camera_arrived(void)
+{
+    if (!framing.duel_ready || !void_vm_readable(framing.camera + 0x70, 40)) return 0;
+    const float tolerance[10] = {.02f, .0001f, .0001f, .0001f, .02f, .0001f, .02f, .02f, .02f, .02f};
+    for (unsigned i = 0; i < 10; ++i) {
+        float delta = MEMF(framing.camera + 0x70 + 4*i) - framing.duel_pose[i];
+        if (i == 2) delta = remainderf(delta, 6.283185307179586f);
+        if (!isfinite(delta) || fabsf(delta) > tolerance[i]) return 0;
+    }
+    return 1;
+}
+
+/* Snapshot the actual temporary projection values before restoring the native
+ * camera. Emit at the Present gate, not on each render/picking projection. */
+static struct {
+    uint32_t screen, phase;
+    uint64_t until;
+    unsigned presents, valid;
+    float native_centre, applied_centre, shift, ratio, yaw, fov, last_yaw;
+} camera_diag;
+
+static void camera_diag_present(unsigned held)
+{
+    if (!void_verbose || !camera_diag.valid || !framing.camera || framing.phase == 3) return;
+    uint64_t now = void_monotonic_ns();
+    if (camera_diag.screen != framing.screen || camera_diag.phase != framing.phase ||
+        fabsf(camera_diag.yaw - camera_diag.last_yaw) > .0001f) {
+        camera_diag.screen = framing.screen;
+        camera_diag.phase = framing.phase;
+        camera_diag.until = now + 3000000000ull;
+    }
+    camera_diag.last_yaw = camera_diag.yaw;
+    if (now <= camera_diag.until)
+        VLOG("[touch] camera-present n=%u ns=%llu phase=%u held=%u native=%.6f centre=%.6f shift=%.6f ratio=%.6f yaw=%.6f fov=%.6f",
+             ++camera_diag.presents, (unsigned long long)now, framing.phase, held,
+             camera_diag.native_centre, camera_diag.applied_centre, camera_diag.shift,
+             camera_diag.ratio, camera_diag.yaw, camera_diag.fov);
+    camera_diag.valid = 0;
+}
 
 static int combat_hud_projection(uint32_t camera)
 {
     if (framing.phase == 3 || !void_vm_readable(framing.screen, 0x2E4)) return 0;
     uint32_t state = MEM32(framing.screen + 0x2E0);
+    if (framing.transitioning) return 1;
     return state == 0x1000 || (state & 0x188) ||
         (framing.idle_rod > 0 && fabsf(MEMF(camera + 0x70) - framing.idle_rod) < .05f &&
          fabsf(MEMF(camera + 0x74) - framing.idle_pitch) < .005f &&
@@ -519,7 +661,9 @@ static void camera_projection(void)
         !void_vm_readable(framing.screen, 0xA8) ||
         MEM32(framing.screen) != (framing.phase == 3 ? 0x00E230E4u : 0x00E1DA84u) ||
         MEM32(framing.screen + 0xA4) != camera ||
-        MEMF(0x00F74BE4u) != framing.height ||
+        /* A dialog fitted to its own canvas (settings, spellbook) changes the current
+           virtual height while the enlarged adventure HUD stays: keep the map framing. */
+        (framing.phase != 3 && MEMF(0x00F74BE4u) != framing.height) ||
         !void_vm_writable(camera, 0x98)) {
         original_projection();
         return;
@@ -527,14 +671,19 @@ static void camera_projection(void)
     /* The deployment controller resets its target every frame. Apply the view
        correction only while building the shared render/picking projection. */
     float rod = MEMF(camera + 0x70), centre = MEMF(camera + 0x60);
-    int hud = framing.height < 768 && combat_hud_projection(camera);
-    if (framing.height < 768) {
+    uint32_t output = ARG(0), viewport = ARG(1);
+    int duel = framing.duel && framing.phase && void_vm_writable(output, 0x404) &&
+        duel_camera_fit(camera, output);
+    if (duel) {
+        duel_camera_centre(camera);
+    }
+    int hud = (framing.height < 768 || duel) && combat_hud_projection(camera);
+    if (framing.height < 768 || duel) {
         if (framing.phase == 3) MEMF(camera + 0x60) = centre + framing.centre;
         else if (hud) MEMF(camera + 0x60) = centre / framing.ratio + framing.centre;
     }
     /* Preserve the supplied PC 16:9 framing (native canvas1366x768), including attack close-ups. */
     float fov = MEMF(camera + 0x80);
-    uint32_t output = ARG(0), viewport = ARG(1);
     if (framing.phase != 3 && void_vm_readable(viewport, 8)) {
         float w = MEMF(viewport), h = MEMF(viewport + 4);
         if (isfinite(w) && isfinite(h) && w > 0 && h > 0 && fov > 0 && fov < 180 &&
@@ -546,23 +695,60 @@ static void camera_projection(void)
         }
     }
     float applied_centre = MEMF(camera + 0x60) - centre;
+    /* Measure the CURRENT view, then rebuild the same context before any draw/pick.
+       7CD0C0 resets the context to perspective and appends the view (depth 2).
+       Replaying it is bounded to one extra call and preserves its ret 8 ABI. */
+    int fit_deployment = !framing.duel && hud && framing.phase && framing.phase != 3 &&
+        framing.hud_top < framing.height && void_vm_writable(output, 0x404) &&
+        deployment_zone_prepare(framing.screen);
+    void_regs entry;
+    if (fit_deployment) void_regs_save(&entry);
     original_projection();
+    if (fit_deployment && MEM32(output + 0x400) == 2) {
+        float top, bottom;
+        if (deployment_zone_bounds(framing.screen, (const float *)GPTR(output + 0x100),
+                framing.width, framing.height, applied_centre, &top, &bottom)) {
+            float target = fminf(0, 2 * (framing.hud_top - framing.height * .015f - bottom) / framing.height);
+            int first = !framing.fitted;
+            framing.fitted = 1;
+            /* Fit at once only before any battlefield view was presented.
+               Otherwise the first formation is a live transition too. Share
+               one slew budget across every render/picking projection. */
+            framing.label_pending = 0;
+            float delta = target - framing.centre;
+            if (framing.grid_fitted || framing.presented)
+                delta = fminf(framing.correction_budget, fmaxf(-framing.correction_budget, delta));
+            framing.correction_budget = fmaxf(0, framing.correction_budget - fabsf(delta));
+            framing.grid_fitted = 1;
+            if (fabsf(delta) > .00001f) {
+                framing.centre += delta;
+                MEMF(camera + 0x60) = centre / framing.ratio + framing.centre;
+                void_regs_load(&entry);
+                original_projection();
+            }
+            if (first) VLOG("[touch] deployment-fit current-view phase=%u cells=%u hud=%.1f bottom=%.1f centre=%.4f",
+                            framing.phase, deployment_zone.count / 4, framing.hud_top, bottom, framing.centre);
+        }
+    }
+    if (hud && void_vm_readable(output, 0x404) && MEM32(output + 0x400) == 2) {
+        framing.rendered_hud = framing.hud_top;
+        framing.rendered_centre = framing.centre;
+        framing.rendered_ratio = framing.ratio;
+    }
     combat_projection.valid = 0;
     if (framing.phase != 3 && void_vm_readable(output, 0x404) && MEM32(output + 0x400) == 2) {
+        if (void_verbose) {
+            camera_diag.native_centre = centre;
+            camera_diag.applied_centre = MEMF(camera + 0x60);
+            camera_diag.shift = camera_diag.applied_centre - centre;
+            camera_diag.ratio = hud ? framing.ratio : 1;
+            camera_diag.yaw = MEMF(camera + 0x78);
+            camera_diag.fov = MEMF(camera + 0x80);
+            camera_diag.valid = 1;
+        }
         memcpy(combat_projection.matrix, GPTR(output + 0x100), sizeof combat_projection.matrix);
         combat_projection.camera = camera; combat_projection.screen = framing.screen;
         combat_projection.valid = 1;
-    }
-    deployment_projection.valid = 0;
-    if (hud && framing.phase && framing.phase != 3 && void_vm_readable(output, 0x404) &&
-        MEM32(output + 0x400) == 2) {
-        /* Context+0 is perspective only; depth2 includes axis basis and camera view. */
-        memcpy(deployment_projection.matrix, GPTR(output + 0x100), sizeof deployment_projection.matrix);
-        deployment_projection.camera = camera;
-        deployment_projection.screen = framing.screen;
-        deployment_projection.height = framing.height;
-        deployment_projection.centre = applied_centre;
-        deployment_projection.valid = 1;
     }
     MEMF(camera + 0x70) = rod;
     MEMF(camera + 0x60) = centre;
@@ -571,6 +757,12 @@ static void camera_projection(void)
 
 void void_touch_adventure_frame(uint32_t screen, float height, float top, float bottom)
 {
+    /* The 100% canvas (a requested 100% or a fitted screen) has no enlarged HUD to frame. */
+    if (framing.phase == 3 && framing.screen == screen && isfinite(height) && height >= 768) {
+        framing.stage = 0;
+        framing.camera = 0;
+        return;
+    }
     if (!void_vm_readable(screen, 0xA8) || MEM32(screen) != 0x00E230E4u ||
         !isfinite(height) || height <= 0 || height >= 768 ||
         !isfinite(top) || !isfinite(bottom) || top < 0 || bottom > height ||
@@ -594,8 +786,10 @@ void void_touch_combat_frame(uint32_t screen, float width, float height, float h
 {
     if (!screen) {
         combat_projection.valid = 0;
-        framing.camera = 0;
-        deployment_zone_reset(); deployment_projection.valid = 0;
+        /* A menu, spellbook or other dialog screen over the adventure map keeps the map
+           framing; only a battle framing is dropped when its screen is not current. */
+        if (framing.phase != 3) framing.camera = 0;
+        deployment_zone_reset();
         return;
     }
     if (!void_vm_readable(screen, 0x3BC) || MEM32(screen) != 0x00E1DA84u ||
@@ -611,52 +805,152 @@ void void_touch_combat_frame(uint32_t screen, float width, float height, float h
     }
     uint32_t state = MEM32(screen + 0x2E0);
     uint32_t phase = state == 0x1000 ? (MEMF(camera + 0x78) < 0 ? 1u : 2u) : 0u;
-    if (framing.camera != camera || framing.screen != screen || framing.phase != phase || framing.height != height) {
+    if (framing.camera != camera || framing.screen != screen || framing.phase == 3) {
         framing.ratio = 1;
         framing.centre = 0;
-        framing.stable = framing.fitted = 0;
+        framing.fitted = framing.grid_fitted = framing.transitioning = 0;
+        framing.presented = framing.label_pending = 0;
+        framing.correction_budget = framing.ratio_budget = .02f;
         framing.idle_rod = 0;
-        deployment_zone_reset(); deployment_projection.valid = 0;
+        framing.duel_ready = framing.duel_army = 0;
+        framing.hud_top = height; framing.rendered_hud = 0; framing.held = 0; framing.duel_wait = 0;
+        deployment_zone_reset();
     }
-    if (!phase) { deployment_zone_reset(); deployment_projection.valid = 0; }
+    uint32_t hand = 0;
+    framing.duel = duel_camera_info(screen, &hand);
+    framing.native_state = state;
+    if (framing.height != height) {
+        /* Battle HUD fitting changes UI200's canvas to UI168 at battle start.
+           Centre and ratio are normalized projection corrections: keep them
+           across that resize, and invalidate only the canvas measurements. */
+        framing.fitted = 0;
+        /* Resizing the HUD must not restart the five-second entry deadline. */
+        framing.hud_top = height; framing.rendered_hud = 0; framing.held = 0;
+        /* A fit pump may visit several canvases before Present. Its resize
+           must not refill the per-Present correction budgets. */
+        if (height >= 768) {
+            framing.ratio = 1; framing.centre = 0;
+            framing.grid_fitted = framing.transitioning = 0;
+        }
+    }
+    /* The native operator animates its yaw/rod at battle start. Keep the
+       projection correction alive while it moves; dropping the HUD predicate
+       for these intermediate poses would discard the entire applied shift. */
+    if (framing.phase && framing.phase != 3 && !phase && framing.grid_fitted)
+        framing.transitioning = 1;
+    /* Before a deployment view has ever been fitted, its initial projection
+       still starts from the native lens. A live fitted view is retained. */
+    if (phase && !framing.phase && !framing.grid_fitted && !framing.presented) {
+        framing.ratio = 1;
+        framing.centre = 0;
+    }
+    /* A yaw crossing zero is part of the engine animation, not a new lens.
+       Retain the current shift while the new side's current view is fitted. */
+    if (framing.phase != phase) { framing.fitted = 0; framing.label_pending = 0; }
+    if (!phase) { deployment_zone_reset(); framing.label_pending = 0; }
     framing.camera = camera; framing.screen = screen; framing.phase = phase;
-    framing.height = height;
+    framing.height = height; framing.width = width;
+    /* The early arm call supplies height as a sentinel: retain a measured HUD. */
+    if (hud_top < height) framing.hud_top = hud_top;
     if (state == 0x1000 || (state & 0x188)) {
         framing.idle_rod = MEMF(camera + 0x70);
         framing.idle_pitch = MEMF(camera + 0x74);
         framing.idle_fov = MEMF(camera + 0x80);
     }
-    if (height < 768 && hud_top < height && (state == 0x1000 || (state & 0x188))) {
+    if (height < 768 && hud_top < height &&
+        (state == 0x1000 || (state & 0x188) || framing.transitioning)) {
         if (!phase) {
             /* Map the original unobscured viewport to the enlarged HUD, keeping its top fixed. */
             float ratio = fmaxf(1, (1 - (height - hud_top) / 768) * height / hud_top);
-            framing.ratio = ratio;
-            framing.centre = 1 / ratio - 1;
-        } else if (deployment_projection.valid && deployment_projection.camera == camera &&
-                   deployment_projection.screen == screen && deployment_projection.height == height &&
-                   deployment_zone_bounds(screen, deployment_projection.matrix, width, height,
-                       deployment_projection.centre, &top, &bottom)) {
-            /* Undo the previous shift before measuring, so fitting cannot feed back. */
-            framing.centre = fminf(0, 2 * (hud_top - height * .015f - bottom) / height);
-            framing.fitted = 1;
-        } else if (!framing.fitted && bottom > top && top >= 0 && bottom <= height) {
-            float pose[10]; memcpy(pose, GPTR(camera + 0x70), sizeof pose);
-            int stable = 1;
-            for (int i = 0; i < 10; ++i)
-                if (!isfinite(pose[i]) || fabsf(pose[i] - framing.sample_pose[i]) > .0001f) stable = 0;
-            memcpy(framing.sample_pose, pose, sizeof pose);
-            framing.stable = stable ? framing.stable + 1 : 0;
-            if (framing.stable >= 2) {
-                /* Measure once before any shift, so animated labels cannot feed back into the lens. */
-                framing.centre = fminf(0, 2 * (hud_top - height * .015f - bottom) / height);
-                framing.fitted = 1;
-                VLOG("[touch] deployment-hud phase=%u height=%.1f hud=%.1f bottom=%.1f centre=%.3f",
-                     phase, height, hud_top, bottom, framing.centre);
+            float centre = 1 / ratio - 1;
+            if (framing.grid_fitted || framing.presented) {
+                /* Keep the fitted deployment lens at battle start. Layout can
+                   visit several times before Present: spend each budget once. */
+                float dr = fminf(framing.ratio_budget, fmaxf(-framing.ratio_budget, ratio - framing.ratio));
+                float dc = fminf(framing.correction_budget, fmaxf(-framing.correction_budget, centre - framing.centre));
+                framing.ratio += dr; framing.centre += dc;
+                framing.ratio_budget = fmaxf(0, framing.ratio_budget - fabsf(dr));
+                framing.correction_budget = fmaxf(0, framing.correction_budget - fabsf(dc));
+                int native_idle = (state & 0x188) ||
+                    (framing.idle_rod > 0 && fabsf(MEMF(camera + 0x70) - framing.idle_rod) < .05f &&
+                     fabsf(MEMF(camera + 0x74) - framing.idle_pitch) < .005f &&
+                     fabsf(MEMF(camera + 0x80) - framing.idle_fov) < .05f);
+                if (native_idle && fabsf(framing.ratio - ratio) < .00001f &&
+                    fabsf(framing.centre - centre) < .00001f) framing.transitioning = 0;
+            } else {
+                framing.ratio = ratio;
+                framing.centre = centre;
             }
+        } else if (!framing.duel && !framing.fitted && bottom > top && top >= 0 && bottom <= height &&
+                   !deployment_zone_prepare(screen)) {
+            /* No grid yet: capture the first labels once, without feedback.
+               The shared budget below moves toward this fixed target until
+               current-view grid fitting becomes available. */
+            framing.label_target = fminf(0, 2 * (hud_top - height * .015f - bottom) / height);
+            framing.label_pending = 1;
+            framing.fitted = 1;
+            VLOG("[touch] deployment-fit labels phase=%u hud=%.1f bottom=%.1f target=%.4f",
+                 phase, hud_top, bottom, framing.label_target);
+        }
+    }
+    if (phase) {
+        float dr = 1 - framing.ratio;
+        if (framing.presented) dr = fminf(framing.ratio_budget, fmaxf(-framing.ratio_budget, dr));
+        framing.ratio += dr;
+        framing.ratio_budget = fmaxf(0, framing.ratio_budget - fabsf(dr));
+        if (framing.label_pending) {
+            float dc = framing.label_target - framing.centre;
+            if (framing.grid_fitted || framing.presented)
+                dc = fminf(framing.correction_budget, fmaxf(-framing.correction_budget, dc));
+            framing.centre += dc;
+            framing.correction_budget = fmaxf(0, framing.correction_budget - fabsf(dc));
+            if (fabsf(framing.centre - framing.label_target) < .00001f) framing.label_pending = 0;
         }
     }
     framing.stage = 2;
 
+}
+
+/* A late HUD measurement cannot repair draws already queued this frame.
+   Duels wait for the native destination and its fitted render at entry.
+   Other battles keep the three-present limit; side changes are never held. */
+int void_touch_combat_unfitted(void)
+{
+    if (!framing.camera || framing.phase == 3) return 0;
+    if (framing.duel && !framing.presented &&
+        !(framing.native_state & 0x188)) {
+        int ready = duel_camera_arrived() && framing.hud_top < framing.height &&
+            framing.rendered_hud == framing.hud_top &&
+            framing.rendered_centre == framing.centre && framing.rendered_ratio == 1;
+        camera_diag_present(!ready);
+        if (!ready) {
+            /* An arena whose endpoint never matches must not keep the loading picture forever. */
+            uint64_t now = void_monotonic_ns();
+            if (!framing.duel_wait) framing.duel_wait = now;
+            if (now - framing.duel_wait < 5000000000ull) return 1;
+            VLOG("[touch] duel entry framing not ready after 5 s; presenting");
+        }
+        framing.presented = 1;
+        framing.held = 3;
+        return 0;
+    }
+    if (framing.height >= 768) { framing.presented = 1; return 0; }
+    /* At most 1% of canvas height per present, independent of pick-call count. */
+    framing.correction_budget = framing.ratio_budget = .02f;
+    if (framing.held >= 3) {
+        framing.presented = 1;
+        camera_diag_present(0);
+        return 0;
+    }
+    int ready = framing.hud_top < framing.height && framing.rendered_hud == framing.hud_top &&
+                framing.rendered_centre == framing.centre && framing.rendered_ratio == framing.ratio &&
+                (!framing.phase || framing.fitted);
+    camera_diag_present(!ready);
+    if (ready) { framing.held = 3; framing.presented = 1; return 0; }
+    ++framing.held;
+    VLOG("[touch] deployment-fit hold=%u/3 hud=%.1f rendered=%.1f fitted=%u",
+         framing.held, framing.hud_top, framing.rendered_hud, framing.fitted);
+    return 1;
 }
 
 /* Two fingers moved up together tilt the view toward the horizon, within the

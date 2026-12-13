@@ -104,7 +104,9 @@ class CoverageTests(unittest.TestCase):
         for edition in ("toe", "vanilla", "hof"):
             with self.subTest(edition=edition):
                 records = routes.algorithm_entries(edition)
-                self.assertEqual(len(records), {"toe": 289, "vanilla": 33, "hof": 34}[edition])
+                # Resource matrix/wait and both bulk terrain serializers add
+                # four selected bodies; structured terrain adds one in ToE/HoF.
+                self.assertEqual(len(records), {"toe": 295, "vanilla": 38, "hof": 40}[edition])
                 self.assertEqual(len({r["address"] for r in records}), len(records) - (edition == "toe"))
                 source = self.generated / "game" / (edition + "_catalog.c")
                 source.write_text("".join(lifted(address) for address in dict.fromkeys(r["address"] for r in records)))
@@ -168,6 +170,10 @@ class CoverageTests(unittest.TestCase):
         text += "static void first(void) { mode(); }\nstatic void second(void) { mode(); }\n"
         text += "void_dispatch_add(ADDR,first); void_dispatch_add(ENUM_ADDR,second);\n"
         text += "void_dispatch_add(ADDR, saved[0]); void_dispatch_add(old[i].va,old[i].fn);\n"
+        text += "static void imported(void) { work(); }\n"
+        text += 'uint32_t module = void_module_handle("kernel32.dll");\n'
+        text += "uint32_t direct = void_module_proc(module, name); void_dispatch_add(direct, imported);\n"
+        text += "uint32_t thunk = name ? void_module_proc(module, name) : 0; void_dispatch_add(thunk, imported);\n"
         self.assertEqual(fc.override_entries(text), [("first", "00400000"), ("second", "00400010")])
         self.host.write_text(text)
         plan = fc.CoveragePlan.create(self.generated, [self.source], [self.host], [], self.root / "overrides",
@@ -176,7 +182,9 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(count, 2)
         self.assertEqual(transformed.count("VOID_FUNCTION_COVERAGE_HIT("), 2)
         for invalid in (text.replace("ADDR,first", "UNKNOWN,first"), text + "void_dispatch_add(0x00400010u,first);",
-                        text + "void_dispatch_add(0x00400000u,unknown);"):
+                        text + "void_dispatch_add(0x00400000u,unknown);",
+                        text.replace("thunk = name ? void_module_proc(module, name) : 0", "thunk = unresolved"),
+                        text.replace('void_module_handle("kernel32.dll")', 'void_module_handle("zlib1.dll")')):
             with self.assertRaises(ValueError):
                 fc.override_entries(invalid)
 

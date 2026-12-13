@@ -103,7 +103,8 @@ static void h5q_reassert_game(int force)
     uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
     if (!force && now < next) return;
     next = now + 2000000ull;
-    sched_setaffinity(0, sizeof h5r_split_game, &h5r_split_game);
+    if (!sched_setaffinity(0, sizeof h5r_split_game, &h5r_split_game))
+        void_guest_affinity_changed();
 }
 /* Shared cores: a yield spin delays the worker. Separate cores: a short spin
  * catches a reply that is already running without a futex round trip. */
@@ -233,7 +234,8 @@ static int h5q_start(void)
         free(h5q_ring); h5q_ring = NULL;
         if (h5r_split_on) {
             h5r_split_on = 0;
-            sched_setaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask);
+            if (!sched_setaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask))
+                void_guest_affinity_changed();
         }
         return 0;
     }
@@ -263,6 +265,7 @@ static void h5q_stop(void)
     atomic_store(&h5q_quit, 1);
     h5q_wake(&h5q_sleeping, &h5q_to_worker);
     pthread_join(h5q_thread, NULL);
+    h5r_dxt_stop();
     h5q_affinity_reset();
     h5q_active = 0;
     free(h5q_ring); h5q_ring = NULL;
@@ -270,7 +273,8 @@ static void h5q_stop(void)
      * Give the game thread its creator mask back when the worker is gone. */
     if (h5r_split_on) {
         h5r_split_on = 0;
-        sched_setaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask);
+        if (!sched_setaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask))
+            void_guest_affinity_changed();
     }
 }
 
@@ -293,10 +297,10 @@ static EGLBoolean h5q_eglChooseConfig(EGLDisplay dpy, const EGLint *attrib_list,
 }
 
 typedef struct { EGLDisplay dpy; EGLConfig config; EGLContext share_context; const EGLint *attrib_list; EGLContext result; } h5q_args_eglCreateContext;
-static void h5q_run_eglCreateContext(void *data) { h5q_args_eglCreateContext *p = data; p->result = eglCreateContext(p->dpy, p->config, p->share_context, p->attrib_list); }
+static void h5q_run_eglCreateContext(void *data) { h5q_args_eglCreateContext *p = data; void_native_worker_affinity_begin(); p->result = eglCreateContext(p->dpy, p->config, p->share_context, p->attrib_list); void_native_worker_affinity_end(); }
 static EGLContext h5q_eglCreateContext(EGLDisplay dpy, EGLConfig config, EGLContext share_context, const EGLint *attrib_list)
 {
-    if (!h5q_active) { return eglCreateContext(dpy, config, share_context, attrib_list);  }
+    if (!h5q_active) { void_native_worker_affinity_begin(); EGLContext result = eglCreateContext(dpy, config, share_context, attrib_list); void_native_worker_affinity_end(); return result; }
     h5q_args_eglCreateContext *p = h5q_begin(h5q_run_eglCreateContext, sizeof *p);
     p->dpy = dpy;
     p->config = config;
@@ -390,10 +394,10 @@ static __eglMustCastToProperFunctionPointerType h5q_eglGetProcAddress(const char
 }
 
 typedef struct { EGLDisplay dpy; EGLint *major; EGLint *minor; EGLBoolean result; } h5q_args_eglInitialize;
-static void h5q_run_eglInitialize(void *data) { h5q_args_eglInitialize *p = data; p->result = eglInitialize(p->dpy, p->major, p->minor); }
+static void h5q_run_eglInitialize(void *data) { h5q_args_eglInitialize *p = data; void_native_worker_affinity_begin(); p->result = eglInitialize(p->dpy, p->major, p->minor); void_native_worker_affinity_end(); }
 static EGLBoolean h5q_eglInitialize(EGLDisplay dpy, EGLint *major, EGLint *minor)
 {
-    if (!h5q_active) { return eglInitialize(dpy, major, minor);  }
+    if (!h5q_active) { void_native_worker_affinity_begin(); EGLBoolean result = eglInitialize(dpy, major, minor); void_native_worker_affinity_end(); return result; }
     h5q_args_eglInitialize *p = h5q_begin(h5q_run_eglInitialize, sizeof *p);
     p->dpy = dpy;
     p->major = major;
@@ -632,11 +636,7 @@ static void h5q_glBufferData(GLenum target, GLsizeiptr size, const void *data, G
     p->size = size;
     p->data = data;
     p->usage = usage;
-#ifndef HOMM5_LEGACY_UI
     h5q_end(p, data != NULL);
-#else
-    h5q_end(p, 1);
-#endif
 }
 
 typedef struct { GLenum target; GLintptr offset; GLsizeiptr size; const void *data;  } h5q_args_glBufferSubData;
@@ -1141,9 +1141,7 @@ static void h5q_run_glGenBuffers(void *data) { h5q_args_glGenBuffers *p = data; 
 static void h5q_glGenBuffers(GLsizei n, GLuint *buffers)
 {
     if (!h5q_active) { glGenBuffers(n, buffers); return; }
-#ifndef HOMM5_LEGACY_UI
     if (h5q_pool_take(H5Q_POOL_BUFFER, n, buffers)) return;
-#endif
     h5q_args_glGenBuffers *p = h5q_begin(h5q_run_glGenBuffers, sizeof *p);
     p->n = n;
     p->buffers = buffers;
@@ -1155,9 +1153,7 @@ static void h5q_run_glGenFramebuffers(void *data) { h5q_args_glGenFramebuffers *
 static void h5q_glGenFramebuffers(GLsizei n, GLuint *framebuffers)
 {
     if (!h5q_active) { glGenFramebuffers(n, framebuffers); return; }
-#ifndef HOMM5_LEGACY_UI
     if (h5q_pool_take(H5Q_POOL_FRAMEBUFFER, n, framebuffers)) return;
-#endif
     h5q_args_glGenFramebuffers *p = h5q_begin(h5q_run_glGenFramebuffers, sizeof *p);
     p->n = n;
     p->framebuffers = framebuffers;
@@ -1169,9 +1165,7 @@ static void h5q_run_glGenQueries(void *data) { h5q_args_glGenQueries *p = data; 
 static void h5q_glGenQueries(GLsizei n, GLuint *ids)
 {
     if (!h5q_active) { glGenQueries(n, ids); return; }
-#ifndef HOMM5_LEGACY_UI
     if (h5q_pool_take(H5Q_POOL_QUERY, n, ids)) return;
-#endif
     h5q_args_glGenQueries *p = h5q_begin(h5q_run_glGenQueries, sizeof *p);
     p->n = n;
     p->ids = ids;
@@ -1183,9 +1177,7 @@ static void h5q_run_glGenRenderbuffers(void *data) { h5q_args_glGenRenderbuffers
 static void h5q_glGenRenderbuffers(GLsizei n, GLuint *renderbuffers)
 {
     if (!h5q_active) { glGenRenderbuffers(n, renderbuffers); return; }
-#ifndef HOMM5_LEGACY_UI
     if (h5q_pool_take(H5Q_POOL_RENDERBUFFER, n, renderbuffers)) return;
-#endif
     h5q_args_glGenRenderbuffers *p = h5q_begin(h5q_run_glGenRenderbuffers, sizeof *p);
     p->n = n;
     p->renderbuffers = renderbuffers;
@@ -1197,9 +1189,7 @@ static void h5q_run_glGenSamplers(void *data) { h5q_args_glGenSamplers *p = data
 static void h5q_glGenSamplers(GLsizei count, GLuint *samplers)
 {
     if (!h5q_active) { glGenSamplers(count, samplers); return; }
-#ifndef HOMM5_LEGACY_UI
     if (h5q_pool_take(H5Q_POOL_SAMPLER, count, samplers)) return;
-#endif
     h5q_args_glGenSamplers *p = h5q_begin(h5q_run_glGenSamplers, sizeof *p);
     p->count = count;
     p->samplers = samplers;
@@ -1211,9 +1201,7 @@ static void h5q_run_glGenTextures(void *data) { h5q_args_glGenTextures *p = data
 static void h5q_glGenTextures(GLsizei n, GLuint *textures)
 {
     if (!h5q_active) { glGenTextures(n, textures); return; }
-#ifndef HOMM5_LEGACY_UI
     if (h5q_pool_take(H5Q_POOL_TEXTURE, n, textures)) return;
-#endif
     h5q_args_glGenTextures *p = h5q_begin(h5q_run_glGenTextures, sizeof *p);
     p->n = n;
     p->textures = textures;
@@ -1225,9 +1213,7 @@ static void h5q_run_glGenVertexArrays(void *data) { h5q_args_glGenVertexArrays *
 static void h5q_glGenVertexArrays(GLsizei n, GLuint *arrays)
 {
     if (!h5q_active) { glGenVertexArrays(n, arrays); return; }
-#ifndef HOMM5_LEGACY_UI
     if (h5q_pool_take(H5Q_POOL_VAO, n, arrays)) return;
-#endif
     h5q_args_glGenVertexArrays *p = h5q_begin(h5q_run_glGenVertexArrays, sizeof *p);
     p->n = n;
     p->arrays = arrays;
@@ -1785,11 +1771,7 @@ static void h5q_buffer_storage(h5r_buffer_storage_fn fn, GLenum target, GLsizeip
     p->size = size;
     p->data = data;
     p->flags = flags;
-#ifndef HOMM5_LEGACY_UI
     h5q_end(p, data != NULL);
-#else
-    h5q_end(p, 1);
-#endif
 }
 
 typedef struct { h5r_fb_tex_ms_fn fn; GLenum target; GLenum attachment; GLenum textarget; GLuint texture; GLint level; GLsizei samples;  } h5q_args_h5q_fb_tex_ms;
@@ -1878,6 +1860,7 @@ typedef struct h5q_dxt {
     GLint level, x, y;
     uint32_t w, h, row;
     int conv, etc2;
+    h5r_dxt_job *decode;
     const uint8_t *borrowed;       /* oversize only: synchronous reply protects lifetime */
 } h5q_dxt;
 static void h5q_run_dxt(void *data)
@@ -1888,7 +1871,8 @@ static void h5q_run_dxt(void *data)
     f.conv = p->conv; f.gl_bits = 32;
     void *rgba = NULL;
     size_t bytes = 0;
-    const void *pixels = d3d_format_convert(&f, blocks, p->w, p->h, p->row, &rgba, &bytes, 0);
+    const void *pixels = p->decode ? h5r_dxt_wait(p->decode) :
+        d3d_format_convert(&f, blocks, p->w, p->h, p->row, &rgba, &bytes, 0);
     uint8_t *encoded = NULL;
     if (!pixels) goto failed;
     if (p->etc2) {
@@ -1901,6 +1885,7 @@ static void h5q_run_dxt(void *data)
     }
     free(encoded);
     free(rgba);
+    if (p->decode) h5r_dxt_release(p->decode);
     GLenum e = glGetError();
     static unsigned logged;
     if (e && logged++ < 24) void_log("[h5r-gl] GL error %04X uploading queued DXT level %d", e, p->level);
@@ -1908,6 +1893,7 @@ static void h5q_run_dxt(void *data)
 failed:
     free(encoded);
     free(rgba);
+    if (p->decode) h5r_dxt_release(p->decode);
     void_log("[h5r-gl] queued DXT conversion failed (%ux%u level %d)", p->w, p->h, p->level);
 }
 static int h5q_upload_dxt(GLenum target, GLint level, GLint x, GLint y, uint32_t w, uint32_t h,
@@ -1919,12 +1905,20 @@ static int h5q_upload_dxt(GLenum target, GLint level, GLint x, GLint y, uint32_t
     uint64_t bytes = (uint64_t)row * rows;
     /* A record larger than the ring borrows the caller's blocks until its reply.
      * Decode still runs on the worker. Include source padding in its pitch then. */
-    int reply = bytes > H5Q_BYTES - 1024u;
-    h5q_dxt *p = h5q_begin(h5q_run_dxt, sizeof *p + (reply ? 0 : (size_t)bytes));
-    *p = (h5q_dxt){target,internal,level,x,y,w,h,reply ? pitch : row,conv,etc2,reply ? data : NULL};
-    for (uint32_t r = 0; !reply && r < rows; ++r)
+    h5r_dxt_job *decode = h5r_dxt_submit(conv,data,w,h,pitch,&h5q_creator_mask);
+    int reply = !decode && bytes > H5Q_BYTES - 1024u;
+    h5q_dxt *p = h5q_begin(h5q_run_dxt, sizeof *p + (reply || decode ? 0 : (size_t)bytes));
+    *p = (h5q_dxt){target,internal,level,x,y,w,h,reply ? pitch : row,conv,etc2,decode,reply ? data : NULL};
+    for (uint32_t r = 0; !reply && !decode && r < rows; ++r)
         memcpy((uint8_t *)(p + 1) + (size_t)r * row, data + (size_t)r * pitch, row);
     h5q_end(p, reply);
+    static uint64_t dxt_uploads,dxt_async,dxt_borrowed;
+    ++dxt_uploads;dxt_async+=decode!=NULL;dxt_borrowed+=reply!=0;
+    if(void_verbose && (dxt_uploads<=4 || !(dxt_uploads&(dxt_uploads-1))))
+        void_log("[dxt-queue] dxt_uploads %llu dxt_async %llu dxt_borrowed replies %llu ring bytes %llu size %ux%u",
+            (unsigned long long)dxt_uploads,(unsigned long long)dxt_async,
+            (unsigned long long)dxt_borrowed,(unsigned long long)(h5q_written-atomic_load_explicit(&h5q_tail,memory_order_acquire)),w,h);
+    if (decode) h5q_publish(); /* start GL consumption while later textures decode */
     return 1;
 }
 

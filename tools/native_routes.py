@@ -33,7 +33,7 @@ ROUTE_GROUPS = {
                    "entries":{"toe":"sub_00BF5F30","vanilla":"sub_00A92870","hof":"sub_00B8D900"}, "contextual":[]},
     "curve_scalar": {"source":"curves_native.c", "router":"void_curve_native_scalar_dispatch", "algorithm":"void_curve_native_scalar",
                      "entries":{"toe":"sub_00BF60E0","vanilla":"sub_00A92A20","hof":"sub_00B8DAB0"}, "contextual":[]},
-    "skin_math_one": {"source":"skin_math_native.c", "router":"void_skin_math_one_dispatch", "algorithm":"void_skin_math_one",
+    "skin_math_one": {"source":"skin_math_native.c", "router":"void_resource_skin_one", "algorithm":"void_skin_math_one",
                       "entries":{"toe":"sub_00C68210","vanilla":"sub_008C52B0","hof":"sub_00A45B90"}, "contextual":[]},
     "skin_math_two": {"source":"skin_math_native.c", "router":"void_skin_math_two_dispatch", "algorithm":"void_skin_math_two",
                       "entries":{"toe":"sub_00C682D0","vanilla":"sub_008C5370","hof":"sub_00A45C50"}, "contextual":[]},
@@ -129,6 +129,18 @@ LEAF_ENTRIES = (
 # The radix sort's bucket pass (radix_native.c): its seven direct calls (0x008805C0, 0x00C6A8B0); the legacy
 # entries are the same machine code (tests/test_legacy_native_render.py, 2026-11-22).
 LATE_ROUTES = {
+    "terrain_byte_crc": ({"toe":"004FAC50","vanilla":"004AED80","hof":"004E24A0"},
+                         "void_terrain_byte_crc_dispatch","void_terrain_byte_crc","zlib_terrain_bulk_native.c"),
+    "terrain_word_crc": ({"toe":"004FACF0","vanilla":"00411CB0","hof":"004E2540"},
+                         "void_terrain_word_crc_dispatch","void_terrain_word_crc","zlib_terrain_bulk_native.c"),
+    "resource_matrix": ({"toe": "00C67E00", "vanilla": "008C4EA0", "hof": "00A45780"},
+                        "void_resource_matrix_dispatch", "void_resource_matrix", "zlib_resource_native.c"),
+    "resource_wait": ({"toe": "00B73DB0", "vanilla": "009354B0", "hof": "00480D40"},
+                      "void_resource_wait_dispatch", "void_resource_wait", "zlib_resource_native.c"),
+    "resource_geometry_wait": ({"toe": "00C68F50", "vanilla": "008C5FF0", "hof": "00A468D0"},
+                              "void_resource_geometry_wait_dispatch", "void_resource_geometry_wait", "zlib_resource_native.c"),
+    "terrain_crc": ({"toe": "004FAD90", "hof": "004E25E0"},
+                    "void_terrain_crc_dispatch", "void_terrain_crc", "zlib_terrain_native.c"),
     "radix_pass": ({"toe": "008800B0", "vanilla": "008C7930", "hof": "008613A0"},
                    "void_radix_pass_dispatch", "void_radix_pass", "radix_native.c"),
     "mod_texture": ({"toe": "0047BC70", "vanilla": "004CE330", "hof": "00C01B30"},

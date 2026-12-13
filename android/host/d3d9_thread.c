@@ -322,7 +322,10 @@ void d3d_rt_start(void)
     threaded = switched_on();
     if (!threaded) { void_log("[rt] render thread off: GL calls run inline"); return; }
     if (posix_memalign((void **)&ring, 64, RING_BYTES) != 0) ring = NULL;
-    if (!ring || pthread_create(&render_thread, NULL, render_main, NULL) != 0) {
+    void_native_worker_offload_begin();
+    int create_result = ring ? pthread_create(&render_thread, NULL, render_main, NULL) : -1;
+    void_native_worker_affinity_end();
+    if (!ring || create_result != 0) {
         void_log("[rt] no render thread: GL calls run inline");
         free(ring);
         ring = NULL;

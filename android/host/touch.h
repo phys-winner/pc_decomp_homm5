@@ -47,6 +47,10 @@ void void_touch_set_scale(float scale);
 /* Physical game view and cutout bounds; applied to hero UI only, after letterbox conversion. */
 void void_touch_safe_area(int width, int height, int left, int top, int right, int bottom);
 void void_touch_scale_pump(void);
+/* Drops at most three presents per UI screen/modal transition above 100%. */
+int void_touch_scale_unfitted(void);
+int void_touch_present_hold(void);
+int void_touch_combat_unfitted(void);
 int void_touch_ui_pan(uint32_t screen, float dx, float dy);
 void void_touch_set_render_scale(float scale);
 void void_touch_render_pump(void);

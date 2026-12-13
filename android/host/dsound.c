@@ -383,7 +383,10 @@ static void start_mixer(void)
 {
     if (mixer_running) return;
     mixer_running = 1;
-    if (!pthread_create(&mixer_thread, NULL, mixer_main, NULL)) pthread_setname_np(mixer_thread, "dsound mixer");
+    void_native_worker_affinity_begin();
+    int create_result = pthread_create(&mixer_thread, NULL, mixer_main, NULL);
+    void_native_worker_affinity_end();
+    if (!create_result) pthread_setname_np(mixer_thread, "dsound mixer");
 }
 
 /* ------------------------------------------------------------- buffers */

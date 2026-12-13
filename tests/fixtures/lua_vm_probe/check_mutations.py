@@ -9,9 +9,19 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 MUTATIONS = {
-    "add_to_sub": ("fp_pc(yv + xv)", "fp_pc(yv - xv)"),
+    "add_to_sub": ("    if (op == 23) _st[0] += _st[1];", "    if (op == 23) _st[0] -= _st[1];"),
     "unordered_is_greater": ("if (cmp == 2) return 0x4500u;", "if (cmp == 2) return 0u;"),
-    "drop_add_precision": ("fp_pc(yv + xv)", "(yv + xv)"),
+    "drop_add_precision": (
+        "    if (op == 23) _st[0] += _st[1];\n"
+        "    else if (op == 25) _st[0] -= _st[1];\n"
+        "    else if (op == 26) _st[0] *= _st[1];\n"
+        "    else _st[0] /= _st[1];\n"
+        "    _st[0] = fp_pc(_st[0]);",
+        "    if (op == 23) _st[0] += _st[1];\n"
+        "    else if (op == 25) _st[0] -= _st[1];\n"
+        "    else if (op == 26) _st[0] *= _st[1];\n"
+        "    else _st[0] /= _st[1];\n"
+        "    _st[0] = _st[0];"),
     "drop_settable_pop": ("wr32(g_ebx, rd32(g_ebx) - ((instr >> 6) & MULT_RET));", ""),
 }
 

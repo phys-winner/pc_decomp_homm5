@@ -95,7 +95,7 @@ class PauseDimmingTests(unittest.TestCase):
                 self.assertIn(seam.encode(), patched)
                 self.assertIn("0x"+site, body)
                 builder_body = next(function(p.read_text(), "void sub_"+builder+"(") for p in files if "void sub_"+builder+"(void) {" in p.read_text())
-                self.assertIn("fp_to_int(fp_pop())", builder_body)
+                self.assertIn("lift32_fist_status(", builder_body)
                 self.assertIn("fistp dword ptr", builder_body)
 
 if __name__ == "__main__":

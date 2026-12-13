@@ -40,6 +40,8 @@ recomp_func_t void_resolve(uint32_t va){
     recomp_func_t f=recomp_lookup(va);if(!f)f=recomp_lookup_import(va);assert(f);return f;
 }
 void void_lift_trap(uint32_t va,const char *why){fprintf(stderr,"unexpected trap %08X %s\n",va,why);ExitProcess(3);}
+uint16_t g_fpu_sw, g_fpu_tw = 0xffff; unsigned g_fpu_top_bias;
+int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc) { (void)memory; (void)bytes; (void)write; (void)pc; return 1; }
 /* ACTUAL_TLS */
 /* ACTUAL_CPUID */
 
@@ -287,6 +289,8 @@ def actual_resolver_probe(host):
 def run_probe(negative=False,thin=False,window=False):
     out=ROOT/'build/tests'/(('windows_runtime_thinlto' if thin else 'windows_runtime_bad_shadow' if negative else 'windows_runtime')+('_window' if window else ''))
     runtime=out/'runtime';receipt=prepare.prepare(runtime)
+    from test_static_tls import ensure_instruction_math
+    ensure_instruction_math(runtime)
     host=(ROOT/'native/windows_host.c').read_text(encoding='utf8')
     harness,resolver=actual_resolver_probe(host)
     (out/'resolver.c').write_text(resolver,encoding='utf8')

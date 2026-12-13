@@ -18,13 +18,24 @@ PROBE = r'''
 #include <string.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 static unsigned char memory[0x1100000];
 #define GPTR(a) (memory+(uint32_t)(a))
 #define MEM32(a) (*(uint32_t*)GPTR(a))
+#define MEM8(a) (*(uint8_t*)GPTR(a))
 #define MEMF(a) (*(float*)GPTR(a))
+#define VLOG(...) ((void)0)
 typedef void (*void_fn)(void);
 typedef struct {unsigned value;} void_regs;
 static unsigned registers=123,refreshes,draws,drawing_layer;
+static unsigned preparing_layer,canvas_epoch=1,resource_layout_epoch;
+static uint32_t g_esp;
+static int scale_percent=200;
+typedef struct {uint32_t root,type;unsigned prepared_epoch;int ready;struct{uint32_t window;}modal;} scale_layer;
+static void scale_scenario_title(uint32_t w){(void)w;assert(0);}
+static int scale_draw_live(const scale_layer*l,uint32_t w){(void)l;(void)w;return 1;}
+static int scale_layer_live(const scale_layer*l){(void)l;return 1;}
+static int scale_prepare_layer(const scale_layer*l){(void)l;return 1;}
 static const char *bar_name="resource-bar";
 static int void_vm_readable(uint32_t a,uint32_t n){return a>=256&&(uint64_t)a+n<=sizeof memory;}
 static uint32_t scale_read32(uint32_t a){return void_vm_readable(a,4)?MEM32(a):0;}
@@ -46,7 +57,7 @@ static void draw(void){
 }
 static void frame(float width,float height,unsigned wanted){
  unsigned before=refreshes;MEMF(VX)=1700;MEMF(VY)=768;
- scale_draw_in_canvas(draw,width,height,0x100F8);
+ scale_draw_in_canvas(draw,width,height,0x10000,NULL,NULL);
  assert(refreshes==before+wanted&&MEMF(VX)==1700&&MEMF(VY)==768);
  assert(registers==123&&!drawing_layer);
 }
@@ -94,7 +105,8 @@ class ResourceTextScaleTest(unittest.TestCase):
                 definitions = "\n".join("#define " + key + " 0x" + mapping.get(value, value) + "u" for key, value in constants.items())
                 # Slice past the draw helper's forward declaration.
                 resource_source = source[source.index("/* Resource counts are refreshed"):]
-                code = (function(source, "static int scale_has_text(") + "\n" +
+                cache = source[source.index("/* Resource-target discovery cache."):source.index("/* Resource counts are refreshed")]
+                code = (cache + function(source, "static int scale_has_text(") + "\n" +
                         function(resource_source, "static void scale_resource_text(") + "\n" +
                         function(source, "static void scale_draw_in_canvas("))
                 compile_probe("resource-text-" + edition, definitions + "\n" + PROBE.replace("/* ACTUAL */", code), {})
@@ -108,9 +120,11 @@ STATIC_PROBE = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 static unsigned char memory[0x1200000];
 #define GPTR(a) (memory+(uint32_t)(a))
 #define MEM32(a) (*(uint32_t*)GPTR(a))
+#define MEM8(a) (*(uint8_t*)GPTR(a))
 #define MEMF(a) (*(float*)GPTR(a))
 #define VLOG(...) ((void)0)
 typedef void (*void_fn)(void);
@@ -119,7 +133,7 @@ static int locked;
 static void pthread_mutex_lock(pthread_mutex_t *p){(void)p;assert(!locked);locked=1;}
 static void pthread_mutex_unlock(pthread_mutex_t *p){(void)p;assert(locked);locked=0;}
 static pthread_mutex_t scale_lock;
-static int scale_percent=100;
+static int scale_percent=200;
 static struct { int width, height, edge[4]; } safe_pending, safe_current;
 static float safe_active[4];
 static uint32_t safe_root;
@@ -133,9 +147,21 @@ typedef struct {
     float width, height;
     int requested, percent;
     struct { uint32_t widget, window, placement; float width, height, x, y; } modal;
+    unsigned prepared_epoch,text_epoch,modal_text_epoch,drawn,draw_order;
+    uint32_t fitted_modal;
+    int ready,fitted_requested,cap;
 } scale_layer;
 static scale_layer layers[64];
 static unsigned resource_check_pump, drawing_layer;
+static unsigned canvas_epoch=1,resource_layout_epoch,layer_frame,layer_draw_order;
+static struct{uint32_t type;int requested,percent;float base_w,base_h;}fit_memory[16];
+static void fit_memory_io(int save){(void)save;}
+static void scale_observe_canvas(uint32_t s,uint32_t r,uint32_t m,int p){(void)s;(void)r;(void)m;(void)p;}
+static uint32_t scale_modal_widget(uint32_t r){(void)r;return 0;}
+static int scale_layer_fitted(scale_layer*l,int p){(void)l;(void)p;return 1;}
+static int scale_layer_live(const scale_layer*l){(void)l;return 0;}
+static void void_touch_adventure_frame(uint32_t s,float h,float t,float b){(void)s;(void)h;(void)t;(void)b;}
+static int loading_percent(int requested,float w,float h){(void)w;(void)h;return requested;}
 static void_fn original_list_layout;
 static int (*void_android_display_size)(int *, int *);
 static unsigned refreshes;
@@ -189,6 +215,8 @@ int main(void){
  MEM32(0x11000)=0x60000;MEM32(0x60004)=MAP_ABE980;
  MEM32(0x11104)=0x30000;
  MEMF(0x11118)=1.f;MEMF(0x1111C)=1.f;
+ /* Retained screen fitted to 100%, with the user's 200% request still active. */
+ fit.screen=0x22000;fit.requested=200;fit.percent=100;
  pumps(7);assert(refreshes==0);
  pumps(1);assert(refreshes==1);
  pumps(16);assert(refreshes==1);
@@ -204,6 +232,7 @@ int main(void){
 
 class StaticTextScreenChangeTest(unittest.TestCase):
     def test_static_text_once_per_screen_type_all_editions(self):
+        from test_touch_scale import NATIVE_COMBAT_STUB
         for edition in ("toe", "vanilla", "hof"):
             with self.subTest(edition=edition):
                 path = ROOT / "android/host/touch_scale.c"
@@ -218,7 +247,9 @@ class StaticTextScreenChangeTest(unittest.TestCase):
                     "MAP_66A4D0": "0066A4D0",
                 }
                 definitions = "\n".join("#define " + key + " 0x" + mapping.get(value, value) + "u" for key, value in constants.items())
-                code = (function(source, "static int scale_has_text(") +
+                cache = source[source.index("/* Resource-target discovery cache."):source.index("/* Resource counts are refreshed")]
+                code = (NATIVE_COMBAT_STUB + function(source, "static uint32_t scale_root(") +
+                        cache + function(source, "static int scale_has_text(") +
                         function(source, "static void scale_resource_text(uint32_t window, unsigned depth, unsigned *remaining, int inside)\n") +
                         function(source, "static int scale_pump(") +
                         function(source, "void void_touch_scale_pump("))

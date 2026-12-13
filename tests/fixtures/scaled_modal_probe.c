@@ -26,6 +26,9 @@ static void void_touch_adventure_frame(uint32_t s,float h,float t,float b){
 }
 /* ACTUAL */
 int main(void){
+    /* Centred titles reserve 12 native pixels above and below their panel. */
+    const int join_scale=(int)(76800.0f/(465+24));
+    const int levelup_scale=(int)(76800.0f/(630+24));
     /* The original CWindow placement getter and IScreen layout slots. */
     static const unsigned char getter[]={0x8B,0x81,0x40,0x01,0,0,0xC3};
     memcpy(GPTR(0x7000),getter,sizeof getter);
@@ -41,19 +44,19 @@ int main(void){
     MEMF(0x40A4)=526;MEMF(0x40A8)=465;
     MEM32(0x4094)=MEM32(0x409C)=1;
     MEMF(0x3064)=168;MEMF(0x3068)=0;
-    fit.screen=0x9000;MEM32(0x9000+MODAL_HEAD)=0xA000;MEM32(0xA000)=0xA004;
-    assert(scale_fits(0x1000,0,862,384,1724,768,200)==165);
+    fit.screen=0x9000;viewport.screen=fit.screen;MEM32(fit.screen)=ADVENTURE_SCREEN;MEM32(0x9000+MODAL_HEAD)=0xA000;MEM32(0xA000)=0xA004;
+    assert(scale_fits(0x1000,0,862,384,1724,768,200)==join_scale);
     for(int i=0;i<120;++i)
-        assert(scale_fits(0x1000,0,172400.0f/165,76800.0f/165,1724,768,200)==165);
+        assert(scale_fits(0x1000,0,172400.0f/join_scale,76800.0f/join_scale,1724,768,200)==join_scale);
     MEM32(0xA000)=0xA000;
     /* Closing a modal hides its window; self-positioned adventure dialogs still need fitting (every edition). */
-    assert(scale_fits(0x1000,0,172400.0f/165,76800.0f/165,1724,768,200)==165);
+    assert(scale_fits(0x1000,0,172400.0f/join_scale,76800.0f/join_scale,1724,768,200)==join_scale);
     MEMF(0x40A8)=630;
-    assert(scale_fits(0x1000,0,172400.0f/125,76800.0f/125,1724,768,125)==121);
+    assert(scale_fits(0x1000,0,172400.0f/125,76800.0f/125,1724,768,125)==levelup_scale);
     for(int i=0;i<120;++i)
-        assert(scale_fits(0x1000,0,172400.0f/121,76800.0f/121,1724,768,125)==121);
+        assert(scale_fits(0x1000,0,172400.0f/levelup_scale,76800.0f/levelup_scale,1724,768,125)==levelup_scale);
     /* Level-up's own code retains y=69 even after the root adopts the new viewport. */
-    float view_h=76800.0f/121;
+    float view_h=76800.0f/levelup_scale;
     float shifted_y=69+scale_anchor_shift(0,69,630,0,view_h,view_h);
     assert(shifted_y>=0&&shifted_y+630<=view_h+.5f);
     assert(scale_anchor_shift(2,view_h-20,36,0,view_h,view_h)==0);
@@ -103,6 +106,6 @@ int main(void){
             }
     MEM8(0xC070)=0;
     assert(scale_fits(0x1000,0,862,384,1724,768,200)==200);
-    puts("PASS actual edition modal fit: stable 165 across 120 frames, native modal-head layout, close restores 200, profile visible and HUD overdraw retained");
+    puts("PASS actual edition modal fit: stable title-padded 157 across 120 frames, native modal-head layout, close restores 200, profile visible and HUD overdraw retained");
     return 0;
 }

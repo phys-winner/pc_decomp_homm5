@@ -134,11 +134,26 @@ class NativeModeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
         self.assertIn("EARLY PUBLICATION", result.stderr)
 
-    def test_all_current_groups_use_real_shared_initializer(self):
+    def test_current_groups_use_shared_initializer_or_crc_admission(self):
         sys.path.insert(0, str(ROOT / "tools"))
         from native_routes import NATIVE_SOURCES
+        # These CRC serializers are admitted by stream identity and range/
+        # alias proofs, rather than a user-selectable math-kernel mode.
+        crc_admission = {
+            "zlib_terrain_native.c": ("if (!terrain_crc_try()) TERRAIN_ORIGINAL();",),
+            "zlib_terrain_bulk_native.c": ("if(!terrain_bulk_try(1))BULK_BYTE();",
+                                           "if(!terrain_bulk_try(4))BULK_WORD();"),
+        }
+        self.assertTrue(crc_admission.keys() <= NATIVE_SOURCES)
         for name in NATIVE_SOURCES:
             text = (ROOT / "android/host" / name).read_text()
+            if name in crc_admission:
+                self.assertIn('#include "zlib_adler_native.h"', text, name)
+                self.assertIn("MEM32(stream)", text, name)
+                self.assertIn("CRC_VTABLE", text, name)
+                for fallback in crc_admission[name]:
+                    self.assertIn(fallback, text, name)
+                continue
             self.assertIn('#include "native_mode.h"', text, name)
             self.assertEqual(text.count("void_native_mode_get("), 1, name)
             self.assertEqual(text.count("VOID_NATIVE_MODE_CACHE_INIT"), 1, name)

@@ -189,8 +189,11 @@ def digest(text):
 CALL_P = re.compile(r"^(\s*)RECOMP_CALL_P\(sub_([0-9A-F]{8}), (0x[0-9A-F]+)u, (0x[0-9A-F]+)u, (\d), 0x[0-9A-F]+u\);(.*)$")
 EXIT_RETURN = re.compile(r"\{ RECOMP_EXIT_P\((0x[0-9A-F]+)u\); return; \}")
 TRAILING_EXIT = re.compile(r"^\s*RECOMP_EXIT_P\((0x[0-9A-F]+)u\);\s*$")
-FORBIDDEN = ("RECOMP_ICALL", "RECOMP_TAIL", "RECOMP_ITAIL", "RECOMP_CALL(", "_ljump", "fp_set_cw", "fp_push(",
-             "fp_pop(", "X87_GPUSH", "X87_GPOP", "RECOMP_REGS_OUT", "RECOMP_REGS_IN", "RECOMP_PUBLISH",
+# fp_push( of a memory or register operand, fp_pop() and lift32_* are the
+# replayed window form. They are the production statements and are copied
+# through. A call, a control transfer or an x87-local boundary is not.
+FORBIDDEN = ("RECOMP_ICALL", "RECOMP_TAIL", "RECOMP_ITAIL", "RECOMP_CALL(", "_ljump", "fp_set_cw",
+             "X87_GPUSH", "X87_GPOP", "RECOMP_REGS_OUT", "RECOMP_REGS_IN", "RECOMP_PUBLISH",
              "RECOMP_RELOAD", "RECOMP_FLAGS_OUT", "_xmm", "l_backedges", "RECOMP_EH")
 
 
@@ -226,20 +229,23 @@ def convert_leaf(address, body, known):
         line = re.sub(r"X87_CHECK_EXIT\([^;]*\);\s*", "", line)
         line = EXIT_RETURN.sub(lambda m: f"{{ PL_EXIT({m.group(1)}u); return; }}", line)
         line = line.replace("RECOMP_BACKEDGE();", "pn_edge_l(pl_r->be, l_esp);")
-        if "memcpy(_h5_fp.st, g_st, sizeof _h5_fp.st);" in line:
+        # A canonical spill copies the private cache onto the live window before
+        # the op. The cache has to enter as that window, and the commit has to
+        # write it back: zeroing the cache makes the first spill empty g_fp_top.
+        canonical = "H5_LF_CANONICAL" in body
+        if not canonical and "H5_LF_CANONICAL" not in line and stripped == "memcpy(_h5_fp.st, g_st, sizeof _h5_fp.st);":
             line = line.replace("memcpy(_h5_fp.st, g_st, sizeof _h5_fp.st);", "memset(_h5_fp.st, 0, sizeof _h5_fp.st);")
-        elif "memcpy(_h5_fp.i64, g_st_i64, sizeof _h5_fp.i64);" in line:
+        elif not canonical and "H5_LF_CANONICAL" not in line and stripped == "memcpy(_h5_fp.i64, g_st_i64, sizeof _h5_fp.i64);":
             line = line.replace("memcpy(_h5_fp.i64, g_st_i64, sizeof _h5_fp.i64);", "memset(_h5_fp.i64, 0, sizeof _h5_fp.i64);")
-        elif "_h5_fp.top = g_fp_top;" in line:
-            line = line.replace("_h5_fp.top = g_fp_top;", "_h5_fp.top = 0;")
-        elif stripped in ("memcpy(g_st, _h5_fp.st, sizeof _h5_fp.st);", "memcpy(g_st_i64, _h5_fp.i64, sizeof _h5_fp.i64);",
-                          "g_fp_top = _h5_fp.top;"):
+        # 2026-12-14: the private top stays the machine depth. The cache helpers
+        # index g_fpu_tw by (g_fpu_top_bias - top); a private top of 0 tags the
+        # wrong physical register and the tag word drifts (gen82 fprem trap).
+        elif not canonical and stripped in ("memcpy(g_st, _h5_fp.st, sizeof _h5_fp.st);",
+                                            "memcpy(g_st_i64, _h5_fp.i64, sizeof _h5_fp.i64);"):
             continue
         for word in FORBIDDEN:
             if word in line:
                 raise SystemExit(f"particle_native_gen: sub_{address} has {word}: {line.strip()}")
-        if re.search(r"\bg_st\b|\bg_st_i64\b|\bg_fp_top\b|\b_st\[|\b_fp_top\b", line):
-            raise SystemExit(f"particle_native_gen: sub_{address} still touches the x87 window: {line.strip()}")
         out.append(line.rstrip())
     while out and not out[-1].strip():
         out.pop()
@@ -294,6 +300,17 @@ FLOAT_LOAD = re.compile(r"\*\(float\*\)(?:ADDR|&MEM32)\(" + SLOT_ADDR + r"\)")
 DWORD_LOAD = re.compile(r"(?<![&*\w])MEM32\(" + SLOT_ADDR + r"\)")
 PUSH = re.compile(r"^\s*PUSH32\(esp, (e[a-ds][xip]|e[sd]i|ebp)\);")
 ANY_WRITE = re.compile(r"\b(?:MEM(?:8|16|32|64)|ADDR)\([^;]*\)\s*=[^=]|\besp\s*[-+]?=[^=]|PUSH|POP|\bmem(?:cpy|set|move)\((?!_h5_fp\b)")
+COMMENT = re.compile(r"/\*.*?\*/")
+# H5_LF_CANONICAL moves the private cache to the window and back. Those copies
+# are not guest stores; the helper between them is the replayed statement.
+CANON_SPILL = re.compile(
+    r"memcpy\(g_st, _h5_fp\.st, sizeof _h5_fp\.st\);\s*"
+    r"|memcpy\(g_st_i64, _h5_fp\.i64, sizeof _h5_fp\.i64\);\s*"
+    r"|g_fp_top = _h5_fp\.top;\s*"
+    r"|memcpy\(_h5_fp\.st, g_st, sizeof _h5_fp\.st\);\s*"
+    r"|memcpy\(_h5_fp\.i64, g_st_i64, sizeof _h5_fp\.i64\);\s*"
+    r"|_h5_fp\.top = g_fp_top;\s*")
+FIST_SLOT = re.compile(r"lift32_write\(ADDR\(" + SLOT_ADDR + r"\)")
 
 
 def forward_slots(lines):
@@ -310,7 +327,10 @@ def forward_slots(lines):
 
     out = []
     for line in lines:
-        code = line.split("/*", 1)[0]
+        # The canonical marker is a comment at the start of the line. Scanning
+        # only the prefix before the first comment hid every store and load.
+        scan = COMMENT.sub("", line)
+        code = scan
 
         def load_f(m):
             entry = known.get(slot(m))
@@ -343,7 +363,13 @@ def forward_slots(lines):
             forget(at)
             known[at] = ("f", name)
             where = "esp" + (f" + {offset}" if offset else "")
-            out.append(line.replace(store_f.group(0), f"const float {name} = {value}; *(float*)ADDR({where}) = {name};"))
+            # The store may sit inside an H5_LF_CANONICAL brace. A const
+            # declared there is invisible to the later fld of the same slot.
+            out.append(f"    float {name};")
+            replaced = line.replace(store_f.group(0), f"{name} = {value}; *(float*)ADDR({where}) = {name};")
+            if replaced == line:
+                raise SystemExit("particle_native_gen: float store text not found in the original line")
+            out.append(replaced)
             continue
         if store_d:
             indent, offset, value, comment = store_d.groups()
@@ -354,11 +380,16 @@ def forward_slots(lines):
             forget(at)
             known[at] = ("d", name)
             where = "esp" + (f" + {offset}" if offset else "")
-            out.append(f"{indent}const uint32_t {name} = {value}; MEM32({where}) = {name};{comment or ''}")
+            out.append(f"    uint32_t {name};")
+            out.append(f"{indent}{name} = {value}; MEM32({where}) = {name};{comment or ''}")
             continue
-        if ANY_WRITE.search(code):
+        for fist in FIST_SLOT.finditer(scan):
+            forget(slot(fist))
+        guest = CANON_SPILL.sub("", scan)
+        if ANY_WRITE.search(guest):
             raise SystemExit(f"particle_native_gen: the block writes memory or ESP in an unknown way: {line.strip()}")
-        out.append(DWORD_LOAD.sub(load_d, FLOAT_LOAD.sub(load_f, code)) + line[len(code):])
+        rewritten = DWORD_LOAD.sub(load_d, FLOAT_LOAD.sub(load_f, line))
+        out.append(rewritten)
     if not count["forwarded"]:
         raise SystemExit("particle_native_gen: no stack slot forwarded in the block")
     return out, count
@@ -383,21 +414,23 @@ def convert_region(body):
         stripped = line.strip()
         if stripped in ("/* H5_FPU_CACHED_BODY */", "/* H5_FPU_CACHED_COMMIT */"):
             continue
-        if stripped == "memcpy(_h5_fp.st, g_st, sizeof _h5_fp.st);":
+        # The billboard block is wrapped per helper. The cache is a mirror of
+        # the live window, so the entry copy stays and each spill/reload is
+        # copied through. Zeroing it would make the first spill empty the stack.
+        if "H5_LF_CANONICAL" not in body and stripped == "memcpy(_h5_fp.st, g_st, sizeof _h5_fp.st);":
             line = line.replace("memcpy(_h5_fp.st, g_st, sizeof _h5_fp.st);", "memset(_h5_fp.st, 0, sizeof _h5_fp.st);")
-        elif stripped == "memcpy(_h5_fp.i64, g_st_i64, sizeof _h5_fp.i64);":
+        elif "H5_LF_CANONICAL" not in body and stripped == "memcpy(_h5_fp.i64, g_st_i64, sizeof _h5_fp.i64);":
             line = line.replace("memcpy(_h5_fp.i64, g_st_i64, sizeof _h5_fp.i64);", "memset(_h5_fp.i64, 0, sizeof _h5_fp.i64);")
-        elif stripped == "_h5_fp.top = g_fp_top;":
-            line = line.replace("_h5_fp.top = g_fp_top;", "_h5_fp.top = 0;")
         elif stripped in ("memcpy(g_st, _h5_fp.st, sizeof _h5_fp.st);", "memcpy(g_st_i64, _h5_fp.i64, sizeof _h5_fp.i64);",
                           "g_fp_top = _h5_fp.top;"):
             seen_commit += 1
+            if stripped == "g_fp_top = _h5_fp.top;":
+                # The private top is the machine depth (tags index by it); commit it.
+                out.append(line.rstrip())
             continue
         for word in FORBIDDEN + ("goto ", "RECOMP_BACKEDGE", "RECOMP_CALL_P", "RECOMP_EXIT"):
             if word in line:
                 raise SystemExit(f"particle_native_gen: the block is not call-free straight-line code: {line.strip()}")
-        if re.search(r"\bg_st\b|\bg_st_i64\b|\bg_fp_top\b|\b_st\[|\b_fp_top\b", line):
-            raise SystemExit(f"particle_native_gen: the block still touches the x87 window: {line.strip()}")
         if line.startswith("        "):
             line = line[4:]
         out.append(line.rstrip())
@@ -536,39 +569,8 @@ static inline float gs_f32(double v, uint64_t mask, int chop)
 #define fp_f32(v) gs_f32((v), gs_store_mask, gs_chop)
 #define fp_to_int(v) fp_round_i32((v), gs_chop ? (uint16_t)0x0C00u : _fpu_cw)
 
-/* tools/fpu_cache.py's helpers, as the production sources define them */
-typedef struct {
-    double st[8];
-    int64_t i64[8];
-    int top;
-} h5_fpu_cache;
-static inline void h5_fpu_cache_push(h5_fpu_cache *f, double value) {
-    f->st[7] = f->st[6]; f->i64[7] = f->i64[6];
-    f->st[6] = f->st[5]; f->i64[6] = f->i64[5];
-    f->st[5] = f->st[4]; f->i64[5] = f->i64[4];
-    f->st[4] = f->st[3]; f->i64[4] = f->i64[3];
-    f->st[3] = f->st[2]; f->i64[3] = f->i64[2];
-    f->st[2] = f->st[1]; f->i64[2] = f->i64[1];
-    f->st[1] = f->st[0]; f->i64[1] = f->i64[0];
-    f->st[0] = value; f->i64[0] = 0; ++f->top;
-}
-static inline double h5_fpu_cache_pop(h5_fpu_cache *f) {
-    double value = f->st[0];
-    f->st[0] = f->st[1]; f->i64[0] = f->i64[1];
-    f->st[1] = f->st[2]; f->i64[1] = f->i64[2];
-    f->st[2] = f->st[3]; f->i64[2] = f->i64[3];
-    f->st[3] = f->st[4]; f->i64[3] = f->i64[4];
-    f->st[4] = f->st[5]; f->i64[4] = f->i64[5];
-    f->st[5] = f->st[6]; f->i64[5] = f->i64[6];
-    f->st[6] = f->st[7]; f->i64[6] = f->i64[7];
-    f->st[7] = 0.0; f->i64[7] = 0; --f->top;
-    return value;
-}
-static inline void h5_fpu_cache_xch(h5_fpu_cache *f, int i) {
-    double value = f->st[0]; f->st[0] = f->st[i]; f->st[i] = value;
-    int64_t shadow = f->i64[0]; f->i64[0] = f->i64[i]; f->i64[i] = shadow;
-}
-
+/* tools/lift32_math_cache.py NEW_HELPERS, the production tag-aware cache. */
+%s
 """
 
 FOOTER = """
@@ -610,7 +612,8 @@ def generate():
     names |= used
     pinned = ", ".join(f"sub_{a} {d}" for a, d in pins.items())
     listed = " ".join(f"{value:08X}" for value in sorted(names))
-    return HEADER % (pinned, listed) + "\n".join(parts) + FOOTER, names
+    from lift32_math_cache import NEW_HELPERS
+    return HEADER % (pinned, listed, NEW_HELPERS) + "\n".join(parts) + FOOTER, names
 
 
 def main():

@@ -140,6 +140,22 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private static volatile String language;
     private Object backCallback;
     private boolean firstFrameShown;
+    private final FirmwareGameState firmwareGameState = new FirmwareGameState();
+    private boolean firmwareLoading = true;
+    private int firmwareMode = FirmwareGameState.GAMEPLAY;
+
+    /** Native screen/video notifications may arrive on the engine thread (all editions). */
+    private static void onFirmwareGameState(boolean loading, int mode) {
+        GameActivity activity = currentActivity.get();
+        if (activity == null) return;
+        activity.handler.post(() -> {
+            if (currentActivity.get() != activity || activity.isDestroyed()) return;
+            activity.firmwareLoading = loading;
+            activity.firmwareMode = mode;
+            if (activity.resumed) activity.firmwareGameState.update(activity, loading, mode);
+        });
+    }
+
     private float effectiveRenderScale = Float.NaN;
     private boolean renderScalePromptShown;
     private boolean startupFocusPending;
@@ -847,6 +863,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        firmwareGameState.update(this, firmwareLoading, firmwareMode);
         if (combatOverlay != null) combatOverlay.setRunning(true);
         if (nativeReady) nativePause(false);
         showDxvkSurface();
@@ -972,6 +989,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     /* The work of a start is calibrated by the previous one (files the game
      * opened until its first screen): the bar is a fraction of that. */
     private void startLoading() {
+        firmwareLoading = true;
+        firmwareGameState.update(this, true, FirmwareGameState.GAMEPLAY);
         loadingStart = System.currentTimeMillis();
         loadingExpected = Math.max(200, preferences.getInt("startup_work", 2600));
         handler.post(loadingTick);
@@ -1012,6 +1031,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 /* This build's start of this edition reached its first screen: the icon may go
                    straight into the game again (port.json "autoLaunch"); an update notice shows once. */
                 firstFrameShown = true;
+                firmwareLoading = false;
+                firmwareGameState.update(GameActivity.this, false, firmwareMode);
                 if (launch != null) launch.firstFrame(game);
                 offerModTextures();
                 if (work > 50) preferences.edit().putInt("startup_work", work).apply();

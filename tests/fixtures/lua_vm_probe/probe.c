@@ -15,6 +15,8 @@ double g_st[8];
 int64_t g_st_i64[8];
 int g_fp_top;
 int void_fpu_cmp;
+uint16_t g_fpu_sw, g_fpu_tw = 0xffff;
+unsigned g_fpu_top_bias;
 uint32_t g_backedges;
 uint16_t g_fpu_cw;
 uint64_t g_fp_round_mask, g_fp_store_mask;
@@ -352,7 +354,7 @@ static void build_world(int ed, uint32_t insn, int top) {
     g_pow_eax = 1; g_lfor_mode = 0; g_realloc = 0; g_fail_on_error = 1;
     g_cw_in_helper = 0; g_tonum_rewrite = 0; g_reenter = 0; g_nest = 0;
     g_helper_delta=0; g_helper_fail=0;
-    g_fp_top = 0; memset(g_st, 0, sizeof g_st);
+    g_fp_top = 0; g_fpu_sw = 0; g_fpu_tw = 0xffff; g_fpu_top_bias = 0; memset(g_st, 0, sizeof g_st);
     fp_set_cw(0x0C7F);
     MEM32(ENG + 0x54) = 0x54A11u;
 }

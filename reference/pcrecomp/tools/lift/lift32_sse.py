@@ -83,6 +83,18 @@ def lift_sse(L, m, ops, comment):
     def one(c):
         return [f"{c} {comment}"]
 
+    if m in ('punpcklwd', 'punpckhwd', 'packssdw') and _xi(ops[0]) is not None:
+        d, s = ops
+        di = _xi(d)
+        if m == 'packssdw':
+            return one(f"{{ xmm_t _a = {X(d)}, _b = {X(s)}, _r; "
+                       f"for (unsigned _i=0; _i<8; ++_i) {{ int32_t _v = _i<4 ? _a.i32[_i] : _b.i32[_i-4]; "
+                       f"_r.i16[_i] = _v < -32768 ? -32768 : _v > 32767 ? 32767 : (int16_t)_v; }} _xmm[{di}] = _r; }}")
+        start = 4 if m == 'punpckhwd' else 0
+        return one(f"{{ xmm_t _a = {X(d)}, _b = {X(s)}, _r; "
+                   f"for (unsigned _i=0; _i<4; ++_i) {{ _r.u16[2*_i] = _a.u16[_i+{start}]; "
+                   f"_r.u16[2*_i+1] = _b.u16[_i+{start}]; }} _xmm[{di}] = _r; }}")
+
     d = ops[0] if ops else None
     s = ops[1] if len(ops) > 1 else None
     di = _xi(d) if d is not None else None

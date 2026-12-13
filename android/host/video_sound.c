@@ -22,6 +22,7 @@
 #define _GNU_SOURCE
 #include "com.h"
 #include "audio_native.h"
+#include "host.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -206,7 +207,9 @@ static void stream_open(vbuf *b, int64_t now, uint64_t epoch)
         if (builder_set_content) builder_set_content(builder, 3);    /* AAUDIO_CONTENT_TYPE_MOVIE */
         AAudioStreamBuilder_setDataCallback(builder, data_callback, b);
         AAudioStreamBuilder_setErrorCallback(builder, error_callback, b);
+        void_native_worker_affinity_begin();
         result = AAudioStreamBuilder_openStream(builder, &s);
+        void_native_worker_affinity_end();
         AAudioStreamBuilder_delete(builder);
     }
     if (result == AAUDIO_OK && (AAudioStream_getFormat(s) != AAUDIO_FORMAT_PCM_I16 ||
@@ -220,7 +223,9 @@ static void stream_open(vbuf *b, int64_t now, uint64_t epoch)
         b->epoch = epoch;
         b->opened_ns = now;
         atomic_store(&b->callback_ns, 0);
+        void_native_worker_affinity_begin();
         result = AAudioStream_requestStart(s);
+        void_native_worker_affinity_end();
         if (result != AAUDIO_OK) stream_close(b);
     }
     if (result != AAUDIO_OK) {
@@ -331,7 +336,10 @@ static void service_start(void)
     pthread_mutex_lock(&service_lock);
     if (!service_running && !sem_init(&service_sem, 0, 0)) {
         pthread_t thread;
-        if (!pthread_create(&thread, NULL, service_main, NULL)) {
+        void_native_worker_affinity_begin();
+        int create_result = pthread_create(&thread, NULL, service_main, NULL);
+        void_native_worker_affinity_end();
+        if (!create_result) {
             pthread_setname_np(thread, "video sound");
             pthread_detach(thread);
             __atomic_store_n(&service_running, 1, __ATOMIC_RELEASE);

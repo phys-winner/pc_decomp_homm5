@@ -21,7 +21,12 @@ def prepare_projection(out, header):
                               '#define ADDR(va) ((void *)((uintptr_t)(uint32_t)(va)+(uintptr_t)0x20000000u))')
     # The production window helpers, whatever the recentre's inline/outline attributes.
     recentre = re.search(r'^static [^\n]*\bvoid fp_window_recentre\(', header, re.M).start()
-    helpers = header[recentre:header.index('#define fp_push(val) fp_window_push((val))')]
+    math = (ROOT / 'android/runtime/instruction_math.h').read_text(encoding='utf-8')
+    helpers = (body(math, 'static inline void lift32_clear_c1(void) {')
+               + body(header, 'static inline int lift32_tags_have_empty(void) {')
+               + body(header, 'static inline void lift32_stack_push_tag(')
+               + body(header, 'static inline unsigned lift32_stack_pop_tag(')
+               + header[recentre:header.index('#define fp_push(val) fp_window_push((val))')])
     fixture = fixture.replace('/* ACTUAL_WINDOW_HELPERS */', helpers).replace('/* BASELINE_WINDOW_HELPERS */', '')
     fixture = fixture.replace('baseline_window_', 'fp_window_')
     matches = list(re.finditer(r'^static __attribute__\(\(noinline\)\) void (original|cached)\(void\) \{.*?^\}', fixture, re.M | re.S))

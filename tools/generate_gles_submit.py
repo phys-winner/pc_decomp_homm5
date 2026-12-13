@@ -122,7 +122,8 @@ static void h5q_reassert_game(int force)
     uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
     if (!force && now < next) return;
     next = now + 2000000ull;
-    sched_setaffinity(0, sizeof h5r_split_game, &h5r_split_game);
+    if (!sched_setaffinity(0, sizeof h5r_split_game, &h5r_split_game))
+        void_guest_affinity_changed();
 }
 /* Shared cores: a yield spin delays the worker. Separate cores: a short spin
  * catches a reply that is already running without a futex round trip. */
@@ -252,7 +253,8 @@ static int h5q_start(void)
         free(h5q_ring); h5q_ring = NULL;
         if (h5r_split_on) {
             h5r_split_on = 0;
-            sched_setaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask);
+            if (!sched_setaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask))
+                void_guest_affinity_changed();
         }
         return 0;
     }
@@ -282,6 +284,7 @@ static void h5q_stop(void)
     atomic_store(&h5q_quit, 1);
     h5q_wake(&h5q_sleeping, &h5q_to_worker);
     pthread_join(h5q_thread, NULL);
+    h5r_dxt_stop();
     h5q_affinity_reset();
     h5q_active = 0;
     free(h5q_ring); h5q_ring = NULL;
@@ -289,7 +292,8 @@ static void h5q_stop(void)
      * Give the game thread its creator mask back when the worker is gone. */
     if (h5r_split_on) {
         h5r_split_on = 0;
-        sched_setaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask);
+        if (!sched_setaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask))
+            void_guest_affinity_changed();
     }
 }
 '''
@@ -358,13 +362,20 @@ for name in names + list(extensions):
     callback = f'{real_name}({actual_args})'
     reply=name == 'glFinish' or ret != 'void' or (any('*' in arg for arg in declarations) and name not in copy_inputs and name not in ('glDrawElements','glDrawElementsBaseVertex','glDrawRangeElements','glDrawRangeElementsBaseVertex','glVertexAttribPointer'))
     wrapper_name=name if name in extensions else 'h5q_'+name
+    scoped = name in ('eglInitialize', 'eglCreateContext')
+    if scoped:
+        callback = ('void_native_worker_affinity_begin(); p->result = ' + callback +
+                    '; void_native_worker_affinity_end()')
+        inline_call = (f'void_native_worker_affinity_begin(); {ret} result = {inline_name}({inline_args}); '
+                       'void_native_worker_affinity_end(); return result;')
+    else:
+        inline_call = f'{"return " if ret != "void" else ""}{inline_name}({inline_args}); {"return;" if ret == "void" else ""}'
     body=[f'typedef struct {{ {"; ".join(declarations) + ";" if declarations else "int unused;"} {ret+" result;" if ret != "void" else ""} }} h5q_args_{name};',
-          f'static void h5q_run_{name}(void *data) {{ h5q_args_{name} *p = data; {"p->result = " if ret != "void" else ""}{callback}; }}',
+          f'static void h5q_run_{name}(void *data) {{ h5q_args_{name} *p = data; {"p->result = " if ret != "void" and not scoped else ""}{callback}; }}',
           f'static {ret} {wrapper_name}({args})', '{',
-          f'    if (!h5q_active) {{ {"return " if ret != "void" else ""}{inline_name}({inline_args}); {"return;" if ret == "void" else ""} }}']
+          f'    if (!h5q_active) {{ {inline_call} }}']
     if name in name_pools:
-        body += ['#ifndef HOMM5_LEGACY_UI',
-                 f'    if (h5q_pool_take(H5Q_POOL_{name_pools[name]}, {fields[0]}, {fields[1]})) return;', '#endif']
+        body += [f'    if (h5q_pool_take(H5Q_POOL_{name_pools[name]}, {fields[0]}, {fields[1]})) return;']
     extra = copy_inputs.get(name)
     if extra: body += [f'    size_t extra = (size_t)({extra[1]});']
     body += [f'    h5q_args_{name} *p = h5q_begin(h5q_run_{name}, sizeof *p'+(' + extra' if extra else '')+');']
@@ -373,8 +384,7 @@ for name in names + list(extensions):
     if name in ('glBufferData', 'h5q_buffer_storage'):
         # Null storage allocation owns no caller memory. Non-null uploads keep
         # the borrowed-pointer reply; persistent mapping still replies itself.
-        body += ['#ifndef HOMM5_LEGACY_UI', '    h5q_end(p, data != NULL);',
-                 '#else', f'    h5q_end(p, {int(reply)});', '#endif']
+        body += ['    h5q_end(p, data != NULL);']
     else:
         body += [f'    h5q_end(p, {int(reply)});']
     if name == 'glFlush': body += ['    h5q_publish();']
@@ -437,6 +447,7 @@ typedef struct h5q_dxt {
     GLint level, x, y;
     uint32_t w, h, row;
     int conv, etc2;
+    h5r_dxt_job *decode;
     const uint8_t *borrowed;       /* oversize only: synchronous reply protects lifetime */
 } h5q_dxt;
 static void h5q_run_dxt(void *data)
@@ -447,7 +458,8 @@ static void h5q_run_dxt(void *data)
     f.conv = p->conv; f.gl_bits = 32;
     void *rgba = NULL;
     size_t bytes = 0;
-    const void *pixels = d3d_format_convert(&f, blocks, p->w, p->h, p->row, &rgba, &bytes, 0);
+    const void *pixels = p->decode ? h5r_dxt_wait(p->decode) :
+        d3d_format_convert(&f, blocks, p->w, p->h, p->row, &rgba, &bytes, 0);
     uint8_t *encoded = NULL;
     if (!pixels) goto failed;
     if (p->etc2) {
@@ -460,6 +472,7 @@ static void h5q_run_dxt(void *data)
     }
     free(encoded);
     free(rgba);
+    if (p->decode) h5r_dxt_release(p->decode);
     GLenum e = glGetError();
     static unsigned logged;
     if (e && logged++ < 24) void_log("[h5r-gl] GL error %04X uploading queued DXT level %d", e, p->level);
@@ -467,6 +480,7 @@ static void h5q_run_dxt(void *data)
 failed:
     free(encoded);
     free(rgba);
+    if (p->decode) h5r_dxt_release(p->decode);
     void_log("[h5r-gl] queued DXT conversion failed (%ux%u level %d)", p->w, p->h, p->level);
 }
 static int h5q_upload_dxt(GLenum target, GLint level, GLint x, GLint y, uint32_t w, uint32_t h,
@@ -478,12 +492,20 @@ static int h5q_upload_dxt(GLenum target, GLint level, GLint x, GLint y, uint32_t
     uint64_t bytes = (uint64_t)row * rows;
     /* A record larger than the ring borrows the caller's blocks until its reply.
      * Decode still runs on the worker. Include source padding in its pitch then. */
-    int reply = bytes > H5Q_BYTES - 1024u;
-    h5q_dxt *p = h5q_begin(h5q_run_dxt, sizeof *p + (reply ? 0 : (size_t)bytes));
-    *p = (h5q_dxt){target,internal,level,x,y,w,h,reply ? pitch : row,conv,etc2,reply ? data : NULL};
-    for (uint32_t r = 0; !reply && r < rows; ++r)
+    h5r_dxt_job *decode = h5r_dxt_submit(conv,data,w,h,pitch,&h5q_creator_mask);
+    int reply = !decode && bytes > H5Q_BYTES - 1024u;
+    h5q_dxt *p = h5q_begin(h5q_run_dxt, sizeof *p + (reply || decode ? 0 : (size_t)bytes));
+    *p = (h5q_dxt){target,internal,level,x,y,w,h,reply ? pitch : row,conv,etc2,decode,reply ? data : NULL};
+    for (uint32_t r = 0; !reply && !decode && r < rows; ++r)
         memcpy((uint8_t *)(p + 1) + (size_t)r * row, data + (size_t)r * pitch, row);
     h5q_end(p, reply);
+    static uint64_t dxt_uploads,dxt_async,dxt_borrowed;
+    ++dxt_uploads;dxt_async+=decode!=NULL;dxt_borrowed+=reply!=0;
+    if(void_verbose && (dxt_uploads<=4 || !(dxt_uploads&(dxt_uploads-1))))
+        void_log("[dxt-queue] dxt_uploads %llu dxt_async %llu dxt_borrowed replies %llu ring bytes %llu size %ux%u",
+            (unsigned long long)dxt_uploads,(unsigned long long)dxt_async,
+            (unsigned long long)dxt_borrowed,(unsigned long long)(h5q_written-atomic_load_explicit(&h5q_tail,memory_order_acquire)),w,h);
+    if (decode) h5q_publish(); /* start GL consumption while later textures decode */
     return 1;
 }
 '''

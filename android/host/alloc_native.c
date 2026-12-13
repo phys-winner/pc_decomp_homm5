@@ -1,4 +1,4 @@
-/* Native fast paths of the game's small-block allocator (ToE only).
+/* Native fast paths of the game's small-block allocator (all editions).
  *
  * 0x008791F0 (jmp 0x00878FD0, cdecl alloc(size)) and 0x00879240 (jmp 0x008790B0, cdecl free(p)) are the
  * hottest leaves of the combat-AI hitches on the RMX3851 (4-5.5 % self, gen47 m17). On the thread whose
@@ -22,10 +22,10 @@
  * run the lifted body, compare registers and the planned memory words). */
 #include "host.h"
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
-#ifndef HOMM5_LEGACY_UI
 
 #define ALLOC_LAST_SIZE   0x00F443E8u
 #define ALLOC_TLS_INDEX   0x010E5674u
@@ -37,6 +37,37 @@
 
 void sub_008791F0_lifted(void);
 void sub_00879240_lifted(void);
+#ifndef HOMM5_LEGACY_UI
+/* Builder emits these separate, unprofiled references with exit flags rooted.
+ * Weak declarations keep a release build linkable before the builder patch is
+ * integrated; missing references remain an explicit checker failure. */
+void sub_008791F0_checkref(void) __attribute__((weak));
+void sub_00879240_checkref(void) __attribute__((weak));
+#endif
+
+#ifdef HOMM5_LEGACY_UI
+#define ALLOC_OWNER_OFFSET 8u
+/* Exact-count edition layout anchor: Vanilla returns the popped next pointer in EDX. */
+#define ALLOC_POP_EDX g_edx
+static int legacy_allocator_valid(void)
+{
+    const uint32_t alloc = 0x008791F0u, free_entry = 0x00879240u;
+    const uint32_t alloc_body = 0x00878FD0u, free_body = 0x008790B0u;
+    return void_vm_readable(alloc, 5) && void_vm_readable(free_entry, 5) &&
+        MEM8(alloc) == 0xE9 && alloc + 5u + MEM32(alloc + 1u) == alloc_body &&
+        MEM8(free_entry) == 0xE9 && free_entry + 5u + MEM32(free_entry + 1u) == free_body &&
+        void_vm_readable(alloc_body, 18) && void_vm_readable(free_body, 16) &&
+        !memcmp((const void *)ADDR(alloc_body), "\x53\x8b\x5c\x24\x08\x39\x1d", 7) &&
+        MEM32(alloc_body + 7u) == ALLOC_LAST_SIZE &&
+        !memcmp((const void *)ADDR(alloc_body + 11u), "\x56\x8b\x35", 3) &&
+        MEM32(alloc_body + 14u) == ALLOC_TLS_INDEX &&
+        !memcmp((const void *)ADDR(free_body), "\x55\x8b\xec\x56\x8b\x75\x08\x57\x8b\x3d", 10) &&
+        MEM32(free_body + 10u) == ALLOC_BASE;
+}
+#else
+#define ALLOC_OWNER_OFFSET 4u
+#define ALLOC_POP_EDX g_edx
+#endif
 
 static int mode;   /* 0 not read, 1 native, 2 check, -1 off */
 static struct { uint64_t allocs, alloc_fast, frees, free_fast, mismatches, flag_diffs; } stats;
@@ -52,6 +83,13 @@ struct plan {
 static void read_mode(void)
 {
     char path[512];
+#ifdef HOMM5_LEGACY_UI
+    if (!legacy_allocator_valid()) {
+        mode = -1;
+        void_log("[alloc-native] legacy signature mismatch; lifted fallback");
+        return;
+    }
+#endif
     snprintf(path, sizeof path, "%s/alloc_native_off", void_data_dir());
     if (!access(path, F_OK)) mode = -1;
     else {
@@ -75,7 +113,7 @@ static void report(void)
 
 static inline int owner_thread(void)
 {
-    return MEM32(MEM32(MEM32(FS_BASE + 0x2Cu) + MEM32(ALLOC_TLS_INDEX) * 4u) + 4u) != 0;
+    return MEM32(MEM32(MEM32(FS_BASE + 0x2Cu) + MEM32(ALLOC_TLS_INDEX) * 4u) + ALLOC_OWNER_OFFSET) != 0;
 }
 
 /* 0x00878C90: bucket of a size 1..0x8000. */
@@ -111,7 +149,7 @@ static int plan_alloc(uint32_t size, struct plan *p)
     if (!head) return 0;
     const uint32_t next = MEM32(head);
     /* ecx: 0x00878C90 pushes ecx, stores the bucket slot into that word ([esp+0xC]) and pops it at the end */
-    p->eax = head; p->ecx = slot; p->edx = g_edx;
+    p->eax = head; p->ecx = slot; p->edx = ALLOC_POP_EDX;
     p->fk = FK_TEST; p->fa = head; p->fb = head;
     p->writes = 3;
     p->addr[0] = ALLOC_LAST_SIZE; p->val[0] = m;
@@ -155,6 +193,18 @@ static void apply(const struct plan *p, uint32_t esp0)
 static void check(const struct plan *p, uint32_t esp0, void (*lifted)(void), const char *what, uint32_t arg)
 {
     const uint32_t ebx = g_ebx, esi = g_esi, edi = g_edi, ebp = g_ebp, ret = MEM32(esp0);
+#ifndef HOMM5_LEGACY_UI
+    void (*reference)(void) = lifted == sub_008791F0_lifted ? sub_008791F0_checkref : sub_00879240_checkref;
+    if (reference) lifted = reference;
+    else {
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            void_log("[alloc-native] CHECKER INVALID: exit-flag reference missing; integrate allocator_check_references builder patch");
+        }
+        ++stats.mismatches;
+    }
+#endif
     lifted();
     int bad = g_eax != p->eax || g_ecx != p->ecx || g_edx != p->edx || g_esp != esp0 + 4u
               || g_ebx != ebx || g_esi != esi || g_edi != edi || g_ebp != ebp;
@@ -191,4 +241,3 @@ void sub_00879240(void)
     if (mode == 2) check(&p, esp0, sub_00879240_lifted, "free", ptr);
     else apply(&p, esp0);
 }
-#endif

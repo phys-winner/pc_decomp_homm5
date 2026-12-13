@@ -135,6 +135,9 @@ double g_st_win[RECOMP_X87_SLOTS];
 int64_t g_st_i64_win[RECOMP_X87_SLOTS];int g_fp_sp;
 int g_fp_top,void_fpu_cmp;
 uint16_t g_fpu_cw;uint64_t g_fp_round_mask,g_fp_store_mask;
+uint16_t g_fpu_sw, g_fpu_tw = 0xffff; unsigned g_fpu_top_bias;
+void void_lift_trap(uint32_t address, const char *instruction) { fprintf(stderr, "LIFT TRAP %08X %s\n", address, instruction ? instruction : ""); exit(3); }
+int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc) { (void)memory; (void)bytes; (void)write; (void)pc; return 1; }
 void (*recomp_yield_hook)(void);
 int logs,oracle_calls,yield_policy,callee_policy;
 const char *void_data_dir(void) {return ".";}
@@ -149,7 +152,7 @@ typedef struct state {
     uint32_t trace[RECOMP_ENTER_SIZE];
     double fp[RECOMP_X87_SLOTS];int64_t fp_integer[RECOMP_X87_SLOTS];
     uint64_t mm[8];xmm_t xmm[8];uint32_t mxcsr;
-    int fp_top,fp_cmp,fp_sp;uint16_t fp_cw;uint64_t round_mask,store_mask;
+    int fp_top,fp_cmp,fp_sp;uint16_t fp_cw,fpu_sw,fpu_tw;unsigned fpu_bias;uint64_t round_mask,store_mask;
     uint8_t memory_digest[32];
 } state;
 static uint64_t fnv(const uint8_t *p,size_t n){uint64_t h=1469598103934665603ull;for(size_t i=0;i<n;i++){h^=p[i];h*=1099511628211ull;}return h;}
@@ -163,6 +166,7 @@ static state capture(int with_memory) {
     memcpy(s.fp_integer,g_st_i64_win,sizeof s.fp_integer);memcpy(s.mm,g_mm,sizeof s.mm);
     memcpy(s.xmm,g_xmm,sizeof s.xmm);s.mxcsr=g_mxcsr;
     s.fp_top=g_fp_top;s.fp_cmp=void_fpu_cmp;s.fp_sp=g_fp_sp;s.fp_cw=g_fpu_cw;
+    s.fpu_sw=g_fpu_sw;s.fpu_tw=g_fpu_tw;s.fpu_bias=g_fpu_top_bias;
     s.round_mask=g_fp_round_mask;s.store_mask=g_fp_store_mask;
     if(with_memory){uint64_t h=fnv(memory,LOW_BYTES);memcpy(s.memory_digest,&h,8);}
     return s;
@@ -235,6 +239,7 @@ static void restore(void) {
     memcpy(g_st_i64_win,s->fp_integer,sizeof s->fp_integer);memcpy(g_mm,s->mm,sizeof s->mm);
     memcpy(g_xmm,s->xmm,sizeof s->xmm);g_mxcsr=s->mxcsr;
     g_fp_top=s->fp_top;void_fpu_cmp=s->fp_cmp;g_fp_sp=s->fp_sp;g_fpu_cw=s->fp_cw;
+    g_fpu_sw=s->fpu_sw;g_fpu_tw=s->fpu_tw;g_fpu_top_bias=s->fpu_bias;
     g_fp_round_mask=s->round_mask;g_fp_store_mask=s->store_mask;
 }
 static unsigned bench_n;   /* bench mode: fixed vertex count per call */
@@ -266,6 +271,7 @@ static void common_setup(uint32_t seed) {
     for(unsigned i=0;i<8;i++)g_mm[i]=((uint64_t)rnd()<<32)|rnd();
     for(unsigned i=0;i<32;i++)((uint32_t*)g_xmm)[i]=rnd();
     g_mxcsr=0x1F80;g_fp_top=(int)(seed%9)-1;void_fpu_cmp=0x41;
+    g_fpu_sw=0;g_fpu_tw=0xffff;g_fpu_top_bias=0;
     uint16_t cw=control_words[rnd()&7];g_fpu_cw=cw;fp_cw_masks(cw);
     if((seed%23)==7){g_fp_round_mask=((uint64_t)rnd()<<32)|rnd();g_fp_store_mask=((uint64_t)rnd()<<32)|rnd();}
     unsigned hooks=rnd()%4u;recomp_yield_hook=hooks?test_yield:NULL;yield_policy=(int)(rnd()%8u);callee_policy=(int)(rnd()%2u);

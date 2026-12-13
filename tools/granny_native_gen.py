@@ -4,7 +4,7 @@ static C functions for android/host/granny_native.c.
 Each function is the production body of the sampler (tools/build_android.py:override_source: x87 locals or
 the FPU cache, separate guest memory) with only its frame changed: the eight registers are locals (esp the
 argument, the rest start at 0), the entry, exit and x87 checks go, and an FPU-cache body starts from an empty
-cache and commits nothing back (a cdecl sampler starts and ends with an empty x87 stack; what the original
+cache and commits only the x87 depth back, a canonical-spill body its full cache (a cdecl sampler starts and ends with an empty x87 stack; what the original
 leaves in the inactive slots is never read). The arithmetic, its x87 rounding, every guest load and store
 and the stack temporaries are the original's statements, unchanged. The callers write the four cdecl
 arguments (ti, pi, t, result) at esp+4..esp+16 as the original's call does.
@@ -70,40 +70,50 @@ DROP = (
     re.compile(r"^\s*RECOMP_ENTER\(0x[0-9A-F]+u\);\s*$"),
     re.compile(r"^\s*X87_CHECK_ENTER\(\);\s*$"),
     re.compile(r"^\s*RECOMP_EXIT_P\(0x[0-9A-F]+u\);\s*$"),
-    re.compile(r"^\s*memcpy\(g_st, _h5_fp\.st, sizeof _h5_fp\.st\);\s*$"),
-    re.compile(r"^\s*memcpy\(g_st_i64, _h5_fp\.i64, sizeof _h5_fp\.i64\);\s*$"),
-    re.compile(r"^\s*g_fp_top = _h5_fp\.top;\s*$"),
     re.compile(r"^\s*/\* H5_FPU_CACHED_COMMIT \*/\s*$"),
     re.compile(r"^L_[0-9A-F]+:\s*$"),
+)
+# The cache's closing commit. A body without canonical spills drops the st/i64 copies (it starts from an
+# empty cache and is net zero), but the depth write-back always stays: an H5_LF_CANONICAL spill stores an
+# intermediate _h5_fp.top into g_fp_top, and without the final write-back every call left g_fp_top one
+# slot too deep (2026-12-14: depth drifted into the millions, msvcr71 fprem trapped in all 3 engines).
+COMMIT_COPIES = (
+    re.compile(r"^\s*memcpy\(g_st, _h5_fp\.st, sizeof _h5_fp\.st\);\s*$"),
+    re.compile(r"^\s*memcpy\(g_st_i64, _h5_fp\.i64, sizeof _h5_fp\.i64\);\s*$"),
 )
 
 
 def convert(address, body):
     lines = body.split("\n")
     assert lines[0] == f"void sub_{address}(void) {{", lines[0]
+    # A canonical wrapper spills the private cache onto the live window, runs
+    # the helper, then reloads. Zeroing that cache (or its reload) would
+    # replace the stack the helper reads. An old cache that never touches the
+    # window still starts empty: it pushes everything it reads and is net zero.
+    canonical = any("H5_LF_CANONICAL" in line for line in lines)
     out = [f"static void gs_{address}(uint32_t entry_esp)", "{"]
     for line in lines[1:]:
         if any(p.match(line) for p in DROP):
             continue
+        if not canonical and any(p.match(line) for p in COMMIT_COPIES):
+            continue
         if "RECOMP_CALL" in line or "RECOMP_ICALL" in line or "RECOMP_TAIL" in line or "goto " in line \
-                or "RECOMP_BACKEDGE" in line or "fp_push(" in line or "fp_pop(" in line or "X87_GPUSH" in line:
+                or "RECOMP_BACKEDGE" in line or "X87_GPUSH" in line:
             raise SystemExit(f"granny_native_gen: sub_{address} is not a straight-line leaf: {line.strip()}")
         stripped = line.strip()
         if stripped == "RECOMP_REGS_LOCALS":
             line = ("    uint32_t l_eax = 0, l_ecx = 0, l_edx = 0, l_ebx = 0, l_esp = entry_esp, l_esi = 0, l_edi = 0, "
                     "l_ebp = 0;\n    GS_MASKS();")
-        elif "memcpy(_h5_fp.st, g_st, sizeof _h5_fp.st);" in line:
+        elif not canonical and stripped == "memcpy(_h5_fp.st, g_st, sizeof _h5_fp.st);":
             line = line.replace("memcpy(_h5_fp.st, g_st, sizeof _h5_fp.st);", "memset(_h5_fp.st, 0, sizeof _h5_fp.st);")
-        elif "memcpy(_h5_fp.i64, g_st_i64, sizeof _h5_fp.i64);" in line:
+        elif not canonical and stripped == "memcpy(_h5_fp.i64, g_st_i64, sizeof _h5_fp.i64);":
             line = line.replace("memcpy(_h5_fp.i64, g_st_i64, sizeof _h5_fp.i64);",
                                 "memset(_h5_fp.i64, 0, sizeof _h5_fp.i64);")
-        elif "_h5_fp.top = g_fp_top;" in line:
-            line = line.replace("_h5_fp.top = g_fp_top;", "_h5_fp.top = 0;")
         line = re.sub(r"X87_CHECK_EXIT\([^;]*\);\s*", "", line)
         line = re.sub(r"\{ RECOMP_EXIT_P\(0x[0-9A-F]+u\); return; \}", "{ GS_UNUSED_LOCALS(); return; }", line)
         line = re.sub(r"\s*/\* 0x[0-9A-F]+: ", " /* ", line)
-        if "g_st" in line or "g_fp_top" in line:
-            raise SystemExit(f"granny_native_gen: sub_{address} still touches the x87 window: {line.strip()}")
+        # Replayed bodies keep fp_push of a memory operand, fld st(i), fp_pop,
+        # fp_occupy and lift32_* exactly, including an H5_LF_CANONICAL spill.
         out.append(line.rstrip())
     while out and not out[-1].strip():
         out.pop()
@@ -136,7 +146,7 @@ static inline float gs_f32(double v, uint64_t mask)
 #define fp_pc(v) gs_pc((v), gs_round_mask)
 #define fp_f32(v) gs_f32((v), gs_store_mask)
 
-/* tools/fpu_cache.py's helpers, as the production sources define them */
+/* tools/fpu_cache.py's helpers, as the production sources define them (tags/bias as fp_push/fp_pop, 2026-12-14) */
 typedef struct {
     double st[8];
     int64_t i64[8];
@@ -151,9 +161,12 @@ static inline void h5_fpu_cache_push(h5_fpu_cache *f, double value) {
     f->st[2] = f->st[1]; f->i64[2] = f->i64[1];
     f->st[1] = f->st[0]; f->i64[1] = f->i64[0];
     f->st[0] = value; f->i64[0] = 0; ++f->top;
+    lift32_stack_push_tag(&f->top);
 }
 static inline double h5_fpu_cache_pop(h5_fpu_cache *f) {
     double value = f->st[0];
+    int64_t shadow=f->i64[0];
+    unsigned empty=lift32_stack_pop_tag(&f->top);
     f->st[0] = f->st[1]; f->i64[0] = f->i64[1];
     f->st[1] = f->st[2]; f->i64[1] = f->i64[2];
     f->st[2] = f->st[3]; f->i64[2] = f->i64[3];
@@ -161,12 +174,15 @@ static inline double h5_fpu_cache_pop(h5_fpu_cache *f) {
     f->st[4] = f->st[5]; f->i64[4] = f->i64[5];
     f->st[5] = f->st[6]; f->i64[5] = f->i64[6];
     f->st[6] = f->st[7]; f->i64[6] = f->i64[7];
-    f->st[7] = 0.0; f->i64[7] = 0; --f->top;
+    f->st[7] = value; f->i64[7] = shadow; --f->top;
+    if(empty) ++f->top;
     return value;
 }
 static inline void h5_fpu_cache_xch(h5_fpu_cache *f, int i) {
     double value = f->st[0]; f->st[0] = f->st[i]; f->st[i] = value;
     int64_t shadow = f->i64[0]; f->i64[0] = f->i64[i]; f->i64[i] = shadow;
+    /* Match fp_xch: logical slots swap, physical tags stay put, C1 clears. */
+    lift32_clear_c1();
 }
 
 """

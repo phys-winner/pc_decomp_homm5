@@ -34,7 +34,9 @@ static float installed[10];
 static void_fn registered;
 #define MEMF(a) (*(float *)GPTR(a))
 static int void_verbose;
-static void fixture_log(const char *format,...) {(void)format;}
+static uint64_t void_monotonic_ns(void) {return 1000000000ull;}
+static int camera_present_logs;
+static void fixture_log(const char *format,...) {if(strstr(format,"camera-present"))++camera_present_logs;}
 #define VLOG(...) fixture_log(__VA_ARGS__)
 /* port_settings.c: the options page's camera sensitivity. */
 static float option_sensitivity=1.0f;
@@ -405,62 +407,18 @@ int main(void) {
     check_pivot_sequence(1,-1.1f,-.23f);
     perspective=0;option_sensitivity=1;
     printf("PASS fixed world pivot: 360 perspective gesture updates; maximum drift %.5f raw pixels\n",max_pivot_error);
-    /* Enlarged combat HUD retains the original pose. Legacy keeps its prior fit behavior. */
+    /* All editions retain the original pose and share the same combat lens transitions. */
     MEM32(0x10000)=0xE1DA84;MEM32(0x102E0)=0x1000;
     MEM32(0x20000)=0xE44224;MEM32(0x21000)=0xE4493C;
     MEM32(0xE44224+0x54)=0x410000;MEM32(0xE4493C+0x50)=0x410010;MEM32(0xE4493C+0x5C)=0x410020;
     put_float(0x21148,42);put_float(0x20060,0);
     float combat_pose[10]={42,-.785f,-1.57f,0,54,1,500,92,98,0};memcpy(GPTR(0x40000),combat_pose,40);
-#ifndef HOMM5_LEGACY_UI
     MEM32(0x102E0)=0; /* Unconstructed arena: only arm the original wide-screen lens. */
-#endif
     sets=set_calls;
     for(int i=0;i<40;++i) {
         void_touch_combat_frame(0x10000,985,439,262,340,390);
         if(set_calls>sets)memcpy(GPTR(0x40000),installed,40);
     }
-#ifdef HOMM5_LEGACY_UI
-    assert(set_calls==sets&&framing.ratio>1.25f&&framing.ratio<1.35f);
-    assert(fabsf(framing.centre-((262.0f+40)/439-1))<.0001f);
-    MEMF(0xF74BE4)=439;MEMF(0x20070)=42;g_ecx=0x20000;
-    camera_projection();assert(projected_rod>52&&projected_rod<56&&fabsf(projected_centre-((262.0f+40)/439-1))<.0001f);
-    assert(MEMF(0x20070)==42&&MEMF(0x20060)==0);
-    /* Preserve the original 4:3 vertical field of view at 16:9 and restore native storage. */
-    MEMF(0x20080)=50;MEMF(0x66000)=1280;MEMF(0x66004)=720;MEM32(g_esp+8)=0x66000;
-    camera_projection();assert(projected_fov>63&&projected_fov<64&&MEMF(0x20080)==50);
-    /* Disabling battle fitting restores the entire native projection immediately. */
-    option_combat_fit=0;camera_projection();
-    assert(projected_rod==42&&projected_centre==0&&projected_fov==50);
-    assert(MEMF(0x20070)==42&&MEMF(0x20060)==0&&MEMF(0x20080)==50&&set_calls==sets);
-    option_combat_fit=1;camera_projection();
-    assert(projected_rod>52&&projected_rod<56&&projected_fov>63&&projected_fov<64);
-    MEMF(0x66000)=960;camera_projection();assert(projected_fov==50);
-    MEM32(g_esp+8)=0;
-    MEMF(0xF74BE4)=768;camera_projection();assert(projected_rod==42&&projected_centre==0);
-    for(int i=0;i<50;++i)void_touch_combat_frame(0x10000,985,439,262,100,150);
-    assert(set_calls==sets); /* Moving a creature does not move the camera again. */
-    MEM32(0x102E0)=0;
-    void_touch_combat_frame(0x10000,985,439,262,100,150);assert(MEMF(0x20060)==0);
-    /* Zoom/next-unit motion before the old 24-frame calibration cannot shift the battle view. */
-    MEM32(0x102E0)=0x80;MEMF(0xF74BE4)=439;MEMF(0x20070)=21;
-    framing.camera=0;
-    float combat_centre=(262.0f+40)/439-1;
-    void_touch_combat_frame(0x10000,985,439,262,340,390);
-    assert(framing.phase==0&&framing.stage==2&&fabsf(framing.centre-combat_centre)<.0001f);
-    camera_projection();assert(projected_rod>26&&projected_rod<28&&fabsf(projected_centre-combat_centre)<.0001f);
-    float combat_ratio=framing.ratio;
-    for(int i=0;i<48;++i){
-        put_float(0x40000,i<12?42.0f-(float)i:21.0f);put_float(0x40008,i<12?-.1f*i:-1.1f);
-        void_touch_combat_frame(0x10000,985,439,262,i<12?340.0f:-500.0f,i<12?390.0f:1100.0f);
-        camera_projection();
-        assert(fabsf(framing.centre-combat_centre)<.0001f&&framing.ratio==combat_ratio);
-        assert(fabsf(projected_centre-combat_centre)<.0001f&&MEMF(0x20070)==21&&MEMF(0x20060)==0);
-    }
-    /* At UI200 the arena anchor stays at the centre of the visible 40..hud_top gap. */
-    MEMF(0xF74BE4)=384;
-    void_touch_combat_frame(0x10000,832,384,213,10,380);camera_projection();
-    assert(fabsf(projected_centre-((213.0f+40)/384-1))<.0001f&&framing.ratio>1.4f&&framing.ratio<1.42f);
-#else
     assert(set_calls==sets&&framing.ratio==1&&framing.centre==0);
     MEMF(0xF74BE4)=439;MEMF(0x20070)=42;MEMF(0x20060)=.07f;g_ecx=0x20000;
     camera_projection();assert(projected_rod==42&&projected_centre==.07f);
@@ -514,7 +472,66 @@ int main(void) {
     assert(framing.fitted&&framing.ratio==1&&fabsf(projected_centre-deployment125)<.00001f);
     assert(fabsf(527.2166f+projected_centre*614.4f/2-(437-614.4f*.015f))<.0001f);
     assert(projected_rod==42&&MEMF(0x20060)==0&&MEMF(0x20070)==42);
-#endif
+    /* Deployment -> active battle must retain the fitted lens, with one
+       shared correction budget per Present even if layout is visited twice. */
+    framing.grid_fitted=1;
+    float old_fit=framing.centre;
+    MEM32(0x102E0)=0;
+    MEMF(0x20070)=35; /* Native intermediate operator pose, outside the idle lens. */
+    MEMF(0xF74BE4)=457.14f; /* The real deployment-to-battle HUD also resizes its canvas. */
+    void_touch_combat_unfitted();
+    void_touch_combat_frame(0x10000,1016.07f,457.14f,280,300,390);
+    /* More fit rounds in this SAME Present must not refill the slew budget. */
+    void_touch_combat_frame(0x10000,1020,460,282,300,390);
+    void_touch_combat_frame(0x10000,1016.07f,457.14f,280,300,390);
+    camera_projection();
+    assert(fabsf(projected_centre-old_fit)<=.02001f&&framing.transitioning);
+    MEMF(0x20070)=42;MEM32(0x102E0)=0x80;
+    void_touch_combat_frame(0x10000,1016.07f,457.14f,280,300,390);
+    void_touch_combat_frame(0x10000,1016.07f,457.14f,280,300,390);
+    assert(fabsf(framing.centre-old_fit)<=.02001f);
+    assert(fabsf(framing.ratio-1)<=.02001f);
+    for(int i=0;i<100;++i) {
+        void_touch_combat_unfitted();
+        void_touch_combat_frame(0x10000,1016.07f,457.14f,280,300,390);
+    }
+    float target_ratio=fmaxf(1,(1-(457.14f-280)/768)*457.14f/280);
+    assert(fabsf(framing.ratio-target_ratio)<.00001f);
+    assert(fabsf(framing.centre-(1/target_ratio-1))<.00001f);
+    framing.transitioning=1;MEM32(0x102E0)=0; /* Idle can be represented by pose, without HUD flags. */
+    void_touch_combat_frame(0x10000,1016.07f,457.14f,280,300,390);
+    assert(!framing.transitioning);
+    MEM32(0x102E0)=0x200;MEMF(0x20070)=18;MEMF(0x20074)=-.3f;
+    camera_projection();assert(projected_centre==0); /* A later native attack close-up remains untouched. */
+    MEMF(0x20070)=42;MEMF(0x20074)=-.7853982f;
+    /* An empty battlefield is visible before placement starts on the device.
+       First live fitting must slew too, not jump by the entire HUD shift. */
+    framing.camera=0;MEM32(0x102E0)=0;MEMF(0xF74BE4)=384;
+    void_touch_combat_frame(0x10000,853.5f,384,384,0,0);
+    for(int i=0;i<4;++i)void_touch_combat_unfitted();
+    assert(framing.presented&&framing.centre==0);
+    MEM32(0x102E0)=0x1000;MEMF(0x20078)=-1.5707963f;
+    void_touch_combat_frame(0x10000,853.5f,384,250,300,350);
+    assert(framing.centre<0&&framing.centre>=-.02001f);
+    for(int i=0;i<40;++i) {
+        float previous=framing.centre;
+        void_touch_combat_unfitted();
+        void_touch_combat_frame(0x10000,853.5f,384,250,300,350);
+        camera_projection();assert(fabsf(framing.centre-previous)<=.02001f);
+    }
+    assert(fabsf(framing.centre-2*(250-384*.015f-350)/384)<.00001f);
+    /* All editions snapshot the applied render/pick lens and emit once at
+       the Present gate, with native camera storage already restored. */
+    MEM32(g_esp+4)=0x68000;MEM32(0x68400)=2;void_verbose=1;
+    camera_projection();camera_projection();
+    assert(camera_diag.valid&&camera_present_logs==0);
+    assert(camera_diag.applied_centre==projected_centre&&MEMF(0x20060)==0);
+    void_touch_combat_unfitted();
+    assert(camera_present_logs==1&&!camera_diag.valid);
+    void_touch_combat_unfitted();assert(camera_present_logs==1);
+    camera_projection();void_touch_combat_unfitted();assert(camera_present_logs==2);
+    void_verbose=0;camera_projection();void_touch_combat_unfitted();assert(camera_present_logs==2);
+    MEM32(g_esp+4)=0;
     MEMF(0x20070)=42;
     MEM32(0x10000)=0xE230E4;MEMF(0xF74BE4)=439;
     option_combat_fit=0; /* The battle switch never disables adventure HUD framing. */
@@ -531,7 +548,10 @@ int main(void) {
         void_touch_adventure_frame(0x10000,384,56,144);camera_projection();
         assert(fabsf(projected_centre-(200.0f/384-1))<.0001f&&MEMF(0x20060)==0);
     }
-    MEMF(0xF74BE4)=768;camera_projection();assert(projected_centre==0&&projected_rod==42);
+    MEMF(0xF74BE4)=768;camera_projection();
+    assert(fabsf(projected_centre-(200.0f/384-1))<.0001f&&projected_rod==42); /* Dialog canvas preserves the map lens. */
+    void_touch_adventure_frame(0x10000,768,0,768);camera_projection();
+    assert(projected_centre==0&&projected_rod==42);
     option_combat_fit=1;
     MEMF(0xF74BE4)=439;void_touch_combat_frame(0,0,0,0,0,0);
     camera_projection();assert(projected_centre==0);

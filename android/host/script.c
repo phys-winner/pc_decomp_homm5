@@ -227,7 +227,10 @@ static void start_detached(void *(*fn)(void *), void *arg)
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&thread, &attr, fn, arg)) void_log("[script] thread start failed");
+    void_native_worker_affinity_begin();
+    int create_result = pthread_create(&thread, &attr, fn, arg);
+    void_native_worker_affinity_end();
+    if (create_result) void_log("[script] thread start failed");
     pthread_attr_destroy(&attr);
 }
 

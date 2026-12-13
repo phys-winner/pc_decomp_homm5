@@ -62,7 +62,10 @@ int void_touch_battle_submit(uint32_t ticket, const void_touch_battle_grid *grid
     int result = -1;
     if (!battle_stopping && !battle_failed) {
         if (!battle_started) {
-            if (pthread_create(&battle_thread, NULL, battle_worker, NULL)) {
+            void_native_worker_affinity_begin();
+            int create_result = pthread_create(&battle_thread, NULL, battle_worker, NULL);
+            void_native_worker_affinity_end();
+            if (create_result) {
                 battle_failed = 1;
                 void_log("[touch] battle worker unavailable");
             } else battle_started = 1;

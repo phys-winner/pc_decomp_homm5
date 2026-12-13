@@ -45,6 +45,77 @@ static pthread_mutex_t vm_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t host_pages = 1;        /* guest pages per host page: 1 (4 KiB) or 4 (16 KiB) */
 static uint32_t user_top = GUEST_USER_TOP;
 
+/* Immutable archive views: retain at most 32 read-only file aliases, each at
+ * most 256 KiB. Only live requested pages appear in the guest page map. A
+ * retired address is MEM_FREE and fails range_access; stale raw pointers have
+ * no lifetime guarantee, just as when another allocation reuses that address.
+ * Every live alias remains hardware read-only. Normal exact allocations evict
+ * retired aliases before committing, so they still obtain fresh zero pages. */
+#define FILE_VIEW_SLOTS 32u
+#define FILE_VIEW_MAX (256u << 10)
+typedef struct {
+    uint32_t base, capacity, span;
+    uint64_t identity, offset, age;
+    unsigned live, reusable;
+} file_view_slot;
+static file_view_slot file_views[FILE_VIEW_SLOTS];
+static uint64_t file_view_age;
+static uint32_t file_view_claiming;
+
+/* Caller holds vm_lock. The caller has already checked ordinary allocation
+ * conflicts. Dropping retired native backing never unmaps the guest window. */
+static int file_view_evict(uint32_t address, uint32_t span)
+{
+    for (unsigned i = 0; i < FILE_VIEW_SLOTS; ++i) {
+        file_view_slot *v = &file_views[i];
+        if (!v->base || v->base == file_view_claiming || v->live ||
+            (uint64_t)address + span <= v->base || (uint64_t)v->base + v->capacity <= address) continue;
+        if (mmap(GPTR(v->base), v->capacity, PROT_NONE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) return 0;
+        memset(v, 0, sizeof *v);
+    }
+    return 1;
+}
+
+static int file_view_changed(uint32_t address, uint32_t span, int released)
+{
+    for (unsigned i = 0; i < FILE_VIEW_SLOTS; ++i) {
+        file_view_slot *v = &file_views[i];
+        if (!v->base || (uint64_t)address + span <= v->base ||
+            (uint64_t)v->base + v->capacity <= address) continue;
+        if (released) memset(v, 0, sizeof *v);
+        else if (v->live && v->reusable) {
+            /* Mutation leaves the immutable alias path. Detach once, retaining
+             * all published bytes and permissions. In particular MADV_DONTNEED
+             * followed by recommit must produce anonymous zeros, not reload the
+             * archive. No guest hand-over occurs during this rare conversion. */
+            void *saved = malloc(v->span);
+            if (!saved) return 0;
+            memcpy(saved, GPTR(v->base), v->span);
+            if (mmap(GPTR(v->base), v->capacity, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+                free(saved); return 0;
+            }
+            memcpy(GPTR(v->base), saved, v->span);
+            free(saved);
+            if (mprotect(GPTR(v->base), v->capacity, PROT_READ))
+                void_fatal("cannot restore detached archive view protection");
+            v->reusable = 0;
+        }
+    }
+    return 1;
+}
+
+/* A file alias occupies entire allocation granules even when its published
+ * view ends earlier. Reset that native tail too before forgetting the slot. */
+static uint32_t file_view_release_span(uint32_t address, uint32_t span)
+{
+    for (unsigned i = 0; i < FILE_VIEW_SLOTS; ++i)
+        if (file_views[i].base == address && file_views[i].capacity > span)
+            span = file_views[i].capacity;
+    return span;
+}
+
 uint32_t void_vm_user_top(void) { return user_top; }
 
 uint32_t void_vm_available(void)
@@ -224,6 +295,7 @@ static int reserve_exact(uint32_t address, uint32_t size, uint32_t protect)
     uint32_t g0 = address >> 16, g1 = (uint32_t)(((uint64_t)address + size + GUEST_GRANULARITY - 1) >> 16);
     if ((address & (GUEST_GRANULARITY - 1)) || g1 > (user_top >> 16) || g1 <= g0) return 0;
     for (uint32_t g = g0; g < g1; ++g) if (granule_used[g]) return 0;
+    if (!file_view_evict(address, size)) return 0;
     for (uint32_t g = g0; g < g1; ++g) granule_used[g] = 1;
     uint32_t pages = (uint32_t)(((uint64_t)size + GUEST_PAGE - 1) / GUEST_PAGE);
     set_pages(address >> 12, pages, ST_RESERVE, 0, address >> 12);
@@ -241,10 +313,12 @@ static void unreserve_metadata(uint32_t address, uint32_t span)
 
 static int unreserve(uint32_t address, uint32_t span)
 {
-    if (mmap(GPTR(address), span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+    uint32_t native_span = file_view_release_span(address, span);
+    if (mmap(GPTR(address), native_span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
         void_log("[void] cannot release guest memory %08X+%08X: %s", address, span, strerror(errno));
         return 0;
     }
+    file_view_changed(address, span, 1);
     unreserve_metadata(address, span);
     return 1;
 }
@@ -293,6 +367,86 @@ uint32_t void_vm_copy_view(const void *src, uint32_t size)
     return base;
 }
 
+/* Machine-owned entry/exit. fd is borrowed, duplicated on misses before release;
+ * identity is a process-unique immutable file incarnation, never a pathname
+ * or a reusable descriptor number. mmap/prefault happens only on a cache miss,
+ * with the machine released and pages unpublished. Hits and retirement perform
+ * no native VM operations and copy no alignment-prefix or payload bytes. */
+uint32_t void_vm_cached_file_view(int fd, uint64_t offset, uint32_t size, uint64_t identity)
+{
+    if (!identity || !size || size > FILE_VIEW_MAX || (offset & (GUEST_GRANULARITY - 1))) return 0;
+    uint32_t capacity = (size + GUEST_GRANULARITY - 1) & ~(GUEST_GRANULARITY - 1);
+    uint32_t span = (size + GUEST_PAGE - 1) & ~(GUEST_PAGE - 1);
+    pthread_mutex_lock(&vm_lock);
+    file_view_slot *slot = NULL;
+    for (unsigned i = 0; i < FILE_VIEW_SLOTS; ++i) {
+        file_view_slot *v = &file_views[i];
+        if (v->base && !v->live && v->reusable && v->identity == identity &&
+            v->offset == offset && v->capacity == capacity) {
+            file_view_claiming = v->base;
+            int ok = reserve_exact(v->base, span, PAGE_READWRITE_);
+            file_view_claiming = 0;
+            if (!ok) continue;
+            v->live = 1; v->span = span; v->age = ++file_view_age;
+            set_pages(v->base >> 12, span >> 12, ST_COMMIT, PAGE_READONLY_, v->base >> 12);
+            pthread_mutex_unlock(&vm_lock);
+            return v->base;
+        }
+        if (!v->live && (!slot || !v->base || (slot->base && v->age < slot->age))) slot = v;
+    }
+    if (!slot) { pthread_mutex_unlock(&vm_lock); return 0; }
+    /* A different immutable window can replace retired backing directly at
+     * the same address. Avoid an anonymous reset under the machine lock; the
+     * single file remap below runs outside it. Prefer equal-capacity slabs. */
+    if (slot->base && slot->capacity != capacity)
+        for (unsigned i = 0; i < FILE_VIEW_SLOTS; ++i)
+            if (file_views[i].base && !file_views[i].live && file_views[i].capacity == capacity) {
+                slot = &file_views[i]; break;
+            }
+    uint32_t base = slot->base && slot->capacity == capacity ? slot->base : 0;
+    if (!base && slot->base && !file_view_evict(slot->base, slot->capacity)) {
+        pthread_mutex_unlock(&vm_lock); return 0;
+    }
+    if (!base) base = find_free(span, 0);
+    file_view_claiming = slot->base == base ? base : 0;
+    int reserved = base && reserve_exact(base, span, PAGE_READWRITE_);
+    file_view_claiming = 0;
+    if (!reserved) {
+        pthread_mutex_unlock(&vm_lock); return 0;
+    }
+    file_view_slot previous = *slot;
+    *slot = (file_view_slot){.base=base, .capacity=capacity, .span=span, .identity=identity,
+                            .offset=offset, .age=++file_view_age, .live=2, .reusable=1};
+    set_pages(base >> 12, span >> 12, ST_FREE, 0, 0);
+    int owned_fd = dup(fd);
+    if (owned_fd < 0) {
+        *slot = previous; unreserve_metadata(base, span);
+        pthread_mutex_unlock(&vm_lock); return 0;
+    }
+    pthread_mutex_unlock(&vm_lock);
+    void_blocking_begin();
+    int flags = MAP_PRIVATE | MAP_FIXED;
+#ifdef MAP_POPULATE
+    flags |= MAP_POPULATE;
+#endif
+    int ok = mmap(GPTR(base), capacity, PROT_READ, flags, owned_fd, (off_t)offset) != MAP_FAILED;
+    close(owned_fd);
+    if (!ok && mmap(GPTR(base), capacity, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED)
+        void_fatal("cannot reset unpublished cached view");
+    void_blocking_end();
+    pthread_mutex_lock(&vm_lock);
+    if (ok) {
+        slot->live = 1;
+        set_pages(base >> 12, span >> 12, ST_COMMIT, PAGE_READONLY_, base >> 12);
+    } else {
+        memset(slot, 0, sizeof *slot);
+        unreserve_metadata(base, span);
+    }
+    pthread_mutex_unlock(&vm_lock);
+    return ok ? base : 0;
+}
+
 uint32_t void_vm_alloc(uint32_t address, uint32_t size, uint32_t type, uint32_t protect)
 {
     if (!size || !(type & (MEM_COMMIT_ | MEM_RESERVE_)) || !valid_protect(protect)) {
@@ -337,6 +491,9 @@ uint32_t void_vm_alloc(uint32_t address, uint32_t size, uint32_t type, uint32_t 
             }
         }
         uint32_t start = first << 12, span = (last - first + 1) << 12;
+        if (!file_view_changed(start, span, 0)) {
+            pthread_mutex_unlock(&vm_lock); void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return 0;
+        }
         if (!commit_range(start, span, protect)) { pthread_mutex_unlock(&vm_lock); return 0; }
         for (uint32_t p = first; p <= last; ++p) { page_state[p] = ST_COMMIT; page_protect[p] = (uint16_t)protect; }
         result = start;
@@ -391,6 +548,9 @@ int void_vm_free(uint32_t address, uint32_t size, uint32_t type)
         for (uint32_t p = first; p <= last; ++p) {
             if (page_state[p] == ST_FREE) { pthread_mutex_unlock(&vm_lock); void_set_last_error(ERROR_INVALID_ADDRESS_); return 0; }
         }
+        if (!file_view_changed(first << 12, (last - first + 1) << 12, 0)) {
+            pthread_mutex_unlock(&vm_lock); void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return 0;
+        }
         decommit_range(first, last);
         for (uint32_t p = first; p <= last; ++p) { page_state[p] = ST_RESERVE; page_protect[p] = 0; }
     } else {
@@ -412,6 +572,9 @@ int void_vm_protect(uint32_t address, uint32_t size, uint32_t protect, uint32_t 
         if (page_state[p] != ST_COMMIT) { pthread_mutex_unlock(&vm_lock); void_set_last_error(ERROR_INVALID_ADDRESS_); return 0; }
     }
     if (old) *old = page_protect[first];
+    if (!file_view_changed(first << 12, (last - first + 1) << 12, 0)) {
+        pthread_mutex_unlock(&vm_lock); void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return 0;
+    }
     if (!host_protect(first, last, host_prot(protect))) {
         pthread_mutex_unlock(&vm_lock);
         void_set_last_error(ERROR_INVALID_PARAMETER_);
@@ -501,6 +664,14 @@ int void_vm_unmap_file(uint32_t address)
     address &= ~(GUEST_PAGE - 1);
     if (address >= user_top) return void_vm_free(address, 0, MEM_RELEASE_);
     pthread_mutex_lock(&vm_lock);
+    for (unsigned i = 0; i < FILE_VIEW_SLOTS; ++i) {
+        file_view_slot *v = &file_views[i];
+        if (v->base != address || v->live != 1 || !v->reusable) continue;
+        v->live = 0; v->age = ++file_view_age;
+        unreserve_metadata(address, v->span);
+        pthread_mutex_unlock(&vm_lock);
+        return 1;
+    }
     uint32_t page = address >> 12, end = page;
     if (page_state[page] != ST_COMMIT || page_alloc[page] != page) goto locked_fallback;
     while (end < PAGES && page_state[end] != ST_FREE && page_alloc[end] == page) {
@@ -510,6 +681,7 @@ int void_vm_unmap_file(uint32_t address)
         ++end;
     }
     uint32_t span = (end - page) << 12;
+    uint32_t native_span = file_view_release_span(address, span);
     /* Revoke raw guest accesses while still owning the machine and vm_lock.
      * host_protect rounds to host pages and rolls back a partial failure. */
     if (!host_protect(page, end - 1, PROT_NONE)) {
@@ -523,12 +695,12 @@ int void_vm_unmap_file(uint32_t address)
     memset(page_state + page, ST_FREE, end - page);
     pthread_mutex_unlock(&vm_lock);
     void_blocking_begin();
-    int ok = mmap(GPTR(address), span, PROT_NONE,
+    int ok = mmap(GPTR(address), native_span, PROT_NONE,
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
     int error = errno;
     void_blocking_end();
     pthread_mutex_lock(&vm_lock);
-    if (ok) unreserve_metadata(address, span);
+    if (ok) { file_view_changed(address, span, 1); unreserve_metadata(address, span); }
     else {
         /* Restore host permissions from retained metadata before publishing COMMIT. */
         uint32_t host_end = (end + host_pages - 1) / host_pages * host_pages;

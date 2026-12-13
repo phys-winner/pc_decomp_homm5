@@ -118,7 +118,10 @@ static void audio_log_start(void)
     int expected = 0;
     if (!atomic_compare_exchange_strong(&audio_log_state, &expected, 1)) return;
     pthread_t worker;
-    if (sem_init(&audio_log_ready, 0, 0) || pthread_create(&worker, NULL, audio_log_worker, NULL)) {
+    void_native_worker_affinity_begin();
+    int create_failed = sem_init(&audio_log_ready, 0, 0) || pthread_create(&worker, NULL, audio_log_worker, NULL);
+    void_native_worker_affinity_end();
+    if (create_failed) {
         atomic_store(&audio_log_state, 3);
         void_log("[aaudio] diagnostic worker failed: %d", errno);
         return;
@@ -493,7 +496,9 @@ static aaudio_result_t device_create(AAudioStream **out, int32_t rate, int low)
     if (builder_set_content) builder_set_content(builder, 2);     /* AAUDIO_CONTENT_TYPE_MUSIC */
     AAudioStreamBuilder_setDataCallback(builder, data_callback, NULL);
     AAudioStreamBuilder_setErrorCallback(builder, error_callback, NULL);
+    void_native_worker_affinity_begin();
     result = AAudioStreamBuilder_openStream(builder, out);
+    void_native_worker_affinity_end();
     AAudioStreamBuilder_delete(builder);
     if (result != AAUDIO_OK) { *out = NULL; return result; }
     if (AAudioStream_getFormat(*out) != AAUDIO_FORMAT_PCM_I16 || AAudioStream_getChannelCount(*out) != 2 ||
@@ -565,7 +570,9 @@ static void stream_open(int64_t now, uint64_t pause, AAudioStream *opened, int o
     stream_frames = 0;                           /* no callback runs before the start */
     age_tail = atomic_load(&age_head);
     if (fault_stalls) { --fault_stalls; atomic_store(&callback_stop, 1); }
+    void_native_worker_affinity_begin();
     result = AAudioStream_requestStart(s);
+    void_native_worker_affinity_end();
     if (result != AAUDIO_OK) { open_failed(now, result); return; }
     stream_epoch = pause;
     stream_started_ns = now;
@@ -791,7 +798,10 @@ static void poker_start(void)
     int expected = 0;
     if (!atomic_compare_exchange_strong(&poke_ready, &expected, 1)) return;
     pthread_t thread;
-    if (sem_init(&poke_sem, 0, 0) || pthread_create(&thread, NULL, poker_main, NULL)) {
+    void_native_worker_affinity_begin();
+    int create_failed = sem_init(&poke_sem, 0, 0) || pthread_create(&thread, NULL, poker_main, NULL);
+    void_native_worker_affinity_end();
+    if (create_failed) {
         atomic_store(&urgency, 0);
         return;
     }

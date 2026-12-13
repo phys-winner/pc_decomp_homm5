@@ -54,6 +54,60 @@ static void sanctuary_quick_combat_init(void)
     if (original_hero_quick_combat) void_dispatch_add(0x00B5AB50u, hero_quick_combat);
 }
 
+/* Battle-start camera turn: after deployment the combat camera operator (pose with
+   FOV 54 and far plane 500; the adventure camera uses 50 / 1000) eases its yaw from
+   -pi/2 to 0 in CCameraOperator::Update. Its timestamp does not advance there, so the
+   ease steps a fixed 50 ms per rendered frame and is slow at low FPS. A large
+   angle-only glide of that operator is snapped to its target (camera+0x70 pose =
+   operator+0x118) before the original Update applies it; small user-driven
+   rotations keep their ease. */
+#if defined(HOMM5_EDITION)
+#define CAMDIAG_HOF (HOMM5_EDITION[0] == 'h')
+#define CAMDIAG_VANILLA (HOMM5_EDITION[0] == 'v')
+#else
+#define CAMDIAG_HOF 0
+#define CAMDIAG_VANILLA 0
+#endif
+static void_fn original_camera_update;
+
+static float camera_absf(float v) { return v < 0 ? -v : v; }
+
+static void camera_update_snap(void)
+{
+    uint32_t op = g_ecx;
+    if (void_vm_readable(op, 0x140) && void_vm_readable(MEM32(op + 0x114), 0x98)) {
+        uint32_t pos = MEM32(op + 0x114) + 0x70u, tgt = op + 0x118u;
+        float fov = MEMF(tgt + 16), far_plane = MEMF(tgt + 24);
+        if (camera_absf(fov - 54.0f) < 0.01f && camera_absf(far_plane - 500.0f) < 0.5f) {
+            float angle = 0.0f, other = 0.0f;
+            for (int i = 0; i < 10; ++i) {
+                float d = camera_absf(MEMF(pos + 4u * i) - MEMF(tgt + 4u * i));
+                if (i >= 1 && i <= 3) { if (d > angle) angle = d; }
+                else if (d > other) other = d;
+            }
+            if (angle >= 1.0f && other < 0.05f) {
+                static unsigned logs;
+                if (logs < 16) {
+                    ++logs;
+                    void_log("[combat] battle camera turn snapped op=%08X yaw %.2f -> %.2f", op,
+                             MEMF(pos + 8), MEMF(tgt + 8));
+                }
+                for (int i = 0; i < 10; ++i) MEM32(pos + 4u * i) = MEM32(tgt + 4u * i);
+            }
+        }
+    }
+    original_camera_update();
+}
+
+static void camera_diag_init(void)
+{
+    if (original_camera_update) return;
+    uint32_t update = CAMDIAG_HOF ? 0x00763640u : CAMDIAG_VANILLA ? 0x00768770u : 0x007D4EE0u;
+    original_camera_update = void_dispatch_find(update);
+    if (original_camera_update) void_dispatch_add(update, camera_update_snap);
+    void_log("[combat] camera turn snap %s %08X", original_camera_update ? "hooked" : "not hooked", update);
+}
+
 static void enumerate_test_callback(void)
 {
     if (MEM32(g_esp + 4) || !void_vm_readable(MEM32(g_esp + 8), 1) || MEM32(g_esp + 16) != 0x12345678u)
@@ -122,6 +176,7 @@ int void_game_main(const char *game, const char *data, const char *images, int s
 #ifdef __ANDROID__
     void_log_system_info();
 #endif
+    void_core_fight_report();
     if (!void_guest_reserve()) return 65;
     void_threads_init();
     void_dispatch_init();
@@ -141,6 +196,7 @@ int void_game_main(const char *game, const char *data, const char *images, int s
         void_log("[selftest] imports and process TLS initialized; entry %08X, result %d", entry, code);
     } else {
         sanctuary_quick_combat_init();
+        camera_diag_init();
         void_touch_engine_init();
         void_highlight_init();
         void_input_script_start();

@@ -5,7 +5,7 @@ import unittest
 
 from test_d3d_lifecycle import function
 from test_static_tls import ROOT, compile_probe
-from test_touch_scale import HARNESS, LEGACY_CINEMATIC_HARNESS
+from test_touch_scale import HARNESS, LEGACY_CINEMATIC_HARNESS, portable_scale
 
 sys.path.insert(0, str(ROOT / "tools"))
 import port_patches
@@ -300,7 +300,7 @@ class HeroSafeAreaTest(unittest.TestCase):
         marker = '    puts("PASS native UI scale:'
         self.assertEqual(harness.count(marker), 1)
         harness = harness.replace(marker, ROOT_PROBE + marker)
-        return harness, source
+        return harness, portable_scale(source)
 
     def test_native_root_and_children_keep_full_width_canvas(self):
         harness, source = self.root_fixture()

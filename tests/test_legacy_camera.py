@@ -49,6 +49,24 @@ def engine_harness(edition, addresses):
 
 
 class LegacyCameraTest(unittest.TestCase):
+    def test_projection_entry_matches_generated_camera_abi(self):
+        # Independently pin the original projection entry, camera fields and
+        # RET 8 ABI rather than accepting a self-consistent address-map typo.
+        for edition, entry, unit in (('vanilla', '00760E50', 'game_0284.c'),
+                                      ('hof', '0075BAE0', 'game_0279.c')):
+            with self.subTest(edition=edition):
+                contract = port_patches.load_contract(edition)
+                self.assertEqual(contract['addresses']['007CD0C0'], entry)
+                source = (ROOT / 'generated' / edition / 'game-x86' / unit).read_text()
+                body = source.split('void sub_' + entry + '(void) {', 1)[1].split('\n}', 1)[0]
+                self.assertIn('esi = ecx;', body)
+                self.assertIn('MEM32(esi + 0x60)', body)
+                self.assertIn('MEM32(esi + 0x80)', body)
+                self.assertIn('ret 8 */', body)
+                self.assertEqual(body.count('RECOMP_CALL('), 2)
+                patches = contract['layout_patches']['android/host/touch_camera.c']
+                self.assertTrue(all(len(p['old']) < 2000 and len(p['new']) < 2000 for p in patches))
+
     def test_adventure_home_matches_each_native_distance_angles_and_fov(self):
         native = {
             'toe': (0xF339F0, 0xF339F4, 0xF339F8, 0xF33A00),

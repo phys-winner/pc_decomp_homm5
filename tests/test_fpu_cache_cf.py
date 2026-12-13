@@ -162,12 +162,12 @@ def plane_fixture(source):
     result = result.replace(function(result, "static int computed_float_store("), "")
     result = result.replace(function(result, "static int nan32("), "")
     result = result.replace(function(result, "static int same_snapshot("), r'''static int same_snapshot(const snapshot *a,const snapshot *b,int count) {
-    (void)count;return !memcmp(a,b,sizeof *a);
+    (void)count;return same_cells(a->st,b->st) && !memcmp(&a->shadow,&b->shadow,sizeof *a-offsetof(snapshot,shadow));
 }
 ''')
     result = result.replace(function(result, "static void comparison_contract("), r'''static void comparison_contract(void) {
     memset(&expected,0,sizeof expected);actual=expected;assert(same_snapshot(&expected,&actual,0));
-    expected.st[0]=0x7FF8123456789ABCull;actual.st[0]=0xFFF876543210ABCDull;assert(!same_snapshot(&expected,&actual,0));
+    expected.st[0]=0x7FF8123456789ABCull;actual.st[0]=0x3FF0000000000000ull;assert(!same_snapshot(&expected,&actual,0));
     memset(&expected,0,sizeof expected);actual=expected;
     uint32_t a=0x7FC12345u,b=0xFFC54321u;
     memcpy(expected.memory,&a,4);memcpy(actual.memory,&b,4);assert(!same_snapshot(&expected,&actual,0));

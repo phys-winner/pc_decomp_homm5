@@ -22,12 +22,17 @@ HARNESS = r'''
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 static unsigned char memory[0x11070000];
 #define VOID_GUEST_BASE ((uintptr_t)memory)
 #include "runtime.h"
 uint32_t g_eax,g_ecx,g_edx,g_esp,g_ebx,g_esi,g_edi,g_ebp;
 double g_st[8];int g_fp_top,void_fpu_cmp;uint16_t g_fpu_cw;int64_t g_st_i64[8];
+uint16_t g_fpu_sw, g_fpu_tw = 0xffff; unsigned g_fpu_top_bias;
+void void_lift_trap(uint32_t address, const char *instruction) { fprintf(stderr, "LIFT TRAP %08X %s\n", address, instruction ? instruction : ""); abort(); }
+int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc) { (void)memory; (void)bytes; (void)write; (void)pc; return 1; }
+void void_log(const char *fmt, ...) { (void)fmt; }
 uint64_t g_mm[8];xmm_t g_xmm[8];uint32_t g_mxcsr;
 uint32_t g_flag_k,g_flag_a,g_flag_b,g_flag_cf,g_cur_func;
 uint32_t g_enter_trace[1024],g_enter_idx;
@@ -95,7 +100,7 @@ typedef struct {
     uint32_t registers[8],flags[4],cur,enter_idx,enter[1024];
     uint32_t icall_idx,icall[ICALL_TRACE_SIZE],from[ICALL_TRACE_SIZE];
     uint64_t st[8],mm[8];int64_t shadows[8];xmm_t xmm[8];
-    int top,cmp;uint16_t cw;uint32_t mxcsr,backedges;
+    int top,cmp;uint16_t cw,sw,tw;uint32_t bias,mxcsr,backedges;
     unsigned char memory[0x42000];uint32_t error;uint8_t callback_gate;
 } saved;
 static saved initial,expected,actual;
@@ -106,7 +111,7 @@ static void take(saved *s) {
     memcpy(s->registers,regs,sizeof regs);memcpy(s->flags,flags,sizeof flags);
     memcpy(s->st,g_st,sizeof g_st);memcpy(s->shadows,g_st_i64,sizeof g_st_i64);
     memcpy(s->mm,g_mm,sizeof g_mm);memcpy(s->xmm,g_xmm,sizeof g_xmm);
-    s->top=g_fp_top;s->cmp=void_fpu_cmp;s->cw=g_fpu_cw;s->mxcsr=g_mxcsr;s->cur=g_cur_func;
+    s->top=g_fp_top;s->cmp=void_fpu_cmp;s->cw=g_fpu_cw;s->sw=g_fpu_sw;s->tw=g_fpu_tw;s->bias=g_fpu_top_bias;s->mxcsr=g_mxcsr;s->cur=g_cur_func;
     s->backedges=g_backedges;s->callback_gate=MEM8(0x1106BFC8);
     s->enter_idx=g_enter_idx;memcpy(s->enter,g_enter_trace,sizeof s->enter);
     s->icall_idx=g_icall_trace_idx;memcpy(s->icall,g_icall_trace,sizeof s->icall);
@@ -119,7 +124,7 @@ static void restore(const saved *s) {
     g_flag_k=s->flags[0];g_flag_a=s->flags[1];g_flag_b=s->flags[2];g_flag_cf=s->flags[3];
     memcpy(g_st,s->st,sizeof g_st);memcpy(g_st_i64,s->shadows,sizeof g_st_i64);
     memcpy(g_mm,s->mm,sizeof g_mm);memcpy(g_xmm,s->xmm,sizeof g_xmm);
-    g_fp_top=s->top;void_fpu_cmp=s->cmp;g_fpu_cw=s->cw;g_mxcsr=s->mxcsr;g_cur_func=s->cur;
+    g_fp_top=s->top;void_fpu_cmp=s->cmp;g_fpu_cw=s->cw;g_fpu_sw=s->sw;g_fpu_tw=s->tw;g_fpu_top_bias=s->bias;g_mxcsr=s->mxcsr;g_cur_func=s->cur;
     g_backedges=s->backedges;MEM8(0x1106BFC8)=s->callback_gate;
     g_enter_idx=s->enter_idx;memcpy(g_enter_trace,s->enter,sizeof s->enter);
     g_icall_trace_idx=s->icall_idx;memcpy(g_icall_trace,s->icall,sizeof s->icall);
@@ -443,6 +448,7 @@ int main(void) {
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as tmp, patch.object(BUILDER, "OUT", Path(tmp)), \
                 patch.object(BUILDER, "direct_jump_tables", side_effect=lambda text, image: text), \
                 patch.object(BUILDER, "module_image", return_value=None), \
+                patch.object(BUILDER, "db_native_routes", side_effect=lambda text, *args, **kwargs: text), \
                 patch("native_routes.apply_native_routes", side_effect=lambda text, *args, **kwargs: (text, [], [])):
             seen = set()
             for filename in ("fmod_0013.c", "fmod_0014.c", "fmod_0015.c", "recomp_dispatch.c"):

@@ -164,6 +164,55 @@
       }
     },
     {
+      "key": "core_fight",
+      "type": "choice",
+      "default": "off",
+      "defaultWhen": [
+        { "os": "hyperos", "value": "auto" }
+      ],
+      "choices": [
+        {
+          "value": "off",
+          "title": {
+            "en": "Off (prime core only)",
+            "ru": "Выкл. (только prime-ядро)",
+            "de": "Aus (nur Prime-Kern)",
+            "pl": "Wył. (tylko rdzeń prime)"
+          }
+        },
+        {
+          "value": "auto",
+          "title": {
+            "en": "Auto: fast cores when Android moves the game",
+            "ru": "Авто: быстрые ядра, если Android сдвигает игру",
+            "de": "Auto: schnelle Kerne, wenn Android das Spiel verschiebt",
+            "pl": "Auto: szybkie rdzenie, gdy Android przenosi grę"
+          }
+        },
+        {
+          "value": "pool",
+          "title": {
+            "en": "Always use the fast-core pool",
+            "ru": "Всегда пул быстрых ядер",
+            "de": "Immer die schnellen Kerne verwenden",
+            "pl": "Zawsze pula szybkich rdzeni"
+          }
+        }
+      ],
+      "title": {
+        "en": "CPU: fast-core pool fallback",
+        "ru": "CPU: запасной пул быстрых ядер",
+        "de": "CPU: Ausweichen auf schnelle Kerne",
+        "pl": "CPU: zapasowa pula szybkich rdzeni"
+      },
+      "hint": {
+        "en": "The game keeps its main work on the fastest core. Some firmware (HyperOS) keeps moving it away from that core. Auto switches to all fast cores after it sees this; on by default on HyperOS. Restart the game after changing this setting.",
+        "ru": "Игра держит основную работу на самом быстром ядре. Некоторые прошивки (HyperOS) постоянно уводят её с этого ядра. «Авто» переходит на все быстрые ядра, когда это замечено; на HyperOS включено по умолчанию. После изменения перезапустите игру.",
+        "de": "Das Spiel hält seine Hauptarbeit auf dem schnellsten Kern. Manche Firmware (HyperOS) verschiebt es ständig von diesem Kern. Auto wechselt auf alle schnellen Kerne, sobald das erkannt wird; unter HyperOS standardmäßig an. Starten Sie das Spiel nach einer Änderung neu.",
+        "pl": "Gra trzyma główną pracę na najszybszym rdzeniu. Niektóre systemy (HyperOS) ciągle ją z niego przenoszą. Auto przełącza na wszystkie szybkie rdzenie, gdy to wykryje; w HyperOS domyślnie włączone. Po zmianie uruchom grę ponownie."
+      }
+    },
+    {
       "key": "adpf",
       "type": "bool",
       "default": "1",

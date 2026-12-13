@@ -32,15 +32,22 @@ void void_curve_native_word(void)
         MEM16(edx)=(uint16_t)ecx;
         ecx=POP32_VAL(esp);
     } else {
-        double time=MEMF(esp+8);
+        /* fld before the esi push: [esp+8] is still the caller's time. */
+        fp_push(*(float*)&MEM32(esp+8));
         PUSH32(esp,esi);
-        time=fp_pc(time-(double)MEMF(0x00E0AB70u));
+        g_st_i64[0]=0;
+        _st[0]-=(double)MEMF(0x00E0AB70u);
+        _st[0]=fp_pc(_st[0]);
+        double time=_st[0];
+        (void)time;
         esi=(uint32_t)(int32_t)(int16_t)eax;
         PUSH32(esp,edi);
         edi=0;
-        MEMF(esp+0x10)=fp_f32(time);
+        { float _v=fp_f32(fp_pop()); *(float*)ADDR(esp+0x10)=_v; }
         --esi;
-        MEM32(esp+8)=(uint32_t)(int32_t)fp_to_int((double)MEMF(esp+0x10));
+        fp_push(*(float*)&MEM32(esp+0x10)); /* curve-fist-word */
+        { uint64_t _q=lift32_fist_status(_st[0],g_st_i64[0],32,_fpu_cw,0);
+          lift32_write(ADDR(esp+8),_q,4); (void)fp_pop(); }
         if((int32_t)esi>1) {
             PUSH32(esp,ebx);
             ebx=MEM32(ecx+2);
@@ -89,15 +96,21 @@ void void_curve_native_scalar(void)
         MEM32(edx)=ecx;
         esp+=8;
     } else {
-        double time=MEMF(esp+0xC);
+        fp_push(*(float*)&MEM32(esp+0xC));
         PUSH32(esp,esi);
-        time=fp_pc(time-(double)MEMF(0x00E0AB70u));
+        g_st_i64[0]=0;
+        _st[0]-=(double)MEMF(0x00E0AB70u);
+        _st[0]=fp_pc(_st[0]);
+        double time=_st[0];
+        (void)time;
         esi=(uint32_t)(int32_t)(int16_t)eax;
         PUSH32(esp,edi);
         edi=0;
-        MEMF(esp+8)=fp_f32(time);
+        { float _v=fp_f32(fp_pop()); *(float*)ADDR(esp+8)=_v; }
         --esi;
-        MEM32(esp+0xC)=(uint32_t)(int32_t)fp_to_int((double)MEMF(esp+8));
+        fp_push(*(float*)&MEM32(esp+8)); /* curve-fist-scalar */
+        { uint64_t _q=lift32_fist_status(_st[0],g_st_i64[0],32,_fpu_cw,0);
+          lift32_write(ADDR(esp+0xC),_q,4); (void)fp_pop(); }
         if((int32_t)esi>1) {
             PUSH32(esp,ebx);
             ebx=MEM32(ecx+2);
@@ -126,25 +139,38 @@ void void_curve_native_scalar(void)
         eax=(uint32_t)(int32_t)(int16_t)MEM16(ecx);
         MEM32(esp+0xC)=eax;
         esi-=eax;
-        double ratio=(double)(int32_t)MEM32(esp+0xC);
+        fp_push((double)(int32_t)MEM32(esp+0xC));
         edi=POP32_VAL(esp);
-        ratio=fp_pc((double)MEMF(esp+0x10)-ratio);
+        g_st_i64[0]=0;
+        _st[0]=(double)MEMF(esp+0x10)-_st[0];
+        _st[0]=fp_pc(_st[0]);
         MEM32(esp+0x10)=esi;
         esi=POP32_VAL(esp);
-        ratio=fp_pc(ratio/(double)(int32_t)MEM32(esp+0xC));
-        void_fpu_cmp=FPU_CMP(ratio,(double)MEMF(0x00E0A7E4u));
+        g_st_i64[0]=0;
+        _st[0]=_st[0]/(double)(int32_t)MEM32(esp+0xC);
+        _st[0]=fp_pc(_st[0]);
+        void_fpu_cmp=FPU_CMP(_st[0],(double)MEMF(0x00E0A7E4u));
         eax=curve_status(eax,void_fpu_cmp);
-        if(!((eax>>8)&0x41u))ratio=MEMF(0x00E0A7E4u);
-        else {
-            void_fpu_cmp=FPU_CMP(ratio,(double)MEMF(0x00E0BE10u));
+        if(!((eax>>8)&0x41u)) {
+            fp_occupy(0); fp_pop();
+            fp_push(*(float*)&MEM32(0x00E0A7E4u));
+        } else {
+            void_fpu_cmp=FPU_CMP(_st[0],(double)MEMF(0x00E0BE10u));
             eax=curve_status(eax,void_fpu_cmp);
-            if(!RECOMP_PF(((eax>>8)&5u)<<24,24))ratio=MEMF(0x00E0BE10u);
+            if(!RECOMP_PF(((eax>>8)&5u)<<24,24)) {
+                fp_occupy(0); fp_pop();
+                fp_push(*(float*)&MEM32(0x00E0BE10u));
+            }
         }
-        double low=fp_pc((double)MEMF(0x00E0A7E4u)-ratio);
+        fp_push(*(float*)&MEM32(0x00E0A7E4u));
         eax=MEM32(esp+0x10);
-        low=fp_pc(low*(double)MEMF(ecx+2));
-        double high=fp_pc(ratio*(double)MEMF(edx+2));
-        MEMF(eax)=fp_f32(fp_pc(low+high));
+        g_st_i64[0]=0; _st[0]-=_st[1]; _st[0]=fp_pc(_st[0]);
+        /* ADDR, not MEMF: the lifted fmul keeps the memory NaN's payload. */
+        g_st_i64[0]=0; _st[0]*=(double)*(float*)ADDR(ecx+2); _st[0]=fp_pc(_st[0]);
+        fp_xch(1);
+        g_st_i64[0]=0; _st[0]*=(double)*(float*)ADDR(edx+2); _st[0]=fp_pc(_st[0]);
+        g_st_i64[1]=0; { double _v=fp_pop(); _st[0]+=_v; } _st[0]=fp_pc(_st[0]);
+        { float _v=fp_f32(fp_pop()); *(float*)ADDR(eax)=_v; }
         esp+=8;
     }
     X87_CHECK_EXIT(0x00BF60E0u,0,0,0);

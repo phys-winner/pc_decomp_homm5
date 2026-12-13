@@ -38,6 +38,8 @@ static unsigned char memory[0x1000000];
 #define ERROR_NOT_ENOUGH_MEMORY_ 8u
 #define ERROR_ACCESS_DENIED_ 5u
 typedef int64_t off_t;
+static int dup(int fd){return fd;}
+static int close(int fd){(void)fd;return 0;}
 typedef int pthread_mutex_t;
 #define PTHREAD_MUTEX_INITIALIZER 0
 static unsigned char cpu_protect[1u<<20];

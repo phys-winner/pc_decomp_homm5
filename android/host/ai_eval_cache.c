@@ -1,4 +1,5 @@
-/* Combat AI position evaluation without re-asking the same unit abilities (ToE 3.1 only).
+/* Combat AI position evaluation without re-asking the same unit abilities.
+ * Legacy editions default to the lifted path until their evaluation windows are proved.
  *
  * The combat AI thinks synchronously on the game thread ("CombatAI start think", 0x008D6A70): for every
  * candidate command it applies the command (0x00B0F550), scores the resulting position with
@@ -16,7 +17,14 @@
  * and when it ends, so no answer crosses a command or a real game change. Exact results matter: LAN
  * battles compare combat checksums with the original game.
  *
- * Flag files in the user data folder: `ai_cache_off` keeps the original path (A/B measurements),
+ * The read-only call-path argument above is ToE's. Vanilla's 00838580 also
+ * evaluates two sides (00838180), but generation boundaries alone do not prove
+ * that every virtual prediction callback leaves effects and unit lifetimes
+ * unchanged within that window. Its positive check-mode run is runtime evidence,
+ * not a whole-program immutability proof. Keep that legacy acceptance open.
+ *
+ * Flag files in the user data folder: `ai_cache_on` opts Vanilla into the unproved memo window;
+ * `ai_cache_off` keeps the original path (A/B measurements),
  * `ai_cache_check` runs the original on every hit too and logs each differing answer. */
 #include "host.h"
 #include <stdio.h>
@@ -24,7 +32,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifndef HOMM5_LEGACY_UI
 
 #define HAS_ABILITY_THUNK 0x008AECE0u
 #define CACHE_BITS 12
@@ -48,12 +55,53 @@ static struct { uint64_t calls, mismatches, flag_diffs, memo_hits, memo_mismatch
 static void has_ability(void);
 static void next_generation(void);
 
+#ifndef HOMM5_LEGACY_UI
 static void effect_install(void);
+#else
+/* Exact-count edition layout anchor. The wrapper always executes the original score,
+ * including HoF's ret 16; no legacy score record layout is synthesized. */
+#define AI_SCORE_PROLOGUE "\x83\xec\x0c\x53\x33\xdb\x55\x56"
+static int legacy_ai_valid(void)
+{
+    const uint32_t score = 0x00BFC2A0u;
+    return void_vm_readable(score, 8) && !memcmp((const void *)ADDR(score), AI_SCORE_PROLOGUE, 8) &&
+        void_vm_readable(HAS_ABILITY_THUNK, 8) &&
+        !memcmp((const void *)ADDR(HAS_ABILITY_THUNK), "\x2b\x49\xfc\xe9", 4) &&
+        HAS_ABILITY_THUNK + 8u + MEM32(HAS_ABILITY_THUNK + 4u) == 0x008A34C0u;
+}
+#endif
 
 static void install(void)
 {
     char path[512];
+#ifndef HOMM5_LEGACY_UI
     effect_install();
+#else
+    /* HoF's mapped 00A13AA0 score has a different provider/argument path from
+     * Vanilla 00838580. Active duel AI did not exercise this memo window.
+     * Until its live scope and effect-list immutability are proved, leave both
+     * the score and HasAbility on their original paths (also in check mode). */
+#ifdef HOMM5_EDITION
+    if (HOMM5_EDITION[0] == 'h') {
+#else
+    {
+#endif
+        mode = -1;
+        void_log("[ai-cache] off: legacy evaluation window unverified");
+        return;
+    }
+    snprintf(path, sizeof path, "%s/ai_cache_on", void_data_dir());
+    if (access(path, F_OK)) {
+        mode = -1;
+        void_log("[ai-cache] off: legacy evaluation window unverified");
+        return;
+    }
+    if (!legacy_ai_valid()) {
+        mode = -1;
+        void_log("[ai-cache] legacy signature mismatch; lifted fallback");
+        return;
+    }
+#endif
     snprintf(path, sizeof path, "%s/ai_cache_off", void_data_dir());
     if (!access(path, F_OK)) { mode = -1; void_log("[ai-cache] off (ai_cache_off)"); return; }
     original_has_ability = void_dispatch_find(HAS_ABILITY_THUNK);
@@ -99,7 +147,12 @@ static void has_ability(void)
     original_has_ability();
     if (hit) {   /* check mode */
         ++stats.hits;
-        if ((uint8_t)e->eax != (uint8_t)g_eax && stats.mismatches++ < 32)
+#ifdef HOMM5_LEGACY_UI
+        int differs = e->eax != g_eax || e->ecx != g_ecx || e->edx != g_edx;
+#else
+        int differs = (uint8_t)e->eax != (uint8_t)g_eax;
+#endif
+        if (differs && stats.mismatches++ < 32)
             void_log("[ai-cache] MISMATCH unit %08X ability %u: cached %u, now %u (caller %08X)",
                      self, id, e->eax & 255u, g_eax & 255u, ret);
         return;
@@ -148,6 +201,7 @@ void sub_00BFC2A0(void)
     }
 }
 
+#ifndef HOMM5_LEGACY_UI
 /* Text lookup by key (0x00BCB7B0, thiscall, ecx = std::string key, plain `ret`): a linear strncmp
  * scan of every text entry of the RPG root (28-byte entries at [root+0x74..0x78]); returns a pointer
  * to the entry value (entry + 16) or the static empty string 0x010436CC. The AI's can-cast predicate

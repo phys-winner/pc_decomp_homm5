@@ -122,7 +122,10 @@ def prepare_inputs(out, inputs):
         plan = Plan(protocol_path / "x87.json", edition=edition)
         body = apply_x87(body, plan).decode()
         assert body.count("fp_pc(") == 6, "expected six transformed precision sites"
-        assert "double _x87s0" in body, "VM x87 localization plan unavailable or stale"
+        # sub_004C8CB0 contains lift32_ and fp_occupy, so x87_locals refuses it
+        # (SKIP_BODY). The replayed body stays on the global stack.
+        assert "double _x87s0" not in body, "VM body was localized despite lift32_/fp_occupy"
+        assert "fp_push(" in body and "lift32_status" in body, "VM x87 window form missing"
         body = body.replace(f"void {symbol}(void)", f"void lifted_{short}(void)", 1)
         helpers.update(int(va, 16) for va in re.findall(r"RECOMP_CALL_P\(sub_([0-9A-Fa-f]+),", body))
         body = re.sub(r"RECOMP_CALL_P\(sub_([0-9A-Fa-f]+),\s*", r"host_call_p(0x\1, ", body)

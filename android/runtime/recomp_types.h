@@ -81,6 +81,8 @@ extern VOID_HIDDEN double   g_st[8];
 #endif
 extern VOID_HIDDEN int      g_fp_top;
 extern VOID_HIDDEN uint16_t g_fpu_cw;
+extern uint16_t g_fpu_sw, g_fpu_tw;
+extern unsigned g_fpu_top_bias;
 
 /* The arithmetic flags a function RETURNS with. The lazy flag state is local
  * to each lifted function, but assembly and the CRT return results in flags:
@@ -1192,25 +1194,69 @@ static inline uint32_t sse_cmp_pred(double a, double b, int p) {
 extern VOID_HIDDEN int64_t g_st_i64[8];
 #endif
 
+static inline void lift32_clear_c1(void);
+/* A tag of 11 is empty. 00/01/10 are occupied (valid, zero, special). */
+static inline int lift32_tags_have_empty(void) {
+    uint16_t tw = g_fpu_tw;
+    for (unsigned i = 0; i < 8; i++) if (((tw >> (2 * i)) & 3) == 3) return 1;
+    return 0;
+}
+/* `*top` is already the post-push depth. The architectural tag word has eight
+ * registers. Past that, or when every tag is already occupied (a contiguous
+ * full file, or the zeroed tag image mach_enter loads), the logical depth
+ * still grows: this port's window is deeper than 8 for unbalanced lifted
+ * code, and FNSTSW TOP is (bias - g_fp_top) mod 8. Undo the depth only for a
+ * masked overflow into a non-empty register while some other register is
+ * empty (a real 8-deep overflow with a hole, or a non-contiguous FLDENV). */
+static inline void lift32_stack_push_tag(int *top) {
+    lift32_clear_c1();
+    unsigned p=(g_fpu_top_bias-(unsigned)*top)&7;
+    int occupied=((g_fpu_tw>>(2*p))&3)!=3;
+    if(occupied && *top<=8 && lift32_tags_have_empty()) {
+        --*top; g_fpu_top_bias=(g_fpu_top_bias-1)&7;
+    }
+    g_fpu_tw &= ~(3u<<(2*p));
+}
+/* `*top` is the pre-pop depth. A pop below or at 8 whose ST(0) tag is empty
+ * is a masked underflow or a hole: depth stays, bias moves so physical TOP
+ * matches the x87 rule. A deeper software stack is a real pop; the wrapped
+ * tag is not an underflow, and tags stay occupied while eight live values
+ * remain in the architectural file. */
+static inline unsigned lift32_stack_pop_tag(int *top) {
+    unsigned p=(g_fpu_top_bias-(unsigned)*top)&7;
+    unsigned empty=((g_fpu_tw>>(2*p))&3)==3;
+    if(empty && *top<=8) {
+        g_fpu_tw |= 3u<<(2*p);
+        g_fpu_top_bias=(g_fpu_top_bias+1)&7;
+        return 1;
+    }
+    if(*top-1<8) g_fpu_tw |= 3u<<(2*p);
+    return 0;
+}
 static inline void fp_push_impl(double* st, int* top, double val) {
     /* Shift stack down, push new value */
     for (int i = 7; i > 0; i--) { st[i] = st[i-1]; g_st_i64[i] = g_st_i64[i-1]; }
     st[0] = val;
     g_st_i64[0] = 0;
     (*top)++;
+    lift32_stack_push_tag(top);
 }
 
 static inline double fp_pop_impl(double* st, int* top) {
     double val = st[0];
+    int64_t shadow = g_st_i64[0];
+    unsigned empty=lift32_stack_pop_tag(top);
     for (int i = 0; i < 7; i++) { st[i] = st[i+1]; g_st_i64[i] = g_st_i64[i+1]; }
-    st[7] = 0.0;
-    g_st_i64[7] = 0;
+    st[7] = val;
+    g_st_i64[7] = shadow;
     (*top)--;
+    if(empty) ++*top;
     return val;
 }
 
 #ifdef RECOMP_X87_WINDOW
-/* Keep inline: an outlined call changes NaN payload selection in the projection code. */
+/* Inline is the normal form. Outlining recentre must not change a NaN payload;
+ * the projection probe compiles it noinline and requires the same results. */
 static inline void fp_window_recentre(void) {
     int to = RECOMP_X87_SLOTS / 2 - 4;
     memmove(g_st_win + to, g_st_win + g_fp_sp, sizeof g_st);
@@ -1224,16 +1270,20 @@ static inline void fp_window_push(double value) {
     g_st[0] = value;
     g_st_i64[0] = 0;
     ++g_fp_top;
+    lift32_stack_push_tag(&g_fp_top);
 }
 
 static inline double fp_window_pop(void) {
     double value = g_st[0];
+    int64_t shadow = g_st_i64[0];
+    unsigned empty=lift32_stack_pop_tag(&g_fp_top);
     ++g_fp_sp;
     if (__builtin_expect(g_fp_sp > RECOMP_X87_SLOTS - 9, 0)) fp_window_recentre();
     /* Preserve the old model's inactive slots, including exact integer shadows. */
-    g_st[7] = 0.0;
-    g_st_i64[7] = 0;
+    g_st[7] = value;
+    g_st_i64[7] = shadow;
     --g_fp_top;
+    if(empty) ++g_fp_top;
     return value;
 }
 #define fp_push(val) fp_window_push((val))
@@ -1268,7 +1318,7 @@ void recomp_x87_violation(uint32_t va, int found, int expected);
     fp_push((double)_pv); g_st_i64[0] = _pv; } while (0)
 /* fxch st(i), keeping each slot's shadow with its value. */
 #define fp_xch(i) do { double _t = _st[0]; _st[0] = _st[i]; _st[i] = _t; \
-    int64_t _ti = g_st_i64[0]; g_st_i64[0] = g_st_i64[i]; g_st_i64[i] = _ti; } while (0)
+    int64_t _ti = g_st_i64[0]; g_st_i64[0] = g_st_i64[i]; g_st_i64[i] = _ti; lift32_clear_c1(); } while (0)
 
 /* fist/fistp round by the control word's RC field (bits 10-11), not by C's
  * truncating cast. MSVC's __ftol sets chop before its fistp, so a plain cast
@@ -1739,5 +1789,8 @@ void recomp_dump_trace(const char* why);
     static int _warned = 0; \
     if (!_warned) { fprintf(stderr, "STUB: %s called\n", name); _warned = 1; } \
 } while(0)
+
+#define LIFT32_CONTROL_CHANGED() fp_cw_masks(g_fpu_cw)
+#include "instruction_math.h"
 
 #endif /* RECOMP_TYPES_H */

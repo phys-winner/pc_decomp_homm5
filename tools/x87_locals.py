@@ -345,7 +345,7 @@ TOKEN = re.compile(rb'fp_push_i64\(|fp_push\(|fp_pop\(\)|fp_xch\(|_st\[(\d+)\]|g
                    rb'|\b(?:g_st|_st|g_st_i64|_fp_top|g_fp_top|g_fp_sp|g_st_win|g_st_i64_win|fp_window_\w+|'
                    rb'void_fpu_remainder|fp_push_impl|fp_pop_impl|h5_fpu_cache\w*)\b')
 CALL_START = re.compile(rb'RECOMP_(?:CALL_P|ICALL_P|CALL|ICALL)\(')
-SKIP_BODY = (b'RECOMP_EH_ENTER', b'h5_fpu_cache', b'H5_FPU_CACHE', b'void_fpu_remainder')
+SKIP_BODY = (b'RECOMP_EH_ENTER', b'h5_fpu_cache', b'H5_FPU_CACHE', b'void_fpu_remainder', b'lift32_', b'fp_occupy(')
 
 
 def slot(n):
@@ -461,7 +461,7 @@ def transform_function(name, body, info):
             current, start_depth = address, depth
         else:
             address = None
-        cut = line.find(b'/*')
+        cut = cm.start() if cm is not None else line.find(b'/*')
         code, tail = (line, b'') if cut < 0 else (line[:cut], line[cut:])
         call = CALL_START.search(code)
         if call and address in calls:

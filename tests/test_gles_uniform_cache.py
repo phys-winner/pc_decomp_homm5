@@ -40,14 +40,18 @@ typedef struct gl_ring {
     uint32_t size, used, align, chunk_size, chunk, chunks;
     uint8_t *ptr;
     GLsync fence[RING_CHUNKS];
+    uint64_t fence_frame[RING_CHUNKS];
 } gl_ring;
 typedef struct gl_state {
+    uint64_t frame;
     gl_ring uniforms, stream, ib;
     uint64_t ib_epoch[RING_CHUNKS];
     uint8_t last_block[SLOT_N][SLOT_BYTES];
     uint32_t last_block_size[SLOT_N];
 } gl_state;
 static gl_state G;
+static int h5q_active;
+#define ring_worker_reuse(r,n) assert(0)
 static void void_blocking_begin(void) {}
 static void void_blocking_end(void) {}
 static unsigned n_bind_range, n_fence, n_map, n_map_fail, n_draws, n_skip_calls;

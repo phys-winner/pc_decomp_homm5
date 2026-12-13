@@ -73,6 +73,7 @@ uint32_t void_vm_map_file(int fd, uint64_t offset, uint32_t size, int writable, 
 int void_vm_unmap_file(uint32_t address);
 /* Machine-owned entry/exit; src must be caller-owned host bytes until return. */
 uint32_t void_vm_copy_view(const void *src, uint32_t size);
+uint32_t void_vm_cached_file_view(int fd, uint64_t offset, uint32_t size, uint64_t identity);
 
 /* Win32 heaps over dlmalloc mspaces in the guest window. */
 uint32_t void_heap_create(uint32_t initial, uint32_t maximum);
@@ -116,7 +117,8 @@ typedef struct void_regs {
     double st[8];
     int64_t st_i64[8];
     int fp_top, fpu_cmp;
-    uint16_t fpu_cw;
+    uint16_t fpu_cw, fpu_sw, fpu_tw;
+    unsigned fpu_top_bias;
     uint64_t fp_round_mask, fp_store_mask;   /* of fpu_cw (fp_cw_masks) */
     uint64_t mm[8];
     xmm_t xmm[8];
@@ -164,6 +166,13 @@ void void_machine_leave(void);
 void void_blocking_begin(void);
 void void_blocking_end(void);
 uint32_t void_thread_id(void);
+/* Temporarily run native driver/audio/worker creation outside the guest CPU mask. */
+void void_native_worker_affinity_begin(void);
+void void_core_fight_report(void);
+/* Register a successful intentional affinity change on the calling thread. */
+void void_guest_affinity_changed(void);
+void void_native_worker_affinity_end(void);
+void void_native_worker_offload_begin(void);
 uint32_t void_get_last_error(void);
 void void_set_last_error(uint32_t e);
 

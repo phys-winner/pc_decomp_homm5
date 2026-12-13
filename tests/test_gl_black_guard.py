@@ -103,6 +103,8 @@ typedef int GLint;
 #define GL_COMPILE_STATUS 3u
 #define LOGGL(...) ((void)0)
 static struct { int gles_minor, simulate_black; } G;
+static int void_verbose;
+static unsigned compiles, timed_compiles;
 static const char *submitted;
 static GLuint glCreateShader(GLenum t) {(void)t; return 7;}
 static void glShaderSource(GLuint s, int n, const char **p, const int *len) {
@@ -110,7 +112,12 @@ static void glShaderSource(GLuint s, int n, const char **p, const int *len) {
 }
 static void void_blocking_begin(void) {}
 static void void_blocking_end(void) {}
-static void glCompileShader(GLuint s) {(void)s;}
+static void glCompileShader(GLuint s) {assert(s==7);++compiles;}
+/* Timing dispatch still executes the driver compile; its clocks/queue have separate tests. */
+static void h5gl_timing_dispatch(GLuint object, GLenum stage, int link) {
+    assert(void_verbose && (stage==GL_FRAGMENT_SHADER || stage==GL_VERTEX_SHADER) && !link);
+    ++timed_compiles;glCompileShader(object);
+}
 static void glGetShaderiv(GLuint s, GLenum k, GLint *ok) {(void)s; (void)k; *ok=1;}
 static void glGetShaderInfoLog(GLuint s, int n, int *len, char *log) {
     (void)s; (void)n; (void)len; (void)log;
@@ -120,6 +127,8 @@ static void glDeleteShader(GLuint s) {(void)s;}
 int main(void) {
     const char *p310 = "#version 310 es\noriginal";
     const char *p300 = "#version 300 es\noriginal";
+    for (void_verbose=0;void_verbose<=1;++void_verbose) {
+    unsigned before=compiles, timed_before=timed_compiles;
     G.gles_minor=2; G.simulate_black=1;
     assert(compile(GL_FRAGMENT_SHADER,p310)==7);
     assert(strstr(submitted,"h5r_black=vec4(0.0,0.0,0.0,1.0)"));
@@ -129,6 +138,8 @@ int main(void) {
         G.gles_minor=1; G.simulate_black=0;
     assert(compile(GL_FRAGMENT_SHADER,p310)==7 && submitted==p310);
     assert(!compile(GL_FRAGMENT_SHADER,NULL));
+    assert(compiles==before+4 && timed_compiles==timed_before+(void_verbose?4u:0u));
+    }
     puts("PASS simulate-black is uniform-free, fragment-only, GLSL310-only");
     return 0;
 }

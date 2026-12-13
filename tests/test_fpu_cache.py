@@ -26,6 +26,7 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#pragma clang diagnostic ignored "-Wunused-function"
 static uint8_t memory[0x1100000];
 #define GPTR(va) (memory+(uint32_t)(va))
 #define ADDR(va) GPTR(va)
@@ -36,10 +37,12 @@ static uint32_t _cf,_flag_k,_flag_a,_flag_b;
 static double g_st[8];
 static int64_t g_st_i64[8];
 static int g_fp_top,void_fpu_cmp;
-static uint16_t g_fpu_cw;
+static uint16_t g_fpu_cw,g_fpu_sw,g_fpu_tw;
+static unsigned g_fpu_top_bias;
 #define _st g_st
 #define _fp_top g_fp_top
 #define _fpu_cw g_fpu_cw
+/* LIFT32_RUNTIME */
 /* ACTUAL_FLAG_ENUM */
 #define RECOMP_EFLAGS_FIXED 0x00000202u
 /* ACTUAL_FPU_HELPERS */
@@ -47,7 +50,7 @@ static uint16_t g_fpu_cw;
 #define fp_pop() fp_pop_impl(_st,&_fp_top)
 #define fp_to_int(v) fp_round_i32((v),_fpu_cw)
 #define fp_xch(i) do { double _t=_st[0]; _st[0]=_st[i]; _st[i]=_t; \
-    int64_t _ti=g_st_i64[0];g_st_i64[0]=g_st_i64[i];g_st_i64[i]=_ti; } while(0)
+    int64_t _ti=g_st_i64[0];g_st_i64[0]=g_st_i64[i];g_st_i64[i]=_ti; lift32_clear_c1(); } while(0)
 /* LOCAL_HELPERS */
 static void original(void) {
 /* ORIGINAL */
@@ -57,12 +60,14 @@ static void cached(void) {
 }
 typedef struct {
     uint64_t st[8];int64_t shadow[8];int top,cmp;uint16_t cw;
+    uint16_t fpu_sw,fpu_tw;unsigned fpu_bias;
     uint32_t regs[8],flags[4];uint8_t memory[0x20000];
 } snapshot;
 static snapshot entry,expected,actual;
 static void take(snapshot *s) {
     memset(s,0,sizeof *s);memcpy(s->st,g_st,sizeof g_st);memcpy(s->shadow,g_st_i64,sizeof g_st_i64);
     s->top=g_fp_top;s->cmp=void_fpu_cmp;s->cw=g_fpu_cw;
+    s->fpu_sw=g_fpu_sw;s->fpu_tw=g_fpu_tw;s->fpu_bias=g_fpu_top_bias;
     const uint32_t regs[]={eax,ecx,edx,ebx,esp,ebp,esi,edi};memcpy(s->regs,regs,sizeof regs);
     const uint32_t flags[]={_cf,_flag_k,_flag_a,_flag_b};memcpy(s->flags,flags,sizeof flags);
     memcpy(s->memory,GPTR(0x10000),sizeof s->memory);
@@ -70,6 +75,7 @@ static void take(snapshot *s) {
 static void restore(const snapshot *s) {
     memcpy(g_st,s->st,sizeof g_st);memcpy(g_st_i64,s->shadow,sizeof g_st_i64);
     g_fp_top=s->top;void_fpu_cmp=s->cmp;g_fpu_cw=s->cw;
+    g_fpu_sw=s->fpu_sw;g_fpu_tw=s->fpu_tw;g_fpu_top_bias=s->fpu_bias;
     eax=s->regs[0];ecx=s->regs[1];edx=s->regs[2];ebx=s->regs[3];
     esp=s->regs[4];ebp=s->regs[5];esi=s->regs[6];edi=s->regs[7];
     _cf=s->flags[0];_flag_k=s->flags[1];_flag_a=s->flags[2];_flag_b=s->flags[3];
@@ -103,6 +109,7 @@ static void initialize(unsigned test,unsigned rounding) {
         memcpy(&g_st[i],&bits,8);g_st_i64[i]=(int64_t)random64();
     }
     g_fp_top=(int)(test%33)-16;void_fpu_cmp=(int)(random64()&0x7FFFFu);g_fpu_cw=(uint16_t)(0x037F|(rounding<<10));
+    g_fpu_sw=0;g_fpu_tw=0;g_fpu_top_bias=0;
     eax=(uint32_t)random64();ecx=(uint32_t)random64();edx=(uint32_t)random64();ebx=0x12000;
     esp=0x18000;ebp=0x14000;esi=(uint32_t)random64();edi=(uint32_t)random64();
     _cf=(uint32_t)random64();_flag_k=(uint32_t)random64();_flag_a=(uint32_t)random64();_flag_b=(uint32_t)random64();
@@ -113,6 +120,16 @@ static void initialize(unsigned test,unsigned rounding) {
     /* ORIGINAL_CONSTANTS */
 }
 static unsigned nan_payload_differences;
+/* x87 cells: both-NaN cells may differ in payload/sign. Two-NaN operand choice
+   is the C compiler's (commuted fadd/fmul) in the lifted original and the cache
+   alike; no x87 rule is modelled on either side (research/fpu-cache-nan.md). */
+static int nan64_cell(uint64_t v) {return (v&0x7FF0000000000000ull)==0x7FF0000000000000ull && (v&0xFFFFFFFFFFFFFull)!=0;}
+static unsigned nan_cell_variants;
+static int same_cells(const uint64_t *a,const uint64_t *b) {
+    for(unsigned i=0;i<8;++i) if(a[i]!=b[i]) {if(nan64_cell(a[i])&&nan64_cell(b[i])) ++nan_cell_variants;else return 0;}
+    return 1;
+}
+
 static int computed_float_store(uint32_t address) {
     static const int offsets[]={/* COMPUTED_FLOAT_STORE_OFFSETS */};
     for(unsigned i=0;i<sizeof offsets/sizeof *offsets;++i)
@@ -125,7 +142,7 @@ static int nan32(uint32_t bits) {
 static int same_snapshot(const snapshot *a,const snapshot *b,int count) {
     /* Only arithmetic float32 stores can choose a computed NaN payload.
        All FPU cells, shadows, integers and raw-copy memory stay bitwise. */
-    if(memcmp(a,b,offsetof(snapshot,memory))) return 0;
+    if(!same_cells(a->st,b->st) || memcmp(&a->shadow,&b->shadow,offsetof(snapshot,memory)-offsetof(snapshot,shadow))) return 0;
     unsigned variants=0;
     for(unsigned i=0;i<sizeof a->memory;i+=4) {
         uint32_t x,y;memcpy(&x,a->memory+i,4);memcpy(&y,b->memory+i,4);
@@ -145,7 +162,7 @@ static void comparison_contract(void) {
         memset(&expected,0,sizeof expected);actual=expected;
         if(check==0) { /* The position copy at +4C remains raw bits. */
             memcpy(expected.memory+0x804C,&a,4);memcpy(actual.memory+0x804C,&b,4);
-        } else if(check==1) {expected.st[0]=0x7FF8123456789ABCull;actual.st[0]=0xFFF876543210ABCDull;}
+        } else if(check==1) {expected.st[0]=0x7FF8123456789ABCull;actual.st[0]=0x3FF0000000000000ull;}
         else if(check==2) {a=0x7F800000u;b=0xFF800000u;}
         else if(check==3) {a=0;b=0x80000000u;}
         else if(check==4) {a=0x3F800000u;b=0x3F800001u;}
@@ -175,7 +192,7 @@ int main(void) {
         }
         ++cases;
     }
-    printf("PASS %u particle comparisons: all FPU/shadow/depth/CW/compare/GPR/flags/raw-memory bits exact; computed float32 results exact except %u NaN payload/sign variants; all4RC, bounded/large finite/NaN/Inf/signedzero/subnormals\n",cases,nan_payload_differences);
+    printf("PASS %u particle comparisons: FPU cells exact except %u both-NaN payload/sign cells; shadow/depth/CW/compare/GPR/flags/raw-memory bits exact; computed float32 results exact except %u NaN payload/sign variants; all4RC, bounded/large finite/NaN/Inf/signedzero/subnormals\n",cases,nan_cell_variants,nan_payload_differences);
     return 0;
 }
 '''
@@ -238,6 +255,7 @@ GRANNY_HARNESS = r'''
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#pragma clang diagnostic ignored "-Wunused-function"
 static uint8_t memory[0x20000],constants[0x500];
 static void *guest(uint32_t va) {
     if(va>=0x10000 && va<0x30000) return memory+va-0x10000;
@@ -250,20 +268,23 @@ static void *guest(uint32_t va) {
 static uint32_t g_eax,g_ecx,g_edx,g_ebx,g_esp,g_ebp,g_esi,g_edi;
 static uint32_t g_flag_cf,g_flag_k,g_flag_a,g_flag_b,g_cur_func;
 static double g_st[8];static int64_t g_st_i64[8];
-static int g_fp_top,void_fpu_cmp;static uint16_t g_fpu_cw;
+static int g_fp_top,void_fpu_cmp;static uint16_t g_fpu_cw,g_fpu_sw,g_fpu_tw;
+static unsigned g_fpu_top_bias;
 #define _st g_st
 #define _fp_top g_fp_top
+/* LIFT32_RUNTIME */
 /* ACTUAL_REGISTER_MACROS */
 /* ACTUAL_FPU_HELPERS */
 #define fp_push(v) fp_push_impl(_st,&_fp_top,(v))
 #define fp_pop() fp_pop_impl(_st,&_fp_top)
 #define fp_xch(i) do {double t=_st[0];_st[0]=_st[i];_st[i]=t; \
-    int64_t ti=g_st_i64[0];g_st_i64[0]=g_st_i64[i];g_st_i64[i]=ti;} while(0)
+    int64_t ti=g_st_i64[0];g_st_i64[0]=g_st_i64[i];g_st_i64[i]=ti; lift32_clear_c1();} while(0)
 /* LOCAL_HELPERS */
 /* ORIGINAL_FUNCTION */
 /* CACHED_FUNCTION */
 typedef struct {
     uint64_t st[8];int64_t shadow[8];int top,cmp;uint16_t cw;
+    uint16_t fpu_sw,fpu_tw;unsigned fpu_bias;
     uint32_t regs[8],flags[4],current;uint8_t bytes[sizeof memory],constant_bytes[sizeof constants];
 } snapshot;
 static snapshot entry,expected,actual;
@@ -271,6 +292,7 @@ static uint32_t output;
 static void take(snapshot *s) {
     memset(s,0,sizeof *s);memcpy(s->st,g_st,sizeof g_st);memcpy(s->shadow,g_st_i64,sizeof g_st_i64);
     s->top=g_fp_top;s->cmp=void_fpu_cmp;s->cw=g_fpu_cw;s->current=g_cur_func;
+    s->fpu_sw=g_fpu_sw;s->fpu_tw=g_fpu_tw;s->fpu_bias=g_fpu_top_bias;
     const uint32_t r[]={g_eax,g_ecx,g_edx,g_ebx,g_esp,g_ebp,g_esi,g_edi};memcpy(s->regs,r,sizeof r);
     const uint32_t f[]={g_flag_cf,g_flag_k,g_flag_a,g_flag_b};memcpy(s->flags,f,sizeof f);
     memcpy(s->bytes,memory,sizeof memory);memcpy(s->constant_bytes,constants,sizeof constants);
@@ -278,6 +300,7 @@ static void take(snapshot *s) {
 static void restore(const snapshot *s) {
     memcpy(g_st,s->st,sizeof g_st);memcpy(g_st_i64,s->shadow,sizeof g_st_i64);
     g_fp_top=s->top;void_fpu_cmp=s->cmp;g_fpu_cw=s->cw;g_cur_func=s->current;
+    g_fpu_sw=s->fpu_sw;g_fpu_tw=s->fpu_tw;g_fpu_top_bias=s->fpu_bias;
     g_eax=s->regs[0];g_ecx=s->regs[1];g_edx=s->regs[2];g_ebx=s->regs[3];
     g_esp=s->regs[4];g_ebp=s->regs[5];g_esi=s->regs[6];g_edi=s->regs[7];
     g_flag_cf=s->flags[0];g_flag_k=s->flags[1];g_flag_a=s->flags[2];g_flag_b=s->flags[3];
@@ -288,9 +311,18 @@ static uint64_t random64(void) {
     random_state^=random_state<<13;random_state^=random_state>>7;random_state^=random_state<<17;return random_state;
 }
 static unsigned nan_variants;
+/* x87 cells: both-NaN cells may differ in payload/sign. Two-NaN operand choice
+   is the C compiler's (commuted fadd/fmul) in the lifted original and the cache
+   alike; no x87 rule is modelled on either side (research/fpu-cache-nan.md). */
+static int nan64_cell(uint64_t v) {return (v&0x7FF0000000000000ull)==0x7FF0000000000000ull && (v&0xFFFFFFFFFFFFFull)!=0;}
+static unsigned nan_cell_variants;
+static int same_cells(const uint64_t *a,const uint64_t *b) {
+    for(unsigned i=0;i<8;++i) if(a[i]!=b[i]) {if(nan64_cell(a[i])&&nan64_cell(b[i])) ++nan_cell_variants;else return 0;}
+    return 1;
+}
 static int nan32(uint32_t v) {return (v&0x7F800000u)==0x7F800000u && (v&0x7FFFFFu)!=0;}
 static int same(const snapshot *a,const snapshot *b) {
-    if(memcmp(a,b,offsetof(snapshot,bytes)) || memcmp(a->constant_bytes,b->constant_bytes,sizeof constants)) return 0;
+    if(!same_cells(a->st,b->st) || memcmp(&a->shadow,&b->shadow,offsetof(snapshot,bytes)-offsetof(snapshot,shadow)) || memcmp(a->constant_bytes,b->constant_bytes,sizeof constants)) return 0;
     for(uint32_t i=0;i<sizeof memory;i+=4) {
         uint32_t x,y;memcpy(&x,a->bytes+i,4);memcpy(&y,b->bytes+i,4);if(x==y) continue;
         uint32_t va=0x10000+i;
@@ -306,7 +338,7 @@ static void comparison_contract(void) {
     for(unsigned i=0;i<10;++i) {
         memset(&expected,0,sizeof expected);actual=expected;
         if(i==0) {memcpy(expected.bytes+0x3000,&x,4);memcpy(actual.bytes+0x3000,&y,4);}
-        if(i==1) {expected.st[0]=0x7FF8123456789ABCull;actual.st[0]=0xFFF8123456789ABCull;}
+        if(i==1) {expected.st[0]=0x7FF8123456789ABCull;actual.st[0]=0x3FF0000000000000ull;}
         if(i==2) expected.shadow[7]=1;
         if(i==3) expected.top=1;
         if(i==4) expected.cmp=1;
@@ -323,6 +355,7 @@ static void initialize(unsigned test,unsigned rc) {
     for(unsigned i=0;i<sizeof memory;i+=4) MEM32(0x10000+i)=(uint32_t)random64();
     for(unsigned i=0;i<8;++i) {uint64_t raw=random64();memcpy(&g_st[i],&raw,8);g_st_i64[i]=(int64_t)random64();}
     g_fp_top=(int)(test%33)-16;void_fpu_cmp=(int)random64();g_fpu_cw=(uint16_t)(0x037F|(rc<<10));
+    g_fpu_sw=0;g_fpu_tw=0;g_fpu_top_bias=0;
     g_eax=(uint32_t)random64();g_ecx=(uint32_t)random64();g_edx=(uint32_t)random64();g_ebx=(uint32_t)random64();
     g_esp=0x18000;g_ebp=(uint32_t)random64();g_esi=(uint32_t)random64();g_edi=(uint32_t)random64();
     g_flag_cf=(uint32_t)random64();g_flag_k=(uint32_t)random64();g_flag_a=(uint32_t)random64();g_flag_b=(uint32_t)random64();g_cur_func=0x12345678;
@@ -369,6 +402,35 @@ int main(void) {
     return 0;
 }
 '''
+
+
+# The cache helpers and encoded bodies call the production tag/status word.
+# The probe is an 8-slot model, so these are the real header bodies, not no-ops.
+_RUNTIME = (ROOT / "android/runtime/instruction_math.h").read_text(encoding="utf-8")
+_TYPES = (ROOT / "android/runtime/recomp_types.h").read_text(encoding="utf-8")
+FPU_PROBE_RUNTIME = "\n".join([
+    "#define SET_LO16(r, v)  ((r) = ((r) & 0xFFFF0000u) | ((uint32_t)(uint16_t)(v)))",
+    body(_RUNTIME, "static inline uint64_t lift32_fist_detail("),
+    body(_RUNTIME, "static inline unsigned lift32_top(void) {"),
+    body(_RUNTIME, "static inline uint16_t lift32_status(void) {"),
+    body(_RUNTIME, "static inline void lift32_clear_c1(void) {"),
+    body(_RUNTIME, "static inline void lift32_occupy("),
+    "#define fp_occupy(i) lift32_occupy(&g_fpu_tw,&_fp_top,&g_fpu_top_bias,(i))",
+    body(_RUNTIME, "static inline void lift32_shadow_sign("),
+    body(_RUNTIME, "static inline uint64_t lift32_fist_status("),
+    # The probe's ADDR() is a pointer. Production ADDR() is an integer address.
+    "static inline void lift32_write(const void *memory, uint64_t value, unsigned bytes) {\n"
+    "    volatile uint8_t *p=(volatile uint8_t *)memory;\n"
+    "    for(unsigned i=0;i<bytes;i++) p[i]=(uint8_t)(value>>(8*i));\n"
+    "}",
+    body(_RUNTIME, "static inline int64_t lift32_signed("),
+    body(_RUNTIME, "static inline uint64_t lift32_imul("),
+    body(_TYPES, "static inline int lift32_tags_have_empty(void) {"),
+    body(_TYPES, "static inline void lift32_stack_push_tag("),
+    body(_TYPES, "static inline unsigned lift32_stack_pop_tag("),
+])
+HARNESS = HARNESS.replace("/* LIFT32_RUNTIME */", FPU_PROBE_RUNTIME)
+GRANNY_HARNESS = GRANNY_HARNESS.replace("/* LIFT32_RUNTIME */", FPU_PROBE_RUNTIME)
 
 
 class GrannyFPUCacheTest(unittest.TestCase):
@@ -467,9 +529,14 @@ class GrannyFPUCacheTest(unittest.TestCase):
                               compiler_override=ndk/"toolchains/llvm/prebuilt/windows-x86_64/bin/clang-cl.exe")
         # Prove the differential oracle rejects a real changed arithmetic result,
         # rather than merely executing two bodies that never reach their stores.
-        needle="_h5_fp.st[0] *= (double)*(float*)ADDR(eax + 0xC);"
+        # The cached body spills onto g_st, so the multiply text also remains in
+        # the original. Pin the spill that only the cached copy has, and zero
+        # g_st so the reload cannot put the old private-stack value back.
+        prefix=('g_fp_top = _h5_fp.top; __asm__ __volatile__("" ::: "memory"); '
+                '{ g_st_i64[0] = 0; /* invalidate FILD shadow */ ')
+        needle=prefix+"_st[0] *= (double)*(float*)ADDR(eax + 0xC);"
         self.assertEqual(fixture.count(needle),1)
-        mutant=fixture.replace(needle,"_h5_fp.st[0] = 0.0;",1)
+        mutant=fixture.replace(needle,prefix+"_st[0] = 0.0;",1)
         with self.assertRaisesRegex(AssertionError,"Granny mismatch"):
             compile_probe("granny_fpu_cache_mutant",mutant,{},extra_flags=("/O2","/fp:strict","-Wno-overriding-option", "/clang:-ffp-contract=off",
                           "/clang:-fno-strict-aliasing","/clang:-fwrapv","/clang:-Wno-unused-variable","/clang:-Wno-unused-label"),

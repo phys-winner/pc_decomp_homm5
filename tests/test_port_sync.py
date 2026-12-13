@@ -173,7 +173,7 @@ class CrashJournalTest(unittest.TestCase):
         install = core[core.index("void void_install_fault_handlers(void)"):]
         self.assertIn("if (void_crash_journal_open) void_crash_journal_open();", install)
         present = text("android/render/h5r_device.c")
-        self.assertIn("    d->be->present(d);\n    h5r_journal_present();", present.replace("\r\n", "\n"))
+        self.assertIn("    d->be->present(d);\n    h5r_present_hold = 0;\n    h5r_journal_present();", present.replace("\r\n", "\n"))
 
 
 if __name__ == "__main__":

@@ -153,7 +153,9 @@ class ConstructionLayoutTest(unittest.TestCase):
         text = port_patches.legacy_ui_branch(path.read_bytes().replace(b"\r\n", b"\n"), edition != "toe").decode()
         start = text.index("static uint32_t scale_placement(")
         stop = text.index("\ntypedef struct {", start)
-        actual = "static int safe_mode = 1;\n" + "\n".join(function(text, signature) for signature in (
+        column = text.index("static struct { uint32_t window, placement, root; float extra; } load_column[64];")
+        column_end = text.index("static struct {\n    uint32_t screen, root, type;", column)
+        actual = text[column:column_end] + "static int safe_mode = 1;\n" + "\n".join(function(text, signature) for signature in (
             "static uint32_t scale_read32(", "static uint32_t scale_root(",
             "static uint32_t scale_screen_root(", "static int scale_safe_screen(",
             "static int scale_safe_owner(")) + text[start:stop]

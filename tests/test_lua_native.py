@@ -60,7 +60,10 @@ class LuaNativeTest(unittest.TestCase):
         self.assertIn("MEM32(g_esp) = RECOMP_RETADDR;", text)
         self.assertIn("RECOMP_BACKEDGE();", text)
         self.assertIn("RECOMP_REGS_LOCALS", text)
-        self.assertEqual(text.count("fp_pc("), 6)
+        # sub_004C8CB0 has six x87 results. Production inserts fp_pc after each.
+        # The native VM rounds once per result inside lua_stack_binop,
+        # lua_stack_addi and lua_forloop_fpu, so the source has three sites.
+        self.assertEqual(text.count("fp_pc("), 3)
         self.assertIn("#define RECOMP_YIELD_EVERY 0x10000u",
                       (ROOT / "android/runtime/recomp_types.h").read_text())
 

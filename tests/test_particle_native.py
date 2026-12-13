@@ -272,6 +272,9 @@ double g_st_win[RECOMP_X87_SLOTS];
 int64_t g_st_i64_win[RECOMP_X87_SLOTS];
 int g_fp_sp, g_fp_top, void_fpu_cmp;
 uint16_t g_fpu_cw;
+uint16_t g_fpu_sw, g_fpu_tw = 0xffff; unsigned g_fpu_top_bias;
+void void_lift_trap(uint32_t address, const char *instruction) { fprintf(stderr, "LIFT TRAP %08X %s\n", address, instruction ? instruction : ""); exit(3); }
+int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc) { (void)memory; (void)bytes; (void)write; (void)pc; return 1; }
 uint64_t g_fp_round_mask, g_fp_store_mask;
 void (*recomp_yield_hook)(void);
 
@@ -810,6 +813,10 @@ static void setup(uint32_t seed)
     for (unsigned i = 0; i < 8; i++) g_mm[i] = ((uint64_t)rnd() << 32) | rnd();
     for (unsigned i = 0; i < 32; i++) ((uint32_t *)g_xmm)[i] = rnd();
     g_mxcsr = 0x1F80; g_fp_top = (int)pick(5) - 1; void_fpu_cmp = 0x41;
+    /* Each case starts from the same tag image. The oracle runs first and would
+     * otherwise leave g_fpu_tw / the TOP bias for the native run, so an fstp st(0)
+     * (occupy + pop) changes depth on only one side. */
+    g_fpu_sw = 0; g_fpu_tw = 0xffff; g_fpu_top_bias = 0;
     uint16_t cw = control_words[pick(10)];
     g_fpu_cw = cw; fp_cw_masks(cw);
     if (value_class != 1 && seed % 29u == 13) { g_fp_round_mask = ((uint64_t)rnd() << 32) | rnd(); g_fp_store_mask = ((uint64_t)rnd() << 32) | rnd(); }
@@ -822,7 +829,8 @@ static void setup(uint32_t seed)
 typedef struct state {
     uint32_t regs[8], flags[4], backedges, fp_top, mxcsr;
     int32_t fp_cmp;
-    uint16_t fp_cw;
+    uint16_t fp_cw, fpu_sw, fpu_tw;
+    unsigned fpu_bias;
     uint64_t masks[2], mm[8];
     xmm_t xmm[8];
 } state;
@@ -833,6 +841,7 @@ static state capture(void)
     const uint32_t flags[] = {g_flag_k, g_flag_a, g_flag_b, g_flag_cf};
     memcpy(s.regs, regs, sizeof regs); memcpy(s.flags, flags, sizeof flags);
     s.backedges = g_backedges; s.fp_top = (uint32_t)g_fp_top; s.mxcsr = g_mxcsr; s.fp_cmp = void_fpu_cmp; s.fp_cw = g_fpu_cw;
+    s.fpu_sw = g_fpu_sw; s.fpu_tw = g_fpu_tw; s.fpu_bias = g_fpu_top_bias;
     s.masks[0] = g_fp_round_mask; s.masks[1] = g_fp_store_mask;
     memcpy(s.mm, g_mm, sizeof s.mm); memcpy(s.xmm, g_xmm, sizeof s.xmm);
     return s;
@@ -852,6 +861,7 @@ static void restore(const uint8_t *saved)
     g_esp = s->regs[4]; g_ebp = s->regs[5]; g_esi = s->regs[6]; g_edi = s->regs[7];
     g_flag_k = s->flags[0]; g_flag_a = s->flags[1]; g_flag_b = s->flags[2]; g_flag_cf = s->flags[3];
     g_backedges = s->backedges; g_fp_top = (int)s->fp_top; g_mxcsr = s->mxcsr; void_fpu_cmp = s->fp_cmp; g_fpu_cw = s->fp_cw;
+    g_fpu_sw = s->fpu_sw; g_fpu_tw = s->fpu_tw; g_fpu_top_bias = s->fpu_bias;
     g_fp_round_mask = s->masks[0]; g_fp_store_mask = s->masks[1];
     memcpy(g_mm, s->mm, sizeof g_mm); memcpy(g_xmm, s->xmm, sizeof g_xmm);
     memcpy(g_st_win, in.st, sizeof g_st_win); memcpy(g_st_i64_win, in.st_i64, sizeof g_st_i64_win); g_fp_sp = in.fp_sp;

@@ -330,15 +330,18 @@ static void AAudioStreamBuilder_setPerformanceMode(AAudioStreamBuilder *b,int mo
 static void AAudioStreamBuilder_setBufferCapacityInFrames(AAudioStreamBuilder *b,int frames) {
     assert(b==&builder);requested_capacity=frames;
 }
+static int native_scope;
+static void void_native_worker_affinity_begin(void){assert(!native_scope++);}
+static void void_native_worker_affinity_end(void){assert(native_scope--==1);}
 static aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder *b,AAudioStream **out) {
-    assert(lock_depth==1 && b==&builder && opens<16);
+    assert(lock_depth==1 && native_scope==1 && b==&builder && opens<16);
     if(open_error) return open_error;
     *out=&streams[opens++];(*out)->mode=selected_mode;
     (*out)->size=hardware_size;(*out)->capacity=hardware_capacity;(*out)->burst=hardware_burst;return 0;
 }
-static void AAudioStreamBuilder_delete(AAudioStreamBuilder *b) {assert(b==&builder);builder_deletes++;}
+static void AAudioStreamBuilder_delete(AAudioStreamBuilder *b) {assert(!native_scope && b==&builder);builder_deletes++;}
 static aaudio_result_t AAudioStream_requestStart(AAudioStream *s) {
-    assert(lock_depth==1 && s && !s->closed);starts++;
+    assert(lock_depth==1 && native_scope==1 && s && !s->closed);starts++;
     if(start_error) return start_error;
     now_ns+=49000000; /* A slow device start must not consume a real PCM prefix. */
     s->started=1;s->paused=0;return 0;

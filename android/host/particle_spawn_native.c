@@ -62,7 +62,7 @@
  *
  * Production bodies followed (tools/build_android.py:override_source, SHA-256/64 of the body text; pinned in
  * tests/test_particle_spawn_native.py, which fails when one changes so that this port is checked again):
- * sub_00B10030 aeede32f6c1f40a9, sub_00B0FF00 5ab3ce4497b2be7c, sub_00B0FEA0 c83b2830a406f2dd,
+ * sub_00B10030 e3802cb5832c4847, sub_00B0FF00 5ab3ce4497b2be7c, sub_00B0FEA0 1678d7615620640a,
  * sub_004B7AA0 8dc7459fa8f6d8a5, sub_00C7E2F0 4d23ff67685b37b4, sub_004201A0 92cd8235a73404b0,
  * sub_00B10630 5ee4708e2155a59a, sub_00585490 d038a864361c6761. The 1.6 and 2.1 bodies of the same roles are
  * pinned there too (PINS["vanilla"], PINS["hof"]).
@@ -210,25 +210,60 @@ PS_INLINE void ps_fldcw(ps_ctx *c, uint16_t cw)
     c->store_mask = g_fp_store_mask;
 }
 
-/* fnstcw; movzx eax; or ah, 0xC; fldcw; fistp dword; fldcw (the saved word): EAX the chop word, the result */
+/* One fld/fstp of a finished value. The lifted body keeps the value on the global window and pops it;
+ * the slot the push wrote and the copy pop leaves at st(7) are both that value (in-place fmul/fadd overwrite
+ * the same slot before the pop). */
+PS_INLINE void ps_window_move(double v)
+{
+    fp_push(v);
+    (void)fp_pop();
+}
+
+/* fnstcw; movzx eax; or ah, 0xC; fldcw; fistp dword; fldcw (the saved word): EAX the chop word, the result.
+ * fistp is lift32_fist_status of the value just pushed, then the pop: tags, the status word and void_fpu_cmp
+ * follow that helper, including an empty ST(0). */
 PS_INLINE int32_t ps_fistp_chop(ps_ctx *c, double v)
 {
     const uint16_t saved = c->cw;
     c->eax = (uint32_t)saved | 0x0C00u;
-    const int32_t value = (int32_t)fp_round_i32(v, (uint16_t)c->eax);
+    fp_push(v);
+    ps_fldcw(c, (uint16_t)c->eax);
+    const int32_t value = (int32_t)lift32_fist_status(g_st[0], g_st_i64[0], 32, g_fpu_cw, 0);
+    (void)fp_pop();
     ps_fldcw(c, saved);
+    c->cmp = void_fpu_cmp;
     return value;
 }
 
-/* fcom/fcomp/fucompp then fnstsw ax: the compare word and AX; returns AH */
+/* fnstsw AX after the pops: lift32_status keeps TOP, the exception byte and C1, not only C0/C2/C3.
+ * SET_LO16 leaves the high half of EAX. Returns AH. */
+PS_INLINE unsigned ps_status_ah(ps_ctx *c)
+{
+    const uint16_t sw = lift32_status();
+    c->eax = (c->eax & 0xFFFF0000u) | sw;
+    return (unsigned)sw >> 8;
+}
+
+/* fld a; fcomp b; fnstsw AX. */
 PS_INLINE unsigned ps_compare(ps_ctx *c, double a, double b)
 {
-    const int cmp = FPU_CMP(a, b);
-    c->cmp = cmp;
-    const uint32_t word = cmp >= 0x10000 ? (uint32_t)(cmp & 0x4700) : cmp == 2 ? 0x4500u : cmp < 0 ? 0x0100u
-                        : cmp == 0 ? 0x4000u : 0x0000u;
-    c->eax = (c->eax & 0xFFFF0000u) | word;
-    return word >> 8;
+    fp_push(a);
+    c->cmp = FPU_CMP(a, b);
+    void_fpu_cmp = c->cmp;
+    (void)fp_pop();
+    return ps_status_ah(c);
+}
+
+/* fld b; fld a; fucompp; fnstsw AX. The period check (0x00B10192) is this pair, not one fcomp. */
+PS_INLINE unsigned ps_fucompp(ps_ctx *c, double a, double b)
+{
+    fp_push(b);
+    fp_push(a);
+    c->cmp = FPU_CMP(a, b);
+    void_fpu_cmp = c->cmp;
+    (void)fp_pop();
+    (void)fp_pop();
+    return ps_status_ah(c);
 }
 
 /* 0x004B7AA0 / 0x00C7E2F0 (thiscall on the smart pointer {object, resolved byte}, RET): resolved and no reload
@@ -625,7 +660,7 @@ static void ps_spawn(ps_report *report)
     {
         const double zero = (double)ldf(PS_F_ZERO), period = (double)ldf(res + 0x74u);
         c.ecx = smart;
-        if (parity_even(ps_compare(&c, period, zero) & 0x44u)) goto periodic;   /* fucompp; jp: not 0 */
+        if (parity_even(ps_fucompp(&c, period, zero) & 0x44u)) goto periodic;   /* fucompp; jp: not 0 */
     }
     res = ps_get(&c, smart, PS_RELOAD_RES, sub_004B7AA0, fx, esp0);
     if (ld32(res + 0x78u)) {
@@ -674,7 +709,8 @@ periodic:
     s = (double)(int32_t)c.edx;
     s = ps_pc(&c, s * (double)ldf(res + 0x74u));
     s = ps_pc(&c, (double)t - s);
-    first = ps_f32(&c, s);                        /* [esp+0x10] */
+    ps_window_move(s);                            /* fild; fmul; fsubr; fstp [esp+0x10] */
+    first = ps_f32(&c, s);
     if ((int32_t)n > 0) {
         uint32_t i = 0;                           /* [esp+0x20] */
         for (;;) {
@@ -688,6 +724,7 @@ periodic:
             c.eax = i + 1u;
             ebp = v.begin;
             const int again = (int32_t)c.eax < (int32_t)n;
+            ps_window_move(s);                    /* fld; fadd; fstp [esp+0x10], before the back-edge */
             first = ps_f32(&c, s);
             i = c.eax;
             ps_edge(&c, fx, n, smart, ebp);       /* 0x00B102C3 */
@@ -721,10 +758,12 @@ records:
                 c.ecx = (c.ecx & 0xFFFFFF00u) | (k == 0);
                 record[1] = (v.end & 0xFFFFFF00u) | (k == 0);      /* mov byte ptr [esp+0x30], cl */
                 c.ecx = smart;
-                record[0] = bits_of(ps_f32(&c, s));                /* fstp [esp+0x2C] */
+                ps_window_move(s);                                 /* fld scale; fmul; fstp [esp+0x2C] */
+                record[0] = bits_of(ps_f32(&c, s));
                 s = (double)t;
                 s = ps_pc(&c, s - (double)ldf(ebp + k * 4u));
-                const float age = ps_f32(&c, s);                   /* fstp [esp+0x20] */
+                ps_window_move(s);                                 /* fld t; fsub; fstp [esp+0x20], before the accessor */
+                const float age = ps_f32(&c, s);
                 res = ps_get(&c, smart, PS_RELOAD_RES, sub_004B7AA0, count, esp0);
                 s = (double)age;
                 s = ps_pc(&c, s / (double)ldf(res + 0x74u));
@@ -893,9 +932,22 @@ static void ps_check(void)
     const uint32_t self = g_ecx;
     const uint32_t in_regs[8] = {g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi};
     const uint32_t in_flags[4] = {g_flag_k, g_flag_a, g_flag_b, g_flag_cf};
-    const int in_cmp = void_fpu_cmp;
-    const uint16_t in_cw = g_fpu_cw;
+    const int in_cmp = void_fpu_cmp, in_top = g_fp_top;
+    const uint16_t in_cw = g_fpu_cw, in_sw = g_fpu_sw, in_tw = g_fpu_tw;
+    const unsigned in_bias = g_fpu_top_bias;
     const uint64_t in_round = g_fp_round_mask, in_store = g_fp_store_mask;
+#ifdef RECOMP_X87_WINDOW
+    const int in_sp = g_fp_sp;
+    double in_st[RECOMP_X87_SLOTS];
+    int64_t in_i64[RECOMP_X87_SLOTS];
+    memcpy(in_st, g_st_win, sizeof in_st);
+    memcpy(in_i64, g_st_i64_win, sizeof in_i64);
+#else
+    double in_st[8];
+    int64_t in_i64[8];
+    memcpy(in_st, g_st, sizeof in_st);
+    memcpy(in_i64, g_st_i64, sizeof in_i64);
+#endif
     ps_report report = {0, 0, 0};
     ps_spawn(&report);
     ck_capture(&ck.runs[0], self, report.fx);
@@ -903,9 +955,21 @@ static void ps_check(void)
     g_esp = in_regs[4]; g_ebp = in_regs[5]; g_esi = in_regs[6]; g_edi = in_regs[7];
     g_flag_k = in_flags[0]; g_flag_a = in_flags[1]; g_flag_b = in_flags[2]; g_flag_cf = in_flags[3];
     void_fpu_cmp = in_cmp;
+    g_fp_top = in_top;
     g_fpu_cw = in_cw;
+    g_fpu_sw = in_sw;
+    g_fpu_tw = in_tw;
+    g_fpu_top_bias = in_bias;
     g_fp_round_mask = in_round;
     g_fp_store_mask = in_store;
+#ifdef RECOMP_X87_WINDOW
+    g_fp_sp = in_sp;
+    memcpy(g_st_win, in_st, sizeof in_st);
+    memcpy(g_st_i64_win, in_i64, sizeof in_i64);
+#else
+    memcpy(g_st, in_st, sizeof in_st);
+    memcpy(g_st_i64, in_i64, sizeof in_i64);
+#endif
     sub_00B10030();
     ck_capture(&ck.runs[1], self, report.fx);
     ck.calls++;

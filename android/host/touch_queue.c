@@ -140,6 +140,21 @@ void void_touch_loading_present(int entering)
     else --loading_present_depth;
 }
 
+int void_touch_present_hold(void)
+{
+    uint32_t hwnd = void_window_main();
+    if (!hwnd || void_window_thread(hwnd) != void_thread_id() || touch_pumping || loading_present_depth) return 0;
+    void_regs saved;
+    void_regs_save(&saved);
+    touch_pumping = 1;
+    g_fp_top = 0;
+    int hold = void_touch_scale_unfitted();
+    hold |= void_touch_combat_unfitted();
+    void_regs_load(&saved);
+    touch_pumping = 0;
+    return hold;
+}
+
 void void_touch_render_frame_pump(void)
 {
     uint32_t hwnd = void_window_main();

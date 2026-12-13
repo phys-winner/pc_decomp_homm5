@@ -34,6 +34,8 @@ static JavaVM *jvm;
 static jobject activity;
 static int return_to_launcher;
 static int game_switch_requested;
+/* UI attachment invalidation is shared; the last sent state stays on the game thread. */
+static uint64_t firmware_activity_generation;
 
 void void_android_return_to_launcher(void) { return_to_launcher = 1; }
 
@@ -47,6 +49,27 @@ static void android_ui_callback(const char *name)
         jmethodID method = (*env)->GetStaticMethodID(env, (jclass)activity, name, "()V");
         if (method) (*env)->CallStaticVoidMethod(env, (jclass)activity, method);
         if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); void_log("[input] Java callback %s failed", name); }
+    }
+    if (attached) (*jvm)->DetachCurrentThread(jvm);
+}
+
+/* Firmware hints only; called after the existing screen lookup, without guest calls. */
+void void_android_firmware_game_state(int loading, int mode)
+{
+    static int sent = -1;
+    static uint64_t sent_generation;
+    uint64_t generation = __atomic_load_n(&firmware_activity_generation, __ATOMIC_ACQUIRE);
+    int state = (loading ? 8 : 0) | mode;
+    if (!jvm || !activity || (state == sent && generation == sent_generation)) return;
+    JNIEnv *env = NULL;
+    int attached = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED;
+    if (attached && (*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK) return;
+    if (env) {
+        jmethodID method = (*env)->GetStaticMethodID(env, (jclass)activity, "onFirmwareGameState", "(ZI)V");
+        if (method) (*env)->CallStaticVoidMethod(env, (jclass)activity, method,
+            loading ? JNI_TRUE : JNI_FALSE, (jint)mode);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        else if (method) { sent = state; sent_generation = generation; }
     }
     if (attached) (*jvm)->DetachCurrentThread(jvm);
 }
@@ -210,6 +233,9 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
 JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeStart(JNIEnv *env, jobject self, jstring game,
     jstring data, jstring images, jstring overlay, jstring cache, jint screen_w, jint screen_h, jboolean verbose)
 {
+    /* A previous activity may have dropped its queued Java update. Keep an
+     * in-flight callback's old generation so it cannot consume this resend. */
+    __atomic_fetch_add(&firmware_activity_generation, 1, __ATOMIC_RELEASE);
     if (game_started) return;
     const char *g = (*env)->GetStringUTFChars(env, game, NULL);
     const char *d = (*env)->GetStringUTFChars(env, data, NULL);
@@ -982,7 +1008,9 @@ uint32_t void_audio_output(const int16_t *frames, uint32_t count)
             AAudioStreamBuilder_setBufferCapacityInFrames(b, 1920);
             AAudioStreamBuilder_setPerformanceMode(b, audio_normal_output ?
                 AAUDIO_PERFORMANCE_MODE_NONE : AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+            void_native_worker_affinity_begin();
             aaudio_result_t result = AAudioStreamBuilder_openStream(b, &stream);
+            void_native_worker_affinity_end();
             if (result == AAUDIO_OK) {
                 stream_pause_state = pause;
                 /* The producer wakes every 10 ms; two tiny MMAP bursts cannot cover it. */
@@ -997,7 +1025,11 @@ uint32_t void_audio_output(const int16_t *frames, uint32_t count)
                 static const int16_t silence[2 * 480] = {0};
                 result = AAudioStream_write(stream, silence, (int32_t)(count < 480 ? count : 480), 0);
                 if (result >= 0) {
-                    if (void_audio_pause_state() == pause) result = AAudioStream_requestStart(stream);
+                    if (void_audio_pause_state() == pause) {
+                        void_native_worker_affinity_begin();
+                        result = AAudioStream_requestStart(stream);
+                        void_native_worker_affinity_end();
+                    }
                     else audio_close_stream();
                 }
                 if (result < 0) audio_open_failed(result);

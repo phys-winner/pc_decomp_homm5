@@ -3,7 +3,7 @@
 Heroes of Might and Magic V, Hammers of Fate and Tribes of the East on Android ARM64 through static
 x86 recompilation, with native touch controls and a Direct3D 9 to OpenGL ES bridge.
 
-**Current version: 0.9.4-dev.** All three engines use ThinLTO and their own device-trained PGO profiles.
+**Current version: 0.10-dev.** All three engines use ThinLTO and their own device-trained PGO profiles.
 This is an experimental port for sideloading.
 The original game's menus, adventure maps, towns, battles, sound and saves run
 through a local Win32 compatibility host. The game and eight DLLs are translated
@@ -691,7 +691,7 @@ for comparisons: `perf-diag` turns them on on any phone, `no-perf-diag` off.
 
 ## Versions and local release files
 
-The current version is `0.9.4-dev` / code `21`. Earlier development builds used
+The current version is `0.10-dev` / code `22`. Earlier development builds used
 `0.1-dev`, `0.2-dev`, `0.3-dev`, `0.3.1-dev`, `0.3.2-dev`, `0.4-dev`, `0.5-dev`, `0.5.1-dev`, `0.6-dev`, `0.7-dev`, `0.8-dev`, `0.8.1-dev`, `0.8.2-dev`, `0.8.3-dev`, `0.9-dev`, `0.9.1-dev` and `0.9.2-dev`. The version is stored in
 `android/app/AndroidManifest.xml`; increase `android:versionCode` for every
 subsequent published build. Version `0.3-dev` uses code `5` (the replacement
@@ -700,10 +700,27 @@ build supersedes the earlier code `4` APK); `0.3.1-dev` uses code `6`, and
 `0.5.1-dev` uses code `10`, `0.6-dev` uses code `11`, `0.7-dev` uses code `12`, and
 `0.8-dev` uses code `13`, `0.8.1-dev` uses code `14`, `0.8.2-dev` uses code `15`, `0.8.3-dev` uses code `16`, `0.9-dev` uses code `17`, `0.9.1-dev` uses code `18`, and `0.9.2-dev` uses code `19`.
 
-Local release copies use `heroes-v-0.9.4-dev-<sha256-prefix>.apk`, where the suffix
+Local release copies use `heroes-v-0.10-dev-<sha256-prefix>.apk`, where the suffix
 is the first eight characters of the APK's SHA-256, with a companion `.sha256`
 file. The `pub/` directory is ignored. Building and naming an APK does not
 automatically publish it or create a Git tag.
+
+## Changes in 0.10-dev
+
+- Extend native allocator, dynamic-light and resource-loading optimizations across
+  the three editions; improve archive lookup, decompression and memory reuse.
+- Refine GLES resource submission, shader caching, parallel DXT decoding and
+  Vulkan resource handling.
+- Improve scaled menus, scenario and load-window titles, hero income display,
+  touch controls, deployment areas and duel camera framing.
+- Add a fast-core pool fallback for firmware that moves the game off its preferred
+  CPU, plus Android game-state integration and renderer diagnostics.
+- Package the shared launcher's graphics-probe timeout protection and manual
+  Vulkan driver recheck.
+- Expand native, renderer, launcher and interface regression coverage.
+- Keep combat AI ability memoization disabled by default; broader hardware,
+  peripheral and LAN acceptance remains incomplete.
+- Set Android version to `0.10-dev` / code `22`.
 
 ## Changes in 0.9.4-dev
 

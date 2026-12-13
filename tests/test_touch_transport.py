@@ -25,6 +25,8 @@ static unsigned received_count,ui_pumps,scale_pumps,settings_pumps;
 static char order[64];   /* pump order within one pass: p settings, r render, s scale, u UI, t text */
 static void pumped(char which) { size_t n=strlen(order); assert(n+1<sizeof order); order[n]=which; order[n+1]=0; }
 static int gate_mode;
+int void_touch_scale_unfitted(void){return 0;}
+int void_touch_combat_unfitted(void){return 0;}
 static uint64_t touch_frame;
 static struct {int active,ui,retiring;uint64_t begin_frame,release_frame;} gesture;
 #include "engine_ready.h"

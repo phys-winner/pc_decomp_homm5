@@ -552,6 +552,10 @@ def launcher_buttons(game_dir, edition="toe"):
         field = "Size" if name.startswith("MenuPanel.") else "Position"
         y = window.find(f"Placement/{field}/First/y")
         y.text = "327" if field == "Size" else str(int(y.text) + 80)
+        if field == "Size":
+            # The taller panel takes the main menu's place (gamepad_button): the legacy layouts place
+            # it by an absolute top, so keeping the original one pushed its last rows off the canvas.
+            window.find("Placement/Position/First/y").text = "-22" if edition == "toe" else "419"
         members[path] = ET.tostring(window, encoding="utf-8", xml_declaration=True)
     path = "UI/GameOptions/MenuPanel.(WindowSimpleShared).xdb"
     original, _ = source_resource(game_dir, path, edition)
@@ -964,8 +968,13 @@ def copied_window_date(date_time):
     return (datetime(*date_time) + timedelta(seconds=2)).timetuple()[:6]
 
 
+def income_mod_owned_window(name):
+    # Hero mods replace this complete descriptor in all three editions.
+    return name.replace("\\", "/").lstrip("/").casefold() == "ui/heroscreen3.(windowscreenshared).xdb"
+
+
 def daily_income(game_dir, edition="toe", members=None, entry_dates=None):
-    """Predeclare a root sibling for every resource-bar consumer, including town.
+    """Predeclare a root sibling for resource-bar consumers except mod-owned heroes.
 
     Host SetPlacement follows the live cells; these coordinates are only defaults.
     Compose with previous overrides so this cannot discard widescreen/launcher edits.
@@ -1068,6 +1077,8 @@ def daily_income(game_dir, edition="toe", members=None, entry_dates=None):
                 if name.casefold() in seen:
                     continue
                 seen.add(name.casefold())
+                if income_mod_owned_window(name):
+                    continue
                 if not name.endswith(".xdb") or "Window" not in name:
                     continue
                 source_dates[name] = archive.getinfo(name).date_time
@@ -1120,6 +1131,9 @@ def build_port_ui_override(root=ROOT, game_dir=None, edition="toe"):
     members.update(recruitment_input(game_dir, edition))
     entry_dates = {}
     members.update(daily_income(game_dir, edition, members, entry_dates))
+    # Earlier transforms (including legacy widescreen migration) must not shadow
+    # an edition-compatible hero mod either. The host can use its Android fallback.
+    members = {name: data for name, data in members.items() if not income_mod_owned_window(name)}
     output = root / ("build/data-overrides" + ("-" + edition if edition != "toe" else "")) / PAK_NAME
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_suffix(".pak.tmp")

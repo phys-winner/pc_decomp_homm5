@@ -15,7 +15,9 @@ class ZlibReleaseTest(unittest.TestCase):
 
     def test_native_call_releases_only_after_stream_is_pinned(self):
         code = body(self.zlib, "static void native_back(void)")
-        before, released = code.split("void_blocking_begin();")
+        # The earlier replay-failure repair uses its own private decoder and
+        # blocking pair; the final pair operates on the live native stream.
+        before, released = code.rsplit("void_blocking_begin();", 1)
         released, after = released.split("void_blocking_end();")
         self.assertIn("s->busy = 1;", before)
         self.assertIn("s->busy", before)

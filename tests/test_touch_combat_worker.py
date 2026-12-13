@@ -17,6 +17,9 @@ typedef HANDLE pthread_t;
 #define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
 #define PTHREAD_COND_INITIALIZER CONDITION_VARIABLE_INIT
 static LONG create_calls, fail_create;
+static int affinity_scope;
+static void void_native_worker_affinity_begin(void){assert(!affinity_scope);affinity_scope=1;}
+static void void_native_worker_affinity_end(void){assert(affinity_scope);affinity_scope=0;}
 static void pthread_mutex_lock(pthread_mutex_t *m) { AcquireSRWLockExclusive(m); }
 static void pthread_mutex_unlock(pthread_mutex_t *m) { ReleaseSRWLockExclusive(m); }
 static int pthread_mutex_trylock(pthread_mutex_t *m) { return !TryAcquireSRWLockExclusive(m); }
@@ -30,7 +33,7 @@ static DWORD WINAPI thread_entry(void *value) {
     free(value); start.entry(start.arg); return 0;
 }
 static int pthread_create(pthread_t *t, const void *attr, void *(*entry)(void *), void *arg) {
-    (void)attr; InterlockedIncrement(&create_calls);
+    (void)attr; assert(affinity_scope); InterlockedIncrement(&create_calls);
     if (InterlockedCompareExchange(&fail_create,0,0)) return 1;
     thread_start *start=(thread_start *)malloc(sizeof *start); assert(start);
     start->entry=entry; start->arg=arg;

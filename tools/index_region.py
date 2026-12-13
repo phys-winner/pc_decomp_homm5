@@ -8,7 +8,7 @@ Warmup reads and each four-index load/two-store sequence remain volatile.
 import hashlib
 import re
 
-FUNCTION_SHA256 = '1c69781ee0c17b73045e12cb36c09f60a49dc64d07d980fc517eadcae2de2cf1'
+FUNCTION_SHA256 = 'acf1b61d6049da42c11ec11721f13c146e2152c54ad9635a73faf98a809a53b9'
 FUNCTION_START = re.compile(rb"^void sub_00C362E0\(void\) \{\r?$", re.M)
 FUNCTION_END = re.compile(rb"^\}\r?$", re.M)
 NEEDLE = b"    /* cmp ecx, 4 */ /* 0x00C364BA: cmp ecx, 4 */"

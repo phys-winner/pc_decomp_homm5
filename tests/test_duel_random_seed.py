@@ -60,6 +60,9 @@ uint32_t g_eax,g_ecx,g_edx,g_ebx,g_esp,g_ebp,g_esi,g_edi;
 uint32_t g_flag_k,g_flag_a,g_flag_b,g_flag_cf,g_backedges,g_cur_func;
 uint64_t g_mm[8];xmm_t g_xmm[8];uint32_t g_mxcsr;
 double g_st[8];int64_t g_st_i64[8];int g_fp_top,void_fpu_cmp;uint16_t g_fpu_cw;
+uint16_t g_fpu_sw, g_fpu_tw = 0xffff; unsigned g_fpu_top_bias;
+void void_lift_trap(uint32_t address, const char *instruction) { fprintf(stderr, "LIFT TRAP %08X %s\n", address, instruction ? instruction : ""); exit(3); }
+int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc) { (void)memory; (void)bytes; (void)write; (void)pc; return 1; }
 void (*recomp_yield_hook)(void);
 static unsigned drive_calls,entropy_calls,validating,fatal_seen;
 static jmp_buf invalid_buffer;

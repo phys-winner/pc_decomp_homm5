@@ -88,7 +88,7 @@ static void setup(unsigned seed,unsigned count,unsigned time,unsigned cw,unsigne
     g_flag_k=FK_ADD;g_flag_a=seed;g_flag_b=0x1942;g_flag_cf=1;g_backedges=seed%4u;
     g_cur_func=0x11111111;g_enter_idx=0;memset(g_enter_trace,0,sizeof g_enter_trace);g_fp_sp=120;
     for(unsigned i=0;i<RECOMP_X87_SLOTS;i++){g_st_win[i]=(double)i+0.125;g_st_i64_win[i]=0x7000000000000000ll+i;}
-    g_fp_top=5;fp_set_cw(controls[cw]);void_fpu_cmp=0x41;g_mxcsr=0x3F80;
+    g_fp_top=5;g_fpu_sw=0;g_fpu_tw=0xffff;g_fpu_top_bias=0;fp_set_cw(controls[cw]);void_fpu_cmp=0x41;g_mxcsr=0x3F80;
     for(unsigned i=0;i<8;i++)g_mm[i]=0x0123456789ABCDEFull+i;
     for(unsigned i=0;i<32;i++)((uint32_t *)g_xmm)[i]=0x12B80000u+i;
     MEM32(ONE)=0x3F800000;MEM32(HALF)=0x3F000000;MEM32(ZERO)=0;
@@ -199,7 +199,7 @@ class CurvesCandidate(unittest.TestCase):
    with self.subTest(edition=edition):self.check(edition)
  def test_no_trace(self):self.check('toe',trace=False)
  def test_protocol(self):self.check('toe',protocol=True)
- def test_reject_missing_float32_threshold(self):self.check('toe',mutant=lambda s:s.replace('fp_to_int((double)MEMF(esp+0x10))','fp_to_int(time)').replace('fp_to_int((double)MEMF(esp+8))','fp_to_int(time)'))
+ def test_reject_missing_float32_threshold(self):self.check('toe',mutant=lambda s:s.replace('fp_push(*(float*)&MEM32(esp+0x10)); /* curve-fist-word */','fp_push(time); /* curve-fist-word */').replace('fp_push(*(float*)&MEM32(esp+8)); /* curve-fist-scalar */','fp_push(time); /* curve-fist-scalar */'))
  def test_reject_unordered_clamp_to_zero(self):self.check('toe',mutant=lambda s:s.replace('if(!RECOMP_PF(((eax>>8)&5u)<<24,24))','if(void_fpu_cmp==2||!RECOMP_PF(((eax>>8)&5u)<<24,24))'))
 
 if __name__=='__main__':unittest.main()

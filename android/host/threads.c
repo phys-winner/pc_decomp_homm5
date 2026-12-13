@@ -14,6 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "perf_diag.h"
+#include "core_fight.h"
 #include <stdatomic.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -375,6 +376,7 @@ static void_thread *thread_new(uint32_t guest_stack)
     t->regs.esp = t->stack_hi - 0x100;
     t->regs.fs = tib;
     t->regs.fpu_cw = 0x027F;
+    t->regs.fpu_tw = 0xffff;
     t->regs.fp_round_mask = t->regs.fp_store_mask = ~0ull;   /* fp_cw_masks(0x027F) */
     t->regs.fpu_cmp = 1;
     t->regs.mxcsr = 0x1F80;
@@ -1092,6 +1094,105 @@ static pthread_once_t big_cores_once = PTHREAD_ONCE_INIT;
  * file cores-near), none (cores-none) and big (cores-big, the default). */
 static const char *big_cores_policy = "big";
 static _Atomic int affinity_failures;
+static int core_pinning_enabled; /* Immutable after big_cores_once. */
+static int core_fight_mode_value; /* 0=off, 1=auto, 2=always */
+static core_fight game_thread_fights;
+static pthread_mutex_t core_fight_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread cpu_set_t t_pin_observed;
+static __thread int t_pin_observed_valid;
+/* Process policy is published under core_fight_lock; the epoch also bypasses
+ * the measured one-second lazy gate for existing and newly created guests. */
+static _Atomic unsigned core_epoch = 1;
+static _Atomic uint64_t core_probe_at;
+static _Atomic int core_abandoned;
+static cpu_set_t core_android_mask;
+static int core_android_valid, core_cpu_count, core_monitor_started;
+static core_cpu core_hardware[CPU_SETSIZE];
+static uint64_t core_pool_moved, core_summary_at, core_summary_since;
+static unsigned core_putbacks, core_pin_failures;
+static __thread unsigned t_core_epoch, t_core_acquires;
+static __thread int t_pin_attempted, t_pin_failed;
+static __thread uint64_t t_pin_lifecycle;
+static void core_learn_locked(uint64_t now);
+static void core_summary_locked(uint64_t now);
+static unsigned long long core_mask_bits(const cpu_set_t *mask);
+
+/* Called on this thread after a successful intentional affinity change.
+ * Record the applied (possibly cpuset-restricted) mask, including GLES split
+ * renewal/restoration, so the next guest pin detects only outside changes. */
+void void_guest_affinity_changed(void)
+{
+    t_pin_observed_valid = sched_getaffinity(0, sizeof t_pin_observed, &t_pin_observed) == 0;
+}
+
+enum { NATIVE_SCOPE_DEPTH = 16 };
+static __thread cpu_set_t native_scope_saved[NATIVE_SCOPE_DEPTH];
+static __thread unsigned char native_scope_valid[NATIVE_SCOPE_DEPTH];
+static __thread unsigned native_scope_depth;
+static _Atomic int native_scope_mismatch_logged;
+static cpu_set_t native_worker_original_mask, offload_cores;
+static int native_worker_original_valid, offload_count;
+static void big_cores_init(void);
+static char core_fight_line[160];
+static _Atomic int core_fight_line_ready;
+
+/* Native threads (HyperOS diagnostics, audio) can resolve the core policy before main opens
+   homm5.log; the line then reached only logcat. Repeat it once the log file is open. */
+void void_core_fight_report(void)
+{
+    int earlier = atomic_load(&core_fight_line_ready);
+    pthread_once(&big_cores_once, big_cores_init);
+    if (earlier) void_log("%s", core_fight_line);
+}
+
+void void_native_worker_affinity_begin(void)
+{
+    int saved_errno = errno;
+    pthread_once(&big_cores_once, big_cores_init);
+    unsigned slot = native_scope_depth++;
+    if (slot < NATIVE_SCOPE_DEPTH) {
+        native_scope_valid[slot] = native_worker_original_valid &&
+            sched_getaffinity(0, sizeof native_scope_saved[slot], &native_scope_saved[slot]) == 0;
+        if (native_scope_valid[slot] && sched_setaffinity(0, sizeof native_worker_original_mask,
+                                                          &native_worker_original_mask) != 0) {
+            if (!atomic_exchange(&native_scope_mismatch_logged, 1))
+                void_log("[void] native-scope could not apply the full CPU mask: %s", strerror(errno));
+        } else if (!native_scope_valid[slot] && !atomic_exchange(&native_scope_mismatch_logged, 1)) {
+            void_log("[void] native-scope could not read the CPU mask");
+        }
+    } else if (!atomic_exchange(&native_scope_mismatch_logged, 1)) {
+        void_log("[void] native-scope nesting limit exceeded");
+    }
+    errno = saved_errno;
+}
+
+void void_native_worker_affinity_end(void)
+{
+    int saved_errno = errno;
+    if (native_scope_depth) {
+        unsigned slot = --native_scope_depth;
+        if (slot < NATIVE_SCOPE_DEPTH && native_scope_valid[slot]) {
+            if (sched_setaffinity(0, sizeof native_scope_saved[slot], &native_scope_saved[slot]) &&
+                !atomic_exchange(&native_scope_mismatch_logged, 1))
+                void_log("[void] native-scope restore failed: %s", strerror(errno));
+            native_scope_valid[slot] = 0;
+        }
+    }
+    errno = saved_errno;
+}
+
+void void_native_worker_offload_begin(void)
+{
+    void_native_worker_affinity_begin();
+    if (offload_count && native_worker_original_valid) {
+        cpu_set_t actual;
+        int set_error = sched_setaffinity(0, sizeof offload_cores, &offload_cores) ? errno : 0;
+        if (set_error || sched_getaffinity(0, sizeof actual, &actual) || !CPU_EQUAL(&actual, &offload_cores)) {
+            if (!atomic_exchange(&native_scope_mismatch_logged, 1))
+                void_log("[void] native-scope offload affinity mismatch%s", set_error ? ": set failed" : "");
+        }
+    }
+}
 
 static long cpu_value(int cpu, const char *name)
 {
@@ -1112,7 +1213,31 @@ long void_cpu_max_freq(int cpu)
 
 static void big_cores_init(void)
 {
+    /* PF9 native scopes: every configured CPU (the kernel intersects it with the app's cpuset);
+       offload_cores stays empty, so the offload scope uses the same full mask. */
+    long configured = sysconf(_SC_NPROCESSORS_CONF);
+    CPU_ZERO(&native_worker_original_mask);
+    for (long i = 0; i < configured && i < CPU_SETSIZE; ++i) CPU_SET((int)i, &native_worker_original_mask);
+    native_worker_original_valid = configured > 0;
+    /* Keep PF9's all-configured-CPU creation scopes. F1 fallback separately
+     * captures Android's actual mask before any guest has been pinned. */
+    core_android_valid = sched_getaffinity(0, sizeof core_android_mask, &core_android_mask) == 0;
+    const char *option = getenv("PORT_OPTION_CORE_FIGHT");
+    const char *source = getenv("PORT_OPTION_SOURCE_CORE_FIGHT");
+    const char *fight = getenv("VOID_GUEST_CORE_FIGHT"), *force = getenv("VOID_GUEST_CORE_POOL");
+    int forced = 0;
+    int enabled = core_fight_mode(option, fight, force, &forced);
+    core_fight_mode_value = enabled ? (forced ? 2 : 1) : 0;
     const char *env = getenv("VOID_BIG_CORES");
+    int owner_off = env && (*env == '0' || !strcmp(env, "none") || !strcmp(env, "all"));
+    if (owner_off) core_fight_mode_value = 0;
+    const char *effective_source = owner_off ? "qa:VOID_BIG_CORES" :
+        fight && *fight ? "qa:VOID_GUEST_CORE_FIGHT" :
+        force && *force ? "qa:VOID_GUEST_CORE_POOL" : source && *source ? source : "default";
+    snprintf(core_fight_line, sizeof core_fight_line, "[cores] core_fight=%s (source: %s)",
+             core_fight_mode_value == 2 ? "pool" : core_fight_mode_value ? "auto" : "off", effective_source);
+    void_log("%s", core_fight_line);
+    atomic_store(&core_fight_line_ready, 1);
     if (env && *env == '0') return;
     int near = env && !strcmp(env, "near");
     if (env && (!strcmp(env, "none") || !strcmp(env, "all"))) { big_cores_policy = "none"; return; }
@@ -1133,20 +1258,123 @@ static void big_cores_init(void)
     /* cores-near: also the cores within 5 % of the best (CPU4-6 996 beside CPU7 1024). */
     long floor = near ? best - best / 20 : best;
     for (int i = 0; i < cpus; ++i) if (value[i] >= floor) { CPU_SET(i, &big_cores); ++big_cores_count; }
+    core_pinning_enabled = big_cores_count != 0;
     char list[64] = "";
     for (int i = 0, n = 0; i < cpus && n < 56; ++i)
         if (CPU_ISSET(i, &big_cores)) n += snprintf(list + n, sizeof list - (size_t)n, "%s%d", n ? "," : "", i);
     void_log("[void] guest threads run on cpus %s (%s %ld; others %ld)", list,
         use_capacity ? "capacity" : "max frequency", best, worst);
+    if (core_fight_mode_value) {
+        core_cpu_count = (int)(configured < CPU_SETSIZE ? configured : CPU_SETSIZE);
+        if (core_cpu_count < cpus) core_cpu_count = cpus;
+        for (int i = 0; i < core_cpu_count; ++i) {
+            core_hardware[i].capacity = cpu_value(i, "cpu_capacity");
+            core_hardware[i].max_freq = void_cpu_max_freq(i);
+            core_hardware[i].scaling_max_freq = cpu_value(i, "cpufreq/scaling_max_freq");
+            core_hardware[i].online = cpu_value(i, "online") != 0;
+        }
+    }
+}
+
+/* Called only with the policy lock. Empty sysfs selections retain the last
+ * usable mask. Offline removal bypasses the five-second clock hysteresis. */
+static void core_pool_update_locked(const core_cpu *table, uint64_t now)
+{
+    unsigned char selected[CPU_SETSIZE];
+    cpu_set_t pool;
+    CPU_ZERO(&pool);
+    int count = (int)core_pool_select(table, (size_t)core_cpu_count, selected), offline = 0;
+    for (int i = 0; i < core_cpu_count; ++i) {
+        if (selected[i]) CPU_SET(i, &pool);
+        if (CPU_ISSET(i, &big_cores) && !table[i].online) offline = 1;
+    }
+    if (!count || (CPU_EQUAL(&pool, &big_cores) && !strcmp(big_cores_policy, "fast-pool"))) return;
+    if (!strcmp(big_cores_policy, "fast-pool") && !offline && now - core_pool_moved < CORE_POOL_PAUSE_NS) return;
+    big_cores = pool;
+    big_cores_count = count;
+    big_cores_policy = "fast-pool";
+    core_pool_moved = now;
+    atomic_fetch_add_explicit(&core_epoch, 1, memory_order_release);
+    void_log("[cores] pool: policy=fast-pool mask=%llx cpus=%d offline-removal=%d epoch=%u",
+             core_mask_bits(&pool), count, offline, atomic_load(&core_epoch));
+}
+
+/* sysfs I/O always happens outside the policy lock and guest machine. */
+static void core_refresh_once(void)
+{
+    core_cpu table[CPU_SETSIZE];
+    for (int i = 0; i < core_cpu_count; ++i) {
+        table[i] = core_hardware[i];
+        table[i].scaling_max_freq = cpu_value(i, "cpufreq/scaling_max_freq");
+        table[i].online = cpu_value(i, "online") != 0;
+    }
+    pthread_mutex_lock(&core_fight_lock);
+    if (!atomic_load(&core_abandoned)) core_pool_update_locked(table, now_ns());
+    pthread_mutex_unlock(&core_fight_lock);
+}
+
+static void *core_monitor(void *unused)
+{
+    (void)unused;
+    if (native_worker_original_valid)
+        sched_setaffinity(0, sizeof native_worker_original_mask, &native_worker_original_mask);
+    while (!atomic_load(&core_abandoned)) {
+        core_refresh_once();
+        struct timespec delay = {1, 0};
+        while (nanosleep(&delay, &delay) && errno == EINTR) {}
+    }
+    return NULL;
+}
+
+static void core_learn_locked(uint64_t now)
+{
+    game_thread_fights.sticky = 1;
+    void_log("[cores] fight: corrections=%u window=10s forced=%d", game_thread_fights.count, core_fight_mode_value == 2);
+    core_pool_update_locked(core_hardware, now);
+    if (!core_monitor_started) {
+        pthread_t thread;
+        core_monitor_started = 1; /* Failed creation must not become a hot retry. */
+        int error = pthread_create(&thread, NULL, core_monitor, NULL);
+        if (!error) pthread_detach(thread);
+        else void_log("[cores] monitor unavailable: %s; retaining cached pool", strerror(error));
+    }
+}
+
+static void core_summary_locked(uint64_t now)
+{
+    if (!core_summary_at) {
+        core_summary_since = now;
+        core_summary_at = now + UINT64_C(60000000000);
+    } else if (now >= core_summary_at) {
+        double seconds = (double)(now - core_summary_since) / 1e9;
+        void_log("[cores] summary: policy=%s mask=%llx learned=%d put-backs=%u put-backs/min=%.1f pin-failures=%u epoch=%u",
+                 !strcmp(big_cores_policy, "big") ? "prime" : big_cores_policy,
+                 core_mask_bits(&big_cores), game_thread_fights.sticky, core_putbacks,
+                 60.0 * core_putbacks / seconds, core_pin_failures, atomic_load(&core_epoch));
+        core_putbacks = core_pin_failures = 0;
+        core_summary_since = now;
+        core_summary_at = now + UINT64_C(60000000000);
+    }
+}
+
+static unsigned long long core_mask_bits(const cpu_set_t *mask)
+{
+    unsigned long long bits = 0;
+    for (int i = 0; i < 64 && i < CPU_SETSIZE; ++i) if (CPU_ISSET(i, mask)) bits |= 1ull << i;
+    return bits;
 }
 
 uint64_t void_big_cores_mask(const char **policy)
 {
     pthread_once(&big_cores_once, big_cores_init);
+    pthread_mutex_lock(&core_fight_lock);
     uint64_t mask = 0;
     for (int i = 0; i < 64 && i < CPU_SETSIZE; ++i) if (CPU_ISSET(i, &big_cores)) mask |= 1ull << i;
-    if (policy) *policy = big_cores_count ? big_cores_policy : "none";
-    return big_cores_count ? mask : 0;
+    if (policy) *policy = big_cores_count ?
+        (!strcmp(big_cores_policy, "big") ? "prime" : big_cores_policy) : "none";
+    int count = big_cores_count;
+    pthread_mutex_unlock(&core_fight_lock);
+    return count ? mask : 0;
 }
 
 /* C1: the result of each pin; a failure is logged once per thread (at most 32 threads), the mask
@@ -1200,10 +1428,106 @@ static void pin_guest_thread(void)
 {
     pthread_once(&big_cores_once, big_cores_init);
     if (t_slot < 0) slot_register();
-    if (!big_cores_count) return;
-    if (pin_still_fresh()) return;
-    int rc = sched_setaffinity(0, sizeof big_cores, &big_cores);
-    pin_checked(rc, rc ? errno : 0);
+    if (!core_pinning_enabled) return;
+    /* The mask changes under the policy lock; the hot path only reads its
+     * published epoch, never the mutable mask itself. */
+    unsigned epoch = atomic_load_explicit(&core_epoch, memory_order_acquire);
+    int current = t_core_epoch == epoch;
+    uint64_t lifecycle = void_audio_pause_state() >> 1;
+    int established = t_pin_attempted && current && t_pin_lifecycle == lifecycle;
+    uint64_t now = core_fight_mode_value ? now_ns() : 0;
+    int sampled = 0, outside = 0;
+    int abandoned = atomic_load(&core_abandoned);
+    if (core_fight_mode_value && established && !abandoned) {
+        /* At most 100 getcpu syscalls/s in total, shared across every guest
+         * thread. Stable kernel clipping and intentional renderer split masks
+         * are compared against the last accepted mask, never the requested one. */
+        uint64_t probe = atomic_load_explicit(&core_probe_at, memory_order_relaxed);
+        if (now >= probe && atomic_compare_exchange_strong_explicit(&core_probe_at, &probe,
+                now + UINT64_C(10000000), memory_order_relaxed, memory_order_relaxed)) {
+            int cpu = sched_getcpu();
+            sampled = 1;
+            outside = t_pin_observed_valid && cpu >= 0 && cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &t_pin_observed);
+        }
+    }
+    int periodic = core_fight_mode_value && !(++t_core_acquires & 255u);
+    int fresh = pin_still_fresh();
+    /* F1 adds a cheap mask inspection every 256 acquisitions; keep the measured
+     * lazy renewal (7-8% mixer cost for unconditional sets) on healthy threads. */
+    if (current && !abandoned && fresh && !outside && !periodic && !(sampled && t_pin_failed)) return;
+    pthread_mutex_lock(&core_fight_lock);
+    epoch = atomic_load(&core_epoch);
+    current = t_core_epoch == epoch;
+    established = t_pin_attempted && current && t_pin_lifecycle == lifecycle;
+    if (!big_cores_count) { pthread_mutex_unlock(&core_fight_lock); return; }
+    if (core_fight_mode_value) core_summary_locked(now);
+    if (core_fight_mode_value == 2 && !game_thread_fights.sticky) core_learn_locked(now);
+    if (atomic_load(&core_abandoned)) {
+        /* Apply Android's mask at most once per thread, including new guests.
+         * A denied restore is logged and never retried periodically. */
+        if (t_core_epoch != atomic_load(&core_epoch)) {
+            int rc = core_android_valid ? sched_setaffinity(0, sizeof core_android_mask, &core_android_mask) : 0;
+            if (rc) void_log("[cores] fallback restore failed: %s; periodic pinning stopped", strerror(errno));
+            t_core_epoch = atomic_load(&core_epoch);
+        }
+        pthread_mutex_unlock(&core_fight_lock);
+        return;
+    }
+    int changed = 0;
+    if (core_fight_mode_value && established && (periodic || !fresh || outside)) {
+        cpu_set_t actual;
+        if (!sched_getaffinity(0, sizeof actual, &actual)) {
+            changed = t_pin_observed_valid && !CPU_EQUAL(&actual, &t_pin_observed);
+            /* A sample outside a stably accepted mask alone is not a fight. */
+            outside = outside && changed;
+        } else outside = 0;
+    }
+    int publish = t_core_epoch != atomic_load(&core_epoch);
+    if (!publish && fresh && !changed && !outside && !(sampled && t_pin_failed)) {
+        pthread_mutex_unlock(&core_fight_lock);
+        return;
+    }
+    int rc = sched_setaffinity(0, sizeof big_cores, &big_cores), err = rc ? errno : 0;
+    pin_checked(rc, err);
+    if (!rc) void_guest_affinity_changed();
+    if (rc && !t_pin_failed && core_fight_mode_value)
+        void_log("[cores] pin failed: %s; observing corrections", strerror(err));
+    t_pin_failed = rc != 0;
+    t_pin_attempted = 1;
+    t_pin_lifecycle = lifecycle;
+    t_core_epoch = atomic_load(&core_epoch);
+    if (core_fight_mode_value) {
+        if (rc) ++core_pin_failures;
+        /* Count failed attempts even without a readable/previous accepted mask.
+         * Successful initial, lifecycle and epoch pins are not corrections. */
+        int correction = rc || (established && changed);
+        if (correction) {
+            ++core_putbacks;
+            if (!game_thread_fights.sticky && core_fight_note(&game_thread_fights, now)) {
+                core_learn_locked(now);
+                if (!strcmp(big_cores_policy, "fast-pool")) {
+                    rc = sched_setaffinity(0, sizeof big_cores, &big_cores);
+                    pin_checked(rc, rc ? errno : 0);
+                    if (!rc) void_guest_affinity_changed();
+                    else ++core_pin_failures;
+                    t_pin_failed = rc != 0;
+                    t_core_epoch = atomic_load(&core_epoch);
+                }
+            }
+        }
+        if (rc && game_thread_fights.sticky && !strcmp(big_cores_policy, "fast-pool")) {
+            atomic_store(&core_abandoned, 1);
+            big_cores_policy = "android-fallback";
+            if (core_android_valid) big_cores = core_android_mask;
+            else CPU_ZERO(&big_cores);
+            atomic_fetch_add_explicit(&core_epoch, 1, memory_order_release);
+            void_log("[cores] fallback: policy=android-fallback; pool rejected; restore Android mask once; stop periodic pinning");
+            if (core_android_valid && sched_setaffinity(0, sizeof core_android_mask, &core_android_mask))
+                void_log("[cores] fallback restore failed: %s; periodic pinning stopped", strerror(errno));
+            t_core_epoch = atomic_load(&core_epoch);
+        }
+    }
+    pthread_mutex_unlock(&core_fight_lock);
 }
 
 /* Names for traces and vendor heuristics: h5-<module>-<id>, by the module of the entry point. */

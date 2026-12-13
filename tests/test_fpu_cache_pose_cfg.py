@@ -124,7 +124,7 @@ class PoseCFGCacheTest(unittest.TestCase):
     def test_pinned_cfg_and_original_boundary_preservation(self):
         source=SOURCE.read_text(encoding='utf-8')
         region=pose_cfg_baseline_region(source)
-        self.assertEqual(POSE_CFG_BASELINE_SHA256,'ce3c977e9857e248842e15eb6a493bd38380aaf4a70e116bbfba8e803ea772e8')
+        self.assertEqual(POSE_CFG_BASELINE_SHA256,'44562aebf1167d5f80b3bb70909955da0230f7d4a2e52dbe64a044f21e526217')
         self.assertEqual(hashlib.sha256(region.encode()).hexdigest(),POSE_CFG_BASELINE_SHA256)
         self.assertEqual(region.count('fp_push('),27)
         self.assertEqual(region.count('fp_pop()'),27)

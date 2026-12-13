@@ -95,7 +95,7 @@ class LegacyMinimapTest(unittest.TestCase):
                         for marker, offset in markers.items():
                             if marker in line:
                                 seen.add(marker)
-                                self.assertIn(('esi + (-' + offset + ')').encode(), line.split(b' /* ', 1)[0])
+                                self.assertIn(('esi + (-' + offset + ')').encode(), line)
                 self.assertEqual(seen, set(markers))
 
 

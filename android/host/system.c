@@ -398,7 +398,9 @@ WINAPI_EXPORT(WINMM, timeSetEvent, 5)
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 8u << 20);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        void_native_worker_affinity_begin();
         pthread_create(&t->thread, &attr, mm_timer_thread, t);
+        void_native_worker_affinity_end();
         pthread_attr_destroy(&attr);
         pthread_mutex_unlock(&mm_lock);
         VLOG("[void] timeSetEvent(%u ms, %08X, flags %X) = %u", t->delay, t->callback, t->flags, t->id);

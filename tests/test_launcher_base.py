@@ -204,8 +204,13 @@ class LauncherSpecTest(unittest.TestCase):
         self.assertIn('"--target-env=vulkan1.0"', (ROOT / "tools/build_shaderlib.py").read_text(encoding="utf-8"))
         options = {o["key"]: o for o in data["options"]}
         self.assertEqual(set(options), {"new_creature_framework", "lan_peers", "large_address_aware",
-                                        "main_menu_3d", "fast_main_menu", "adpf", "gles_submit_thread",
+                                        "main_menu_3d", "fast_main_menu", "adpf", "core_fight", "gles_submit_thread",
                                         "mesa_gralloc_linear"})
+        core_fight = options["core_fight"]
+        self.assertEqual((core_fight["type"], core_fight["default"]), ("choice", "off"))
+        self.assertEqual(core_fight["defaultWhen"], [{"os": "hyperos", "value": "auto"}])
+        self.assertEqual([choice["value"] for choice in core_fight["choices"]], ["off", "auto", "pool"])
+        self.assertEqual(core_fight["title"]["en"], "CPU: fast-core pool fallback")
         for key, default in (("main_menu_3d", "1"), ("fast_main_menu", "0"), ("adpf", "1")):
             self.assertEqual((options[key]["type"], options[key]["default"]), ("bool", default))
             self.assertNotIn("only", options[key])

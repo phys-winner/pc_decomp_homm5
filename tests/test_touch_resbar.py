@@ -279,6 +279,9 @@ int main(void){
                     self.assertIn("0x" + address + "u", cell)
                 expected_near = near if edition == "toe" else function(
                     port_patches.legacy_ui_branch(source.encode(), True).decode(), "resource_near")
+                if edition != "toe":
+                    hero = "00E13F0C" if edition == "vanilla" else "00DE93D4"
+                    expected_near = expected_near.replace("0x00E3584Cu", "0x" + hero + "u")
                 self.assertEqual(function(adapted, "resource_near"), expected_near)
                 init = adapted[adapted.index("void void_touch_engine_init(void)"):]
                 self.assertIn("original_resource_tooltip = void_dispatch_find(0x" + callback + "u)", init)

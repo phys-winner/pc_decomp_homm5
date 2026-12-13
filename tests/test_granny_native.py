@@ -255,6 +255,8 @@ double g_st_win[RECOMP_X87_SLOTS];
 int64_t g_st_i64_win[RECOMP_X87_SLOTS];
 int g_fp_sp, g_fp_top, void_fpu_cmp;
 uint16_t g_fpu_cw;
+uint16_t g_fpu_sw, g_fpu_tw = 0xffff; unsigned g_fpu_top_bias;
+int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc) { (void)memory; (void)bytes; (void)write; (void)pc; return 1; }
 uint64_t g_fp_round_mask, g_fp_store_mask;
 void (*recomp_yield_hook)(void);
 
@@ -1340,8 +1342,8 @@ class GrannyNativeTest(unittest.TestCase):
     def test_reject_unrounded_product(self):
         # One fp_pc fewer: the position product of the accumulation keeps more than 24 bits.
         self.mutant("rounding",
-                    "stf(d, fp_f32(fp_pc(fp_pc(w * (double)ldf(xf + 0x04u + 4u * j)) + (double)ldf(d))));",
-                    "stf(d, fp_f32(fp_pc(w * (double)ldf(xf + 0x04u + 4u * j) + (double)ldf(d))));")
+                    "    double t = gs_pc(s, rm);\n    t += (double)add;",
+                    "    double t = s;\n    t += (double)add;")
 
     def test_reject_swapped_reference_compare(self):
         # The operands of mode 2's orientation test swapped: the sign flips and void_fpu_cmp differs.

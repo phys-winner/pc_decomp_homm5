@@ -21,6 +21,7 @@ class GlesRingChunkTests(unittest.TestCase):
         for old, new in (
             ("ring_create", "ring_create_bad"),
             ("ring_next_chunk", "ring_next_chunk_bad"),
+            ("ring_worker_reuse", "ring_worker_reuse_bad"),
             ("ring_put_ordered", "ring_put_ordered_bad"),
             ("ring_put(", "ring_put_bad("),
             ("held_leave_n", "held_leave_n_bad"),
@@ -58,13 +59,19 @@ typedef struct gl_ring {
     uint32_t size, used, align, chunk_size, chunk, chunks;
     uint8_t *ptr;
     GLsync fence[RING_CHUNKS];
+    uint64_t fence_frame[RING_CHUNKS];
 } gl_ring;
 static struct {
+    uint64_t frame;
     h5r_buffer_storage_fn buffer_storage;
     gl_ring uniforms, stream, ib;
     uint64_t ib_epoch[RING_CHUNKS];
     uint32_t last_block_size[4];
 } G;
+static int h5q_active;
+static uint64_t h5q_completed;
+#define atomic_load_explicit(p, order) (*(p))
+#define glFinish() assert(0)
 static gl_ring *spy_ring;
 static unsigned n_fence, n_wait, n_delete, storage_calls;
 static unsigned long long storage_bytes;

@@ -46,6 +46,11 @@ def environment(arch):
 
 
 def command(args, out, env, check=True):
+    from test_static_tls import ensure_instruction_math, _staged_include_dirs
+    ensure_instruction_math(out)
+    for include in _staged_include_dirs(args):
+        path = Path(include)
+        ensure_instruction_math(path if path.is_dir() else path.parent)
     result = subprocess.run(list(map(str, args)), cwd=out, env=env, text=True, capture_output=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
     if check and result.returncode:
         raise AssertionError(result.stdout + result.stderr)

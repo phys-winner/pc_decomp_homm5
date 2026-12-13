@@ -80,7 +80,7 @@ class AffineCacheTest(unittest.TestCase):
     def test_pinned_whole_leaf_and_exact_scope(self):
         source=SOURCE.read_text(encoding='utf-8')
         region=affine_baseline_region(source)
-        self.assertEqual(AFFINE_BASELINE_SHA256,'822cfd41165c13a61906aa3e538df6025ca34f5d2653c8ed1131b717b40d5866')
+        self.assertEqual(AFFINE_BASELINE_SHA256,'eef738ac9360d51a50a03bae7146eadcc91be134527d5851a8e0f36973f7f6c3')
         self.assertEqual(hashlib.sha256(region.encode()).hexdigest(),AFFINE_BASELINE_SHA256)
         self.assertEqual(region.count('fp_push('),9)
         self.assertEqual(region.count('fp_pop()'),9)

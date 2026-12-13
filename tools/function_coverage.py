@@ -99,12 +99,18 @@ def included_host_text(text):
 def override_entries(text):
     """Resolve explicit original-VA dispatch replacements, including enum names.
 
-    Variable-address table maintenance and restoring saved original pointers are
-    not new implementations. A constant address with an unknown named function,
-    or a known function registered under an unresolved address, fails closed.
+    Variable-address table maintenance, resolved import thunks and restoring
+    saved original pointers are outside the original generated-VA inventory.
+    Other unresolved addresses for known functions still fail closed.
     """
     constants = dict(re.findall(r"(?:#define\s+|\b)([A-Za-z_]\w*)\s*(?:=\s*|\s+)(0x[0-9A-Fa-f]+)[uUlL]*", text))
     definitions = {m[1] for m in HOST_DEFINITION.finditer(text)}
+    # kernel32 is a pseudo module (pe.c), so its resolved procedures are host
+    # thunks, outside the lifted-VA inventory. Other modules may export lifted
+    # functions: their unresolved registrations must still fail closed.
+    modules = re.compile(r'\buint32_t\s+(\w+)\s*=\s*void_module_handle\("kernel32\.dll"\)\s*;')
+    imported = re.compile(r"\buint32_t\s+(\w+)\s*=\s*(?:\w+\s*\?\s*)?"
+                          r"void_module_proc\(\s*(\w+)\s*,[^;{}]*\)(?:\s*:\s*0)?\s*;")
     result = {}
     for match in DISPATCH_ADD.finditer(text):
         address, symbol = match[1].strip(), match[2].strip()
@@ -113,6 +119,9 @@ def override_entries(text):
         literal = constants.get(address, address)
         known_address = re.fullmatch(r"0x[0-9A-Fa-f]+[uUlL]*", literal)
         if not known_address:
+            if any(m[1] == address and any(h[1] == m[2] for h in modules.finditer(text, 0, m.start()))
+                   for m in imported.finditer(text, 0, match.start())):
+                continue  # Imported host entry, no original generated VA.
             if symbol in definitions:
                 raise ValueError(f"Unresolved dispatch override address {address} for {symbol}")
             continue  # Runtime hash maintenance uses variable VA/function values.

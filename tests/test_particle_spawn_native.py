@@ -77,13 +77,13 @@ UNITS = {
 }
 # SHA-256/64 of each production body the kernel follows (also listed in the kernel's header comment).
 PINS = {
-    "toe": {"00B10030": "aeede32f6c1f40a9", "00B0FF00": "5ab3ce4497b2be7c", "00B0FEA0": "c83b2830a406f2dd",
+    "toe": {"00B10030": "e3802cb5832c4847", "00B0FF00": "5ab3ce4497b2be7c", "00B0FEA0": "1678d7615620640a",
             "004B7AA0": "8dc7459fa8f6d8a5", "00C7E2F0": "4d23ff67685b37b4", "004201A0": "92cd8235a73404b0",
             "00B10630": "5ee4708e2155a59a", "00585490": "d038a864361c6761"},
-    "vanilla": {"00BCC170": "b571110fb666f2d2", "00BCC070": "50899808e2476bca", "00BCC010": "6862cb5a7f2a5e9f",
+    "vanilla": {"00BCC170": "9d6d38191aea1ff1", "00BCC070": "50899808e2476bca", "00BCC010": "e649db26a8c8b350",
                 "00BCC770": "68ae0c0f877135f4", "0093B380": "5414c1c399991f88", "0093B400": "098c1ca0bf787830",
                 "008798D0": "e2074dda515dc484"},
-    "hof": {"009B9010": "ef92539f109159ed", "009B8F10": "3f86ea6434ebe139", "009B8EB0": "a20fc3c24f4875c5",
+    "hof": {"009B9010": "f7dfdf23dffb187d", "009B8F10": "3f86ea6434ebe139", "009B8EB0": "0405979ccde07ee3",
             "009B9610": "b5cd4d4e253d79fb", "004872A0": "b9935a656858c495", "004874A0": "ea80feb4b2d862e4",
             "004F33C0": "05e658dca75a7b00"},
 }
@@ -271,6 +271,9 @@ double g_st_win[RECOMP_X87_SLOTS];
 int64_t g_st_i64_win[RECOMP_X87_SLOTS];
 int g_fp_sp, g_fp_top, void_fpu_cmp;
 uint16_t g_fpu_cw;
+uint16_t g_fpu_sw, g_fpu_tw = 0xffff; unsigned g_fpu_top_bias;
+void void_lift_trap(uint32_t address, const char *instruction) { fprintf(stderr, "LIFT TRAP %08X %s\n", address, instruction ? instruction : ""); exit(3); }
+int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc) { (void)memory; (void)bytes; (void)write; (void)pc; return 1; }
 uint64_t g_fp_round_mask, g_fp_store_mask;
 void (*recomp_yield_hook)(void);
 
@@ -729,6 +732,8 @@ static void setup(uint32_t seed)
     for (unsigned i = 0; i < 8; i++) g_mm[i] = ((uint64_t)rnd() << 32) | rnd();
     for (unsigned i = 0; i < 32; i++) ((uint32_t *)g_xmm)[i] = rnd();
     g_mxcsr = 0x1F80; g_fp_top = (int)pick(5) - 1; void_fpu_cmp = pick(2) ? 0x41 : (int)pick(3) - 1;
+    /* Same tag image for the oracle and the kernel. The oracle runs first. */
+    g_fpu_sw = 0; g_fpu_tw = 0xffff; g_fpu_top_bias = 0;
     const uint16_t cw = control_words[pick(10)];
     g_fpu_cw = cw; fp_cw_masks(cw);
     if (value_class != 1 && seed % 29u == 13) { g_fp_round_mask = ((uint64_t)rnd() << 32) | rnd(); g_fp_store_mask = ((uint64_t)rnd() << 32) | rnd(); }
@@ -744,6 +749,8 @@ static void setup(uint32_t seed)
 typedef struct state {
     uint32_t regs[8], flags[4], backedges, mxcsr, cw;
     int32_t fp_cmp, fp_top, fp_sp;
+    uint16_t fpu_sw, fpu_tw;
+    unsigned fpu_bias;
     uint64_t masks[2], mm[8];
     xmm_t xmm[8];
 } state;
@@ -755,6 +762,7 @@ static state capture(void)
     memcpy(s.regs, regs, sizeof regs); memcpy(s.flags, flags, sizeof flags);
     s.backedges = g_backedges; s.mxcsr = g_mxcsr; s.cw = g_fpu_cw;
     s.fp_cmp = void_fpu_cmp; s.fp_top = g_fp_top; s.fp_sp = g_fp_sp;
+    s.fpu_sw = g_fpu_sw; s.fpu_tw = g_fpu_tw; s.fpu_bias = g_fpu_top_bias;
     s.masks[0] = g_fp_round_mask; s.masks[1] = g_fp_store_mask;
     memcpy(s.mm, g_mm, sizeof s.mm); memcpy(s.xmm, g_xmm, sizeof s.xmm);
     return s;
@@ -781,6 +789,7 @@ static void restore(const uint8_t *saved)
     g_flag_k = s->flags[0]; g_flag_a = s->flags[1]; g_flag_b = s->flags[2]; g_flag_cf = s->flags[3];
     g_backedges = s->backedges; g_mxcsr = s->mxcsr; g_fpu_cw = (uint16_t)s->cw;
     void_fpu_cmp = s->fp_cmp; g_fp_top = s->fp_top; g_fp_sp = s->fp_sp;
+    g_fpu_sw = s->fpu_sw; g_fpu_tw = s->fpu_tw; g_fpu_top_bias = s->fpu_bias;
     g_fp_round_mask = s->masks[0]; g_fp_store_mask = s->masks[1];
     memcpy(g_mm, s->mm, sizeof g_mm); memcpy(g_xmm, s->xmm, sizeof g_xmm);
     memcpy(g_st_win, in.st, sizeof g_st_win); memcpy(g_st_i64_win, in.st_i64, sizeof g_st_i64_win);

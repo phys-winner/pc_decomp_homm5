@@ -123,6 +123,7 @@ def adapt(source, edition):
 
 HARNESS = r'''
 #include <assert.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -152,6 +153,15 @@ double g_st_win[RECOMP_X87_SLOTS];
 int64_t g_st_i64_win[RECOMP_X87_SLOTS];int g_fp_sp;
 int g_fp_top,void_fpu_cmp;
 uint16_t g_fpu_cw;uint64_t g_fp_round_mask,g_fp_store_mask;
+uint16_t g_fpu_sw, g_fpu_tw = 0xffff; unsigned g_fpu_top_bias;
+static jmp_buf lift_trap_jmp;
+static volatile int lift_trap_catch;
+static volatile uint32_t lift_trap_pc;
+void void_lift_trap(uint32_t address, const char *instruction) {
+    if(lift_trap_catch){lift_trap_pc=address;longjmp(lift_trap_jmp,1);}
+    fprintf(stderr, "LIFT TRAP %08X %s\n", address, instruction ? instruction : ""); exit(3);
+}
+int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc) { (void)memory; (void)bytes; (void)write; (void)pc; return 1; }
 void (*recomp_yield_hook)(void);
 int logs,oracle_calls,yield_policy,live_choice=-1;
 const char *void_data_dir(void) {return ".";}
@@ -279,9 +289,10 @@ static void setup_find(uint32_t seed){
     uint32_t buckets_end=BUCKETS+4u*(uint32_t)n;
     if(rnd()%23u==0)buckets_end=BUCKETS+4u*(uint32_t)n+2u;      /* not a multiple of 4 */
     MEM32(MAP+4)=BUCKETS;MEM32(MAP+8)=buckets_end;
-    MEM32(BUCKETS)=0;   /* no buckets: the lifted div gives bucket 0, which must end */
-    uint32_t key_len=rnd()%12u;
+    MEM32(BUCKETS)=0;   /* n==0: x86 div esi #DEs; both sides must trap at the same pc */
+    uint32_t key_len=rnd()%33u;
     random_text(TEXT,key_len,rnd()%5u==0);
+    if(seed%4u==0)for(uint32_t i=0;i<key_len;++i)MEM8(TEXT+i)=(uint8_t)('A'+rnd()%26u);
     MEM32(KEY)=TEXT;MEM32(KEY+4)=TEXT+key_len+(rnd()%13u==0?1u:0u);
     uint32_t nodes=0,text_at=TEXT+0x100;
     for(int32_t b=0;b<(n>0?n:0)&&b<64;b++){
@@ -298,11 +309,12 @@ static void setup_find(uint32_t seed){
         }
     }
     MEM32(0x00E0A2B0)=rnd()%29u==0?0x13002954u:0x13002955u;
+    if(seed%17u==0){uint32_t near_page=0x1D1000u-key_len/2u;memcpy(GPTR(near_page),GPTR(TEXT),key_len+1u);MEM32(KEY)=near_page;MEM32(KEY+4)=near_page+key_len;}
     uint32_t e=STACK-4u*(rnd()%8u);
     common_regs(e);
     g_ecx=MAP;
     MEM32(e)=RECOMP_RETADDR;MEM32(e+4)=KEY;
-    yield_poke=TEXT+(rnd()%(key_len+1u));
+    yield_poke=MEM32(KEY)+(rnd()%(key_len+1u));
 }
 static void setup_assign(uint32_t seed){
     random_state=seed?seed:1;
@@ -329,7 +341,19 @@ static uint8_t oracle_memory[MEMORY_BYTES];
 static int compare(uint32_t seed,int assign){
     if(assign)setup_assign(seed);else setup_find(seed);
     input_cpu=capture(0);memcpy(input_memory,memory,MEMORY_BYTES);input_heap_top=heap_top;
+    lift_trap_catch=1;
+    if(setjmp(lift_trap_jmp)){
+        uint32_t pc=lift_trap_pc;
+        restore();events=0;oracle_calls=0;
+        if(!setjmp(lift_trap_jmp)){
+            if(assign)void_ai_string_assign();else void_ai_name_find();
+            fprintf(stderr,"native missed #DE %08X\n",pc);return 1;
+        }
+        if(lift_trap_pc!=pc){fprintf(stderr,"#DE %08X/%08X\n",pc,lift_trap_pc);return 1;}
+        lift_trap_catch=0;return 0;
+    }
     if(assign)ASSIGN_BODY();else FIND_BODY();
+    lift_trap_catch=0;
     oracle_final=capture(0);oracle_events=events;memcpy(oracle_log,log_events,events*sizeof(event));
     memcpy(oracle_memory,memory,MEMORY_BYTES);
     restore();events=0;
@@ -509,7 +533,8 @@ class AiNamesNativeTest(unittest.TestCase):
         self.mutant("hashbyte", "hash = hash * 5u + (uint32_t)(int32_t)(int8_t)c;", "hash = hash * 5u + c;")
 
     def test_reject_strncmp_order(self):
-        self.mutant("order", "if (a > b) return 0xFFFFFFFFu;", "if (a < b) return 0xFFFFFFFFu;")
+        self.mutant("order", "return result < 0 ? UINT32_MAX : result > 0 ? 1u : 0u;",
+                    "return result > 0 ? UINT32_MAX : result < 0 ? 1u : 0u;")
 
     def test_reject_missing_call_frame(self):
         self.mutant("frame", "st32(esp0 - 48u, ebx0);", "(void)0;")

@@ -1,4 +1,4 @@
-"""Keep ToE stack double taps out of split-button selection; preserve legacy dispatch."""
+"""Keep ToE stack double taps out of split-button selection; share legacy dispatch."""
 import sys
 import unittest
 
@@ -72,19 +72,20 @@ int main(void) {
         self.assertIn("dnd_point(0x30, x, y)", source)
         self.assertNotIn("event->kind==TOUCH_TAP || gesture.kind==SCREEN_TOWN", source)
 
-    def test_legacy_adapters_preserve_old_selection_and_hold(self):
+    def test_legacy_adapters_use_explicit_double_tap(self):
         original = ROOT / "android/host/touch_engine.c"
         for edition in ("vanilla", "hof"):
             with self.subTest(edition=edition):
                 path, _ = port_patches.adapt_host_source(original,
                     ROOT / "build/tests" / ("split-double-tap-" + edition), edition)
                 source = path.read_text(encoding="utf8")
-                self.assertIn("if (void_port_army_actions() && (event->kind==TOUCH_TAP || gesture.kind==SCREEN_TOWN)) {", source)
-                self.assertIn("static int town_stack_details(float x, float y)", source)
-                self.assertIn("gesture.kind != SCREEN_TOWN || !gesture.held || gesture.panning || gesture.committed ||", source)
-                self.assertIn("town_stack_details(event->x, event->y))", source)
-                self.assertNotIn("explicit_double", source)
-                self.assertNotIn("town_stack_details(event->x, event->y, 1)", source)
+                self.assertIn("if (void_port_army_actions() && event->kind == TOUCH_TAP) {", source)
+                self.assertIn("static int town_stack_details(float x, float y, int explicit_double)", source)
+                self.assertIn("(!gesture.held && !explicit_double)", source)
+                self.assertIn("town_stack_details(event->x, event->y, 0)", source)
+                self.assertIn("town_stack_details(event->x, event->y, 1)", source)
+                hero = "00E13F0C" if edition == "vanilla" else "00DE93D4"
+                self.assertIn("read32(gesture.screen) == 0x" + hero + "u", source)
 
 
 if __name__ == "__main__":

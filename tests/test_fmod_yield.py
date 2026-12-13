@@ -26,6 +26,7 @@ static uint32_t g_eax,g_ecx,g_edx,g_ebx,g_esp,g_ebp,g_esi,g_edi,g_fs_base,g_cur_
 static uint32_t g_flag_k,g_flag_a,g_flag_b,g_flag_cf,g_mxcsr,g_eh_obj,g_eh_info;
 static double g_st[8];static int64_t g_st_i64[8];static int g_fp_top,void_fpu_cmp;
 static uint16_t g_fpu_cw;static uint64_t g_fp_round_mask,g_fp_store_mask;static uint64_t g_mm[8];static xmm_t g_xmm[8];
+static uint16_t g_fpu_sw, g_fpu_tw = 0xffff; static unsigned g_fpu_top_bias;
 static recomp_ehframe_t *g_eh_frames;
 static uint32_t g_backedges;
 /* ACTUAL_REG_SAVE_LOAD */

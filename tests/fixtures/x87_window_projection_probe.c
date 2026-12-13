@@ -20,6 +20,8 @@ static int g_fp_sp;
 #define g_st_i64 (*(int64_t (*)[8])(g_st_i64_win + g_fp_sp))
 static int g_fp_top,void_fpu_cmp;
 static uint16_t g_fpu_cw;
+static uint16_t g_fpu_sw, g_fpu_tw = 0xffff;
+static unsigned g_fpu_top_bias;
 static unsigned guard_operands[7];
 #define _st g_st
 #define _fp_top g_fp_top
@@ -51,7 +53,7 @@ enum {
 static __attribute__((noinline)) void original(void) {
     fp_push(*(float*)&MEM32(ecx + edi + 0x4)); /* 0x0087E5A4: fld dword ptr [ecx + edi + 4] */
     eax = 0x2AAAAAABu; /* 0x0087E5A8: mov eax, 0x2aaaaaab */
-    _st[0] *= (double)*(float*)ADDR(ebp + 0x34); /* 0x0087E5AD: fmul dword ptr [ebp + 0x34] */
+    { g_st_i64[0] = 0; /* invalidate FILD shadow */ _st[0] *= (double)*(float*)ADDR(ebp + 0x34); /* 0x0087E5AD: fmul dword ptr [ebp + 0x34] */ }
     _flag_a = (uint32_t)(ebx); _flag_b = (uint32_t)(1);
     _cf = (uint32_t)((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a);
     ebx = ebx + 1; /* 0x0087E5B0: add ebx, 1 */
@@ -61,13 +63,13 @@ static __attribute__((noinline)) void original(void) {
     _cf = (uint32_t)((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a);
     edi = edi + 0xCu; /* 0x0087E5B7: add edi, 0xc */
     _flag_k = FK_ADD;
-    _st[0] *= (double)*(float*)ADDR(ebp + 0x38); /* 0x0087E5BA: fmul dword ptr [ebp + 0x38] */
-    { double _v = fp_pop(); _st[0] += _v; } /* 0x0087E5BD: faddp st(1) */
+    { g_st_i64[0] = 0; /* invalidate FILD shadow */ _st[0] *= (double)*(float*)ADDR(ebp + 0x38); /* 0x0087E5BA: fmul dword ptr [ebp + 0x38] */ }
+    { g_st_i64[1] = 0; /* invalidate FILD shadow */ { double _v = fp_pop(); _st[0] += _v; } /* 0x0087E5BD: faddp st(1) */ }
     fp_push(*(float*)&MEM32(ecx + edi + (-0xC))); /* 0x0087E5BF: fld dword ptr [ecx + edi - 0xc] */
     ecx = MEM32(esp + 0x40); /* 0x0087E5C3: mov ecx, dword ptr [esp + 0x40] */
-    _st[0] *= (double)*(float*)ADDR(ebp + 0x30); /* 0x0087E5C7: fmul dword ptr [ebp + 0x30] */
-    { double _v = fp_pop(); _st[0] += _v; } /* 0x0087E5CA: faddp st(1) */
-    _st[0] += (double)*(float*)ADDR(ebp + 0x3C); /* 0x0087E5CC: fadd dword ptr [ebp + 0x3c] */
+    { g_st_i64[0] = 0; /* invalidate FILD shadow */ _st[0] *= (double)*(float*)ADDR(ebp + 0x30); /* 0x0087E5C7: fmul dword ptr [ebp + 0x30] */ }
+    { g_st_i64[1] = 0; /* invalidate FILD shadow */ { double _v = fp_pop(); _st[0] += _v; } /* 0x0087E5CA: faddp st(1) */ }
+    { g_st_i64[0] = 0; /* invalidate FILD shadow */ _st[0] += (double)*(float*)ADDR(ebp + 0x3C); /* 0x0087E5CC: fadd dword ptr [ebp + 0x3c] */ }
     { float _v = (float)fp_pop(); *(float*)ADDR(ecx + ebx * 4 + (-0x4)) = _v; } /* 0x0087E5CF: fstp dword ptr [ecx + ebx*4 - 4] */
 
 }
@@ -78,7 +80,7 @@ static __attribute__((noinline)) void original(void) {
 static __attribute__((noinline)) void cached(void) {
     fp_push(*(float*)&MEM32(ecx + edi + 0x4)); /* 0x0087E5A4: fld dword ptr [ecx + edi + 4] */
     eax = 0x2AAAAAABu; /* 0x0087E5A8: mov eax, 0x2aaaaaab */
-    _st[0] *= (double)*(float*)ADDR(ebp + 0x34); /* 0x0087E5AD: fmul dword ptr [ebp + 0x34] */
+    { g_st_i64[0] = 0; /* invalidate FILD shadow */ _st[0] *= (double)*(float*)ADDR(ebp + 0x34); /* 0x0087E5AD: fmul dword ptr [ebp + 0x34] */ }
     _flag_a = (uint32_t)(ebx); _flag_b = (uint32_t)(1);
     _cf = (uint32_t)((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a);
     ebx = ebx + 1; /* 0x0087E5B0: add ebx, 1 */
@@ -88,18 +90,19 @@ static __attribute__((noinline)) void cached(void) {
     _cf = (uint32_t)((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a);
     edi = edi + 0xCu; /* 0x0087E5B7: add edi, 0xc */
     _flag_k = FK_ADD;
-    _st[0] *= (double)*(float*)ADDR(ebp + 0x38); /* 0x0087E5BA: fmul dword ptr [ebp + 0x38] */
-    { double _v = fp_pop(); _st[0] += _v; } /* 0x0087E5BD: faddp st(1) */
+    { g_st_i64[0] = 0; /* invalidate FILD shadow */ _st[0] *= (double)*(float*)ADDR(ebp + 0x38); /* 0x0087E5BA: fmul dword ptr [ebp + 0x38] */ }
+    { g_st_i64[1] = 0; /* invalidate FILD shadow */ { double _v = fp_pop(); _st[0] += _v; } /* 0x0087E5BD: faddp st(1) */ }
     fp_push(*(float*)&MEM32(ecx + edi + (-0xC))); /* 0x0087E5BF: fld dword ptr [ecx + edi - 0xc] */
     ecx = MEM32(esp + 0x40); /* 0x0087E5C3: mov ecx, dword ptr [esp + 0x40] */
-    _st[0] *= (double)*(float*)ADDR(ebp + 0x30); /* 0x0087E5C7: fmul dword ptr [ebp + 0x30] */
-    { double _v = fp_pop(); _st[0] += _v; } /* 0x0087E5CA: faddp st(1) */
-    _st[0] += (double)*(float*)ADDR(ebp + 0x3C); /* 0x0087E5CC: fadd dword ptr [ebp + 0x3c] */
+    { g_st_i64[0] = 0; /* invalidate FILD shadow */ _st[0] *= (double)*(float*)ADDR(ebp + 0x30); /* 0x0087E5C7: fmul dword ptr [ebp + 0x30] */ }
+    { g_st_i64[1] = 0; /* invalidate FILD shadow */ { double _v = fp_pop(); _st[0] += _v; } /* 0x0087E5CA: faddp st(1) */ }
+    { g_st_i64[0] = 0; /* invalidate FILD shadow */ _st[0] += (double)*(float*)ADDR(ebp + 0x3C); /* 0x0087E5CC: fadd dword ptr [ebp + 0x3c] */ }
     { float _v = (float)fp_pop(); *(float*)ADDR(ecx + ebx * 4 + (-0x4)) = _v; } /* 0x0087E5CF: fstp dword ptr [ecx + ebx*4 - 4] */
 
 }
 typedef struct {
     uint64_t st[8];int64_t shadow[8];int top,cmp,sp;uint16_t cw;
+    uint16_t sw,tw;unsigned bias;
     uint32_t regs[8],flags[4];uint8_t memory[0x20000];
 } snapshot;
 static snapshot entry,expected,actual;
@@ -107,6 +110,7 @@ static void take(snapshot *s) {
     memset(s,0,sizeof *s);
     memcpy(s->st,g_st,sizeof g_st);memcpy(s->shadow,g_st_i64,sizeof g_st_i64);
     s->top=g_fp_top;s->cmp=void_fpu_cmp;s->cw=g_fpu_cw;s->sp=g_fp_sp;
+    s->sw=g_fpu_sw;s->tw=g_fpu_tw;s->bias=g_fpu_top_bias;
     const uint32_t regs[]={eax,ecx,edx,ebx,esp,ebp,esi,edi};
     const uint32_t flags[]={_cf,_flag_k,_flag_a,_flag_b};
     memcpy(s->regs,regs,sizeof regs);memcpy(s->flags,flags,sizeof flags);
@@ -115,6 +119,7 @@ static void take(snapshot *s) {
 static void restore(const snapshot *s) {
     g_fp_sp=s->sp;memcpy(g_st,s->st,sizeof g_st);memcpy(g_st_i64,s->shadow,sizeof g_st_i64);
     g_fp_top=s->top;void_fpu_cmp=s->cmp;g_fpu_cw=s->cw;
+    g_fpu_sw=s->sw;g_fpu_tw=s->tw;g_fpu_top_bias=s->bias;
     eax=s->regs[0];ecx=s->regs[1];edx=s->regs[2];ebx=s->regs[3];
     esp=s->regs[4];ebp=s->regs[5];esi=s->regs[6];edi=s->regs[7];
     _cf=s->flags[0];_flag_k=s->flags[1];_flag_a=s->flags[2];_flag_b=s->flags[3];
@@ -150,6 +155,7 @@ static void initialize(unsigned test,unsigned rounding) {
     }
     g_fp_top=(int)(test%33)-16;void_fpu_cmp=(int)(uint32_t)random64();
     g_fpu_cw=(uint16_t)(0x037Fu|(rounding<<10));
+    g_fpu_sw=0;g_fpu_tw=0xffff;g_fpu_top_bias=0;
     eax=(uint32_t)random64();edx=(uint32_t)random64();
     ebx=(uint32_t)random64();esi=(uint32_t)random64();esp=0x18000;ebp=0x14000;
     edi=(test&1)?0xFFFFFFF0u:(test%32)*4u;
@@ -225,7 +231,20 @@ int main(void) {
         assert(expected.regs[7]==entry.regs[7]+12u);
         assert(!memcmp(expected.st,entry.st,6*sizeof(uint64_t)));
         assert(!memcmp(expected.shadow,entry.shadow,6*sizeof(int64_t)));
-        for(unsigned i=6;i<8;++i)assert(!expected.st[i]&&!expected.shadow[i]);
+        /* fp_window_pop keeps the popped value and shadow in the inactive slot
+         * (the shift model). This region deposits those pops at st[6] and st[7];
+         * every push cleared the shadow, and st[7] is the fstp value. */
+        assert(!expected.shadow[6] && !expected.shadow[7]);
+        {
+            uint32_t dest = expected.regs[1] + expected.regs[3] * 4u - 4u;
+            float stored, narrowed;
+            double kept;
+            assert(dest >= 0x10000u && dest + 4u <= 0x30000u);
+            memcpy(&stored, expected.memory + (dest - 0x10000u), 4);
+            memcpy(&kept, &expected.st[7], 8);
+            narrowed = (float)kept;
+            assert(!memcmp(&stored, &narrowed, 4));
+        }
         ++cases;
     }
     for(unsigned i=0;i<16;++i)assert(layouts[i]);

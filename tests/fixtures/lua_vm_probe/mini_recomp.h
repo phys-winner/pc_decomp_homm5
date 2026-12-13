@@ -78,11 +78,82 @@ extern void (*recomp_yield_hook)(void);
 #define X87_SET(s, i, v) ((s) = (double)(v), (i) = 0)
 #define X87_XCH(a, ai, b, bi) do { double _t = (a); (a) = (b); (b) = _t; int64_t _ti = (ai); (ai) = (bi); (bi) = _ti; } while (0)
 #define _st g_st
+#define _fp_top g_fp_top
 #define _fpu_cmp void_fpu_cmp
 #define _fpu_cw g_fpu_cw
+extern uint16_t g_fpu_cw, g_fpu_sw, g_fpu_tw;
+extern unsigned g_fpu_top_bias;
+/* The VM body contains lift32_ and fp_occupy, so x87_locals leaves it on the
+ * global stack. These are the port's 8-slot helpers (no window in this probe). */
+static inline void lift32_clear_c1(void) {
+    g_fpu_sw &= ~0x200u;
+    if (void_fpu_cmp >= 0x10000) void_fpu_cmp &= ~0x200;
+}
+static inline int lift32_tags_have_empty(void) {
+    for (unsigned i = 0; i < 8; i++) if (((g_fpu_tw >> (2 * i)) & 3) == 3) return 1;
+    return 0;
+}
+static inline void lift32_stack_push_tag(int *top) {
+    lift32_clear_c1();
+    unsigned p = (g_fpu_top_bias - (unsigned)*top) & 7;
+    int occupied = ((g_fpu_tw >> (2 * p)) & 3) != 3;
+    if (occupied && *top <= 8 && lift32_tags_have_empty()) {
+        --*top; g_fpu_top_bias = (g_fpu_top_bias - 1) & 7;
+    }
+    g_fpu_tw &= ~(3u << (2 * p));
+}
+static inline unsigned lift32_stack_pop_tag(int *top) {
+    unsigned p = (g_fpu_top_bias - (unsigned)*top) & 7;
+    unsigned empty = ((g_fpu_tw >> (2 * p)) & 3) == 3;
+    if (empty && *top <= 8) {
+        g_fpu_tw |= 3u << (2 * p);
+        g_fpu_top_bias = (g_fpu_top_bias + 1) & 7;
+        return 1;
+    }
+    if (*top - 1 < 8) g_fpu_tw |= 3u << (2 * p);
+    return 0;
+}
+static inline void fp_push_impl(double *st, int *top, double val) {
+    for (int i = 7; i > 0; i--) { st[i] = st[i - 1]; g_st_i64[i] = g_st_i64[i - 1]; }
+    st[0] = val; g_st_i64[0] = 0; (*top)++;
+    lift32_stack_push_tag(top);
+}
+static inline double fp_pop_impl(double *st, int *top) {
+    double val = st[0]; int64_t shadow = g_st_i64[0];
+    unsigned empty = lift32_stack_pop_tag(top);
+    for (int i = 0; i < 7; i++) { st[i] = st[i + 1]; g_st_i64[i] = g_st_i64[i + 1]; }
+    st[7] = val; g_st_i64[7] = shadow; (*top)--;
+    if (empty) ++*top;
+    return val;
+}
+static inline void lift32_occupy(uint16_t *tags, int *depth, unsigned *bias, unsigned index) {
+    unsigned p = (*bias - (unsigned)*depth + index) & 7;
+    if (((*tags >> (2 * p)) & 3) == 3) { ++*depth; *bias = (*bias + 1) & 7; }
+    *tags &= ~(3u << (2 * p));
+    lift32_clear_c1();
+}
+static inline unsigned lift32_top(void) { return (g_fpu_top_bias - (unsigned)g_fp_top) & 7; }
+static inline uint16_t lift32_status(void) {
+    unsigned c = void_fpu_cmp >= 0x10000 ? (unsigned)void_fpu_cmp & 0x4700u :
+        void_fpu_cmp == 2 ? 0x4500u : void_fpu_cmp < 0 ? 0x100u : void_fpu_cmp == 0 ? 0x4000u : 0;
+    uint16_t sw = (uint16_t)((g_fpu_sw & ~0xff80u) | c | (lift32_top() << 11));
+    if ((sw & 63) & ~g_fpu_cw) sw |= 0x8080;
+    return sw;
+}
+static inline void lift32_shadow_sign(int64_t *slot, unsigned absolute) {
+    lift32_clear_c1();
+    int64_t s = *slot;
+    if (s != INT64_MIN && (!absolute || s < 0)) *slot = -s;
+}
+#define fp_push(val) fp_push_impl(_st, &_fp_top, (val))
+#define fp_pop() fp_pop_impl(_st, &_fp_top)
+#define fp_occupy(i) lift32_occupy(&g_fpu_tw, &_fp_top, &g_fpu_top_bias, (i))
+#define fp_xch(i) do { double _t = _st[0]; _st[0] = _st[i]; _st[i] = _t; \
+    int64_t _ti = g_st_i64[0]; g_st_i64[0] = g_st_i64[i]; g_st_i64[i] = _ti; lift32_clear_c1(); } while (0)
 
 #define LO8(r) ((uint8_t)((r) & 0xFF))
 #define HI8(r) ((uint8_t)(((r) >> 8) & 0xFF))
+#define SET_LO16(r, v) ((r) = ((r) & 0xFFFF0000u) | ((uint32_t)(uint16_t)(v)))
 
 #define PUSH32(sp, val) do { uint32_t _pv = (uint32_t)(val); (sp) -= 4; MEM32(sp) = _pv; } while (0)
 static inline uint32_t pop32_mini(uint32_t *sp) { uint32_t v = MEM32(*sp); *sp += 4; return v; }

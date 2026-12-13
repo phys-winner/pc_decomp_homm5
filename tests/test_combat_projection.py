@@ -70,6 +70,7 @@ static void void_lift_trap(uint32_t p,const char *s){(void)p;fprintf(stderr,"%s"
 static int void_verbose;
 static void fixture_log(const char *format,...) {(void)format;}
 #define VLOG(...) fixture_log(__VA_ARGS__)
+static uint64_t void_monotonic_ns(void) {return 0;}
 #include "camera_impl.h"
 static void capture(float w,float h,float fov,float rod,float centre,int patched,float matrix[16]){
  MEM32(0x10000)=0xE1DA84;MEM32(0x100A4)=0x20000;
@@ -192,8 +193,8 @@ int main(void){
  memset(GPTR(0x30000),0xA5,0x700);capture(w,h,54,42,0,1,perspective);
  assert(MEM32(0x30400)==2);
  float combined[16];memcpy(combined,GPTR(0x30100),64);
- assert(deployment_projection.valid&&!memcmp(deployment_projection.matrix,combined,64));
- point(deployment_projection.matrix,58,76,2,actual);point(perspective,58,76,2,wrong);
+ assert(combat_projection.valid&&!memcmp(combat_projection.matrix,combined,64));
+ point(combat_projection.matrix,58,76,2,actual);point(perspective,58,76,2,wrong);
  /* Independently apply inverse of known cameraWorld, then the original P. */
  const float c=.7071067811865475244f,localY=c*(28+30),localZ=c*(28-30);
  expected[0]=.5f;expected[1]=.5f*(1-(perspective[5]*localZ+perspective[6]*localY)/localY);
@@ -231,9 +232,9 @@ int main(void){
                 compile_probe('projection-context-' + edition,probe,
                     {'runtime.h':runtime,'camera_impl.h':camera},extra_flags=flags,compiler_override=compiler)
                 if edition == 'toe':
-                    old = 'memcpy(deployment_projection.matrix, GPTR(output + 0x100),'
+                    old = 'memcpy(combat_projection.matrix, GPTR(output + 0x100),'
                     self.assertEqual(camera.count(old),1)
-                    wrong = camera.replace(old,'memcpy(deployment_projection.matrix, GPTR(output),')
+                    wrong = camera.replace(old,'memcpy(combat_projection.matrix, GPTR(output),')
                     with self.assertRaises(AssertionError):
                         compile_probe('projection-context-p-only-negative',probe,
                             {'runtime.h':runtime,'camera_impl.h':wrong},extra_flags=flags,compiler_override=compiler)

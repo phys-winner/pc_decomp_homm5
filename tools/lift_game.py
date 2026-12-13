@@ -55,20 +55,16 @@ class CheckedLifter(Lifter):
                     "SET_LO16(ebp, POP16_VAL(esp)); esp += 2; "
                     "SET_LO16(ebx, POP16_VAL(esp)); SET_LO16(edx, POP16_VAL(esp)); "
                     "SET_LO16(ecx, POP16_VAL(esp)); SET_LO16(eax, POP16_VAL(esp));"]
-        if mnemonic in ("fnsave", "fsave", "frstor"):
-            text = instruction.mnemonic + " " + instruction.op_str
-            return [f"void_lift_trap(0x{instruction.address:08X}u, {json.dumps(text)}); "
-                    f"/* 0x{instruction.address:08X}: {text} */"]
         if mnemonic == "fsincos":
-            return ["{double _a=_st[0]; _st[0]=sin(_a); fp_push(cos(_a));} _fpu_cmp=1;"]
+            return [f"{{ g_st_i64[0] = 0; /* invalidate FILD shadow */ {{ double _a = _st[0]; _st[0] = sin(_a); fp_push(cos(_a)); }} _fpu_cmp = 1; /* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */ }}"]
         if mnemonic == "pause":
             # Spin-wait hint. The spinning loop's back edge already yields the machine.
             return [f"/* pause */ /* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */"]
         if mnemonic in ("fprem", "fprem1"):
             if instruction.operands:
                 return [f'void_lift_trap(0x{instruction.address:08X}u, "unsupported FPREM operands");']
-            return [f"void_fpu_remainder(0x{instruction.address:08X}u, {int(mnemonic == 'fprem1')}); "
-                    f"/* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */"]
+            return [f"{{ g_st_i64[0] = 0; /* invalidate FILD shadow */ void_fpu_remainder(0x{instruction.address:08X}u, {int(mnemonic == 'fprem1')}); "
+                    f"/* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */ }}"]
         if mnemonic in ("movsb", "movsw", "movsd"):
             prefixes = []
             for byte in instruction.bytes:

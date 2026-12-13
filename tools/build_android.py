@@ -77,10 +77,8 @@ NATIVE_OVERRIDES = ("sub_1102BC0B", "sub_110277DD", "sub_1102B103",
                     # The NUbi network log line flush and the LAN game checksum
                     # tables (android/host/nubi_log.c).
                     "sub_008CD870", "sub_0081F500", "sub_0081F670")
-# ToE-only native wrappers (no legacy address mapping; their host code sits under
-# #ifndef HOMM5_LEGACY_UI). The combat AI position evaluation (android/host/ai_eval_cache.c),
-# the NGScene dynamic-light relight kernels (android/host/relight_native.c) and the small-block
-# allocator fast paths (android/host/alloc_native.c).
+# Additional native wrappers. Legacy editions select only the proven subset below;
+# text lookup and hero skill scans remain guarded by HOMM5_LEGACY_UI.
 TOE_NATIVE_OVERRIDES = ("sub_00BFC2A0", "sub_00BCB7B0", "sub_00B4D0B0", "sub_00CF8C20", "sub_00CF96C0",
                         "sub_008791F0", "sub_00879240")
 
@@ -90,7 +88,11 @@ SUMMARY_KEEPING_OVERRIDES = ("sub_00A46BC0", "sub_008791F0", "sub_00879240")
 
 
 def edition_native_overrides(edition):
-    return NATIVE_OVERRIDES + TOE_NATIVE_OVERRIDES if edition == "toe" else NATIVE_OVERRIDES
+    if edition == "toe":
+        return NATIVE_OVERRIDES + TOE_NATIVE_OVERRIDES
+    # Proven legacy wrappers; text and skill scans remain ToE-only.
+    return NATIVE_OVERRIDES + ("sub_00CF8C20", "sub_00CF96C0", "sub_008791F0", "sub_00879240",
+                               "sub_00BFC2A0")
 
 # --shared links an engine against libhomm5_common.so (tools/common_lib.py) into <build>/common/
 # unless --monolithic asks for the whole engine in <build>/; PGO training and coverage builds stay whole.
@@ -107,7 +109,10 @@ def guard_fpu_memory(text):
 
 def guard_x87_window_source(text):
     # A saved window pointer, or an unsequenced pop/index, would follow the old position.
-    if (re.search(rb"&\s*(?:_st|g_st|g_st_i64)\b", text)
+    # lift32_shadow_sign (instruction_math.h) takes the shadow slot address as a direct
+    # argument and neither pushes nor pops, so that one call form cannot escape the window.
+    direct = re.sub(rb"\blift32_shadow_sign\(\s*&\s*g_st_i64\s*\[\s*\d+\s*\]", b"lift32_shadow_sign(", text)
+    if (re.search(rb"&\s*(?:_st|g_st|g_st_i64)\b", direct)
             or re.search(rb"\b(?:double|int64_t)\s*\*\s*\w+\s*=\s*(?:_st|g_st|g_st_i64)\b", text)):
         raise ValueError("Generated x87 window pointer escapes its logical array")
     for statement in text.split(b";"):
@@ -535,6 +540,13 @@ def call_protocol():
         full = (tuple(name for name in edition_native_overrides(EDITION) if name not in SUMMARY_KEEPING_OVERRIDES)
                 if EDITION == "toe" else native_overrides(EDITION, NATIVE_OVERRIDES))
         _protocol = Protocol(protocol_root(EDITION) / "summary.json", full=full, edition=EDITION)
+        # Legacy differential wrappers are readers outside the generated-code summary.
+        # Publish their references' exit flags for the host checker. Keep the existing
+        # caller register masks and input-flag summaries; no flag comparison is removed.
+        # These bodies contain their fast exits locally, including allocator thunk tails.
+        if EDITION != "toe":
+            _protocol.flags_out.update(native_overrides(EDITION, (
+                "sub_00CF8C20", "sub_00CF96C0", "sub_008791F0", "sub_00879240")))
     return _protocol
 
 
@@ -598,9 +610,19 @@ X87_CONTROL_LOAD = re.compile(rb"^(?P<code>[^\r\n]*?)(?P<comment>/\* 0x[0-9A-F]{
 X87_CONTROL_SET = re.compile(rb"_fpu_cw = ([^;]+);")
 
 
+# faddp/fsubp/fsubrp/fmulp/fdivp/fdivrp st(0) store the already-rounded result
+# and then pop it. The bytes after the pop are the survivor, not the result.
+SELF_POP_ROUNDED = (
+    b"_st[0] = _r; (void)fp_pop();",
+    b"_h5_fp.st[0] = _r; (void)h5_fpu_cache_pop(&_h5_fp);",
+)
+
+
 def round_x87_precision(text):
     def rounded(match):
         code = match["code"]
+        if any(exact in code for exact in SELF_POP_ROUNDED):
+            return match[0]
         target = X87_DESTINATION.search(code)
         if not target:
             raise ValueError("x87 arithmetic without a destination slot: " + match[0].decode(errors="replace"))
@@ -656,6 +678,146 @@ def new_creature_framework(text):
         if text.count(original) != 1:
             raise ValueError("New Creature Framework anchor changed: " + function.decode())
         text = text.replace(function, declaration + function, 1).replace(original, replacement)
+    return text
+
+
+def allocator_check_references(text, edition, *, module):
+    """Checker-only ToE roots: leave every trained/release body byte-identical."""
+    if edition != "toe" or module != "game":
+        return text
+    import re
+    copies = []
+    for address in (b"008791F0", b"00879240"):
+        name = b"sub_" + address + b"_lifted"
+        marker = b"void " + name + b"(void) {"
+        if marker not in text:
+            continue
+        if text.count(marker) != 1:
+            raise ValueError("allocator reference must have exactly one body")
+        start = text.index(marker)
+        close = re.search(rb"\r?\n\}(?:\r?\n|$)", text[start:])
+        if close is None:
+            raise ValueError("allocator reference closing brace missing")
+        end = start + close.end()
+        body = text[start:end]
+        if b"RECOMP_TAIL" in body or b"RECOMP_ITAIL" in body:
+            raise ValueError("allocator checker requires fused, returning reference")
+        if b"RECOMP_EXIT_P(" not in body:
+            raise ValueError("allocator checker requires protocol exits")
+        # These fused fast paths compute their exit flags locally. The host
+        # checker consumes them even though guest whole-program analysis does
+        # not. Only the clone publishes them; release masks remain unchanged.
+        body = body.replace(marker, b"__attribute__((no_profile_instrument_function,noinline)) void sub_" + address + b"_checkref(void) {", 1)
+        body = body.replace(b"RECOMP_EXIT_P(", b"RECOMP_FLAGS_OUT(); RECOMP_EXIT_P(")
+        copies.append(body)
+    return text + b"\n" + b"\n".join(copies) if copies else text
+
+
+def resource_poll_seam(text, edition, *, module):
+    """Give only the resource busy-loop Sleep its real guest return PC.
+
+    ICALL normally pushes a dummy PC. Keep its protocol masks and trained
+    caller; a host bridge exposes/restores the certified PC around dispatch.
+    """
+    if module != "game":
+        return text
+    sites = {"toe": (b"00B73E3F", b"00C68FB0"),
+             "vanilla": (b"0093553F", b"008C6050"),
+             "hof": (b"00480DCF", b"00A46930")}[edition]
+    for site, target, bridge in ((sites[0], rb"MEM32\(0x[0-9A-Fa-f]+\)", b"void_resource_poll_sleep"),
+                                 (sites[1], rb"ebx", b"void_resource_geometry_poll_sleep")):
+        pattern = re.compile(rb"RECOMP_ICALL(_P)?\(" + target + rb"([^;]*); /\* 0x" + site + rb": call[^\n]*")
+        def replace(match):
+            return b"RECOMP_CALL" + (match[1] or b"") + b"(" + bridge + match[2] + b"; /* 0x" + site + b": resource poll Sleep */"
+        text, count = pattern.subn(replace, text)
+        if count:
+            text = b"extern void " + bridge + b"(void);\n" + text
+    return text
+
+
+def db_path_scan_seam(text, edition, *, module):
+    if edition != "toe" or module != "game" or b"void sub_00B9EA00(void) {" not in text:
+        return text
+    old = b"eax = ecx + eax + (-0x1); /* 0x00B9EA42: lea eax, [ecx + eax - 1] */"
+    new = b"eax = void_db_path_last(ecx, ecx + eax - 1u); /* 0x00B9EA42: bounded backwards scan */"
+    if text.count(old) != 1:
+        raise ValueError("DB path scan seam must occur exactly once")
+    return b"#include <stdint.h>\nextern uint32_t void_db_path_last(uint32_t, uint32_t);\n" + text.replace(old, new, 1)
+
+
+DB_NATIVE_ROUTES = {
+    b"sub_00C44020": b"void_db_records_init",
+    b"sub_00401B20": b"void_db_string_range",
+    b"sub_00401C60": b"void_db_string_copy",
+    b"sub_004C77C0": b"void_db_fold_find",
+    b"sub_009EABB0": b"void_db_fold_compare",
+    b"sub_009EAE90": b"void_db_fold_hash",
+    b"sub_00BF67A0": b"void_db_resource_equal",
+    b"sub_00CF0E30": b"void_db_resource_find",
+}
+
+
+def db_native_coverage_entries(edition):
+    return [dict(module="game", address=name.decode()[4:], symbol=router.decode(),
+                 source="db_native.c", manual_algorithmic_port=True, global_route=True)
+            for name, router in DB_NATIVE_ROUTES.items()] if edition == "toe" else []
+
+
+def db_native_routes(text, edition, *, module, dispatch=False):
+    """Late ToE call/dispatch routing; keep trained definitions and prototypes.
+
+    These string leaves are PGO-inlined in their original units. Renaming a
+    canonical definition into NATIVE_OVERRIDES invalidates those profiles.
+    Host calls to the original names remain direct fallbacks, as native_routes.
+    Legacy entry/body admission is intentionally separate.
+    """
+    if edition != "toe" or module == "host":
+        return text
+    from native_routes import CALL_TARGET, DISPATCH_ENTRY
+    used = set()
+    if dispatch:
+        observed = {name: 0 for name in DB_NATIVE_ROUTES}
+        def entry(match):
+            name = b"sub_" + match[1].upper()
+            if name not in DB_NATIVE_ROUTES:
+                return match[0]
+            router = DB_NATIVE_ROUTES[name]
+            if match[2] not in (name, router):
+                raise ValueError("DB dispatch symbol differs from guest VA")
+            observed[name] += 1
+            used.add(router)
+            a, z = match.start(2) - match.start(), match.end(2) - match.start()
+            return match[0][:a] + router + match[0][z:]
+        text = DISPATCH_ENTRY.sub(entry, text)
+        if any(count != 1 for count in observed.values()):
+            raise ValueError("DB native routes require one dispatch row per entry")
+    else:
+        def call(match):
+            if match[1] not in DB_NATIVE_ROUTES:
+                return match[0]
+            router = DB_NATIVE_ROUTES[match[1]]
+            used.add(router)
+            return match[0][:match.start(1) - match.start()] + router
+        text = CALL_TARGET.sub(call, text)
+    for router in sorted(used):
+        declaration = b"extern void " + router + b"(void);"
+        if declaration not in text:
+            text = declaration + b"\n" + text
+    if not dispatch and b"void sub_00494150(void) {" in text:
+        old = b"esi = MEM32(esi); /* 0x004942EF: mov esi, dword ptr [esi] */"
+        new = b"esi = void_db_input_next(esi, MEM32(eax + 0x24)); /* 0x004942EF: batched disabled bindings */"
+        if text.count(old) != 1:
+            raise ValueError("DB input-list seam must occur exactly once")
+        text = b"#include <stdint.h>\nextern uint32_t void_db_input_next(uint32_t, uint32_t);\n" + text.replace(old, new, 1)
+        old = b"_flag_a = (uint32_t)(MEM8(esi + 0xD)) << 24;"
+        new = b"_flag_a = (uint32_t)(void_db_input_disabled(esi, esp, &ecx, &edx, &ebp, &edi)) << 24;"
+        start = text.index(b"L_004941C0:")
+        end = text.index(b"L_004941C9:", start)
+        block = text[start:end]
+        if block.count(old) != 1:
+            raise ValueError("DB active-input seam must occur exactly once")
+        text = (b"#include <stdint.h>\nextern uint32_t void_db_input_disabled(uint32_t, uint32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *);\n" +
+                text[:start] + block.replace(old, new, 1) + text[end:])
     return text
 
 
@@ -716,6 +878,7 @@ def transform_source(source, local_xmm):
     module = source.parent.name[:-len("-x86")]
     text, _, _ = apply_native_routes(text, EDITION, module=module,
                                      dispatch=source.name == "recomp_dispatch.c", groups=NATIVE_GROUPS)
+    text = db_native_routes(text, EDITION, module=module, dispatch=source.name == "recomp_dispatch.c")
     # Delete common-DLL functions nothing can call, before dedup, so a dead body
     # is removed instead of wrapped. Live bodies stay byte-identical. The dead
     # set does not depend on the edition. Dispatch rows for those guest
@@ -739,6 +902,9 @@ def transform_source(source, local_xmm):
     if module not in CANDIDATE_MODULES and module != "granny2" and source.name != "recomp_dispatch.c":
         text, info = dedup_constants(text, cold, _constant_index(), _dedup_exclude(), source.name)
         note_dedup(module, info, source.name)
+    text = db_path_scan_seam(text, EDITION, module=module)
+    text = resource_poll_seam(text, EDITION, module=module)
+    text = allocator_check_references(text, EDITION, module=module)
     return original, text
 
 
@@ -805,9 +971,13 @@ def host_sources(shared=False):
 
 
 def host_source_flags(source, edition):
-    """Integer Lua edition selection belongs only to its interpreter TU."""
+    """Keep each integer edition selector local to its host translation unit."""
     if Path(source).name == "lua_vm.c":
         return ["-DLUA_VM_EDITION=" + str(EDITION_IDS.index(edition))]
+    if Path(source).name in ("zlib_terrain_native.c", "zlib_terrain_bulk_native.c"):
+        return ["-DTERRAIN_CRC_EDITION=" + str(EDITION_IDS.index(edition))]
+    if Path(source).name == "zlib_resource_native.c":
+        return ["-DRESOURCE_EDITION=" + str(EDITION_IDS.index(edition))]
     return []
 
 
@@ -1041,7 +1211,7 @@ def main():
     cache_path = OUT / "objects.json"
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
     compiler_sha = sha_file(CLANG)
-    runtime_headers = [ROOT / "android/runtime/recomp_types.h"]
+    runtime_headers = sorted((ROOT / "android/runtime").glob("*.h"))
     # A module's sources see the runtime and their own headers; the merged
     # dispatch table (last module) sees every module's headers.
     module_digest = {name: header_digest(runtime_headers + sorted((GENERATED / f"{name}-x86").glob("*.h")))
@@ -1071,7 +1241,8 @@ def main():
         from native_routes import algorithm_entries
         coverage = CoveragePlan.create(GENERATED, [p for _, p, _ in prepared_generated],
             [p for _, p, _ in prepared_host], ACTIVE_NATIVE_OVERRIDES, OUT / "function_coverage",
-            specs=MANIFEST, edition=EDITION, manual_entries=algorithm_entries(EDITION), build_identity={"compiler_sha256":compiler_sha,
+            specs=MANIFEST, edition=EDITION,
+            manual_entries=algorithm_entries(EDITION) + db_native_coverage_entries(EDITION), build_identity={"compiler_sha256":compiler_sha,
                 "generated_flags":GENERATED_FLAGS, "host_flags":HOST_FLAGS,
                 "shared":args.shared, "rt_check":args.rt_check, "pgo":False,
                 "edition_descriptor_sha256":sha_file(descriptor), "builder_sha256":sha_file(Path(__file__))})
@@ -1125,7 +1296,7 @@ def main():
                 extra = extra + ["-I" + str(original.parent)]
         flags = host_flags + host_source_flags(original, EDITION) + extra + coverage_flags
         from native_routes import NATIVE_SOURCES, native_diagnostic_flags
-        if original.name in NATIVE_SOURCES:
+        if original.name in NATIVE_SOURCES or original.name == "db_native.c":
             flags = native_diagnostic_flags(flags, GENERATED_FLAGS)
         if args.rt_check and source.name.startswith("d3d9_"):
             flags += ["-DVOID_RT_CHECK"]

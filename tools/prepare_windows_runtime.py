@@ -51,13 +51,17 @@ extern void homm5_pc_thread_init(uint32_t tib);'''),
         ('    double   st[8];', '''    double   st[8];
     int64_t st_i64[8];
     int fpu_cmp;
+    uint16_t fpu_sw, fpu_tw;
+    unsigned fpu_top_bias;
     uint32_t flag_k, flag_a, flag_b, flag_cf, backedges;'''),
         ('    memcpy(r->st, g_st, sizeof g_st); r->fp_top = g_fp_top; r->fpu_cw = g_fpu_cw;', '''    memcpy(r->st, g_st, sizeof g_st); r->fp_top = g_fp_top; r->fpu_cw = g_fpu_cw;
     memcpy(r->st_i64, g_st_i64, sizeof g_st_i64); r->fpu_cmp = void_fpu_cmp;
+    r->fpu_sw = g_fpu_sw; r->fpu_tw = g_fpu_tw; r->fpu_top_bias = g_fpu_top_bias;
     r->flag_k = g_flag_k; r->flag_a = g_flag_a; r->flag_b = g_flag_b; r->flag_cf = g_flag_cf;
     r->backedges = g_backedges;'''),
         ('    memcpy(g_st, r->st, sizeof g_st); g_fp_top = r->fp_top; g_fpu_cw = r->fpu_cw;', '''    memcpy(g_st, r->st, sizeof g_st); g_fp_top = r->fp_top; g_fpu_cw = r->fpu_cw;
     memcpy(g_st_i64, r->st_i64, sizeof g_st_i64); void_fpu_cmp = r->fpu_cmp;
+    g_fpu_sw = r->fpu_sw; g_fpu_tw = r->fpu_tw; g_fpu_top_bias = r->fpu_top_bias;
     g_flag_k = r->flag_k; g_flag_a = r->flag_a; g_flag_b = r->flag_b; g_flag_cf = r->flag_cf;
     g_backedges = r->backedges;'''),
         ('        m->r.fpu_cw = 0x027F;', '        m->r.fpu_cw = 0x027F;\n        m->r.fpu_cmp = 1;'),

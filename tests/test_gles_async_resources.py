@@ -198,18 +198,18 @@ int main(void) {
         compile_probe('gles_async_resources', harness, {'async.h': header, 'wrapper.h': wrapper},
                       compiler_override=COMPILER, extra_flags=('/clang:-Wno-unused-parameter',))
 
-    def test_production_ordering_and_legacy_guards(self):
+    def test_production_ordering_and_legacy_parity(self):
         from port_patches import legacy_ui_branch
         source = (ROOT / 'android/render/h5r_gles.c').read_text(encoding='utf8')
         queue = (ROOT / 'android/render/h5r_gles_submit.h').read_text(encoding='utf8')
         for name in ['Textures', 'Buffers', 'Framebuffers', 'Renderbuffers', 'Samplers', 'Queries', 'VertexArrays']:
             body = function(queue, 'static void h5q_glGen' + name + '(')
             self.assertLess(body.index('h5q_pool_take'), body.index('h5q_end(p, 1)'))
-            self.assertIn('#ifndef HOMM5_LEGACY_UI', body)
+            self.assertNotIn('#ifndef HOMM5_LEGACY_UI', body)
         for name in ['h5q_glBufferData', 'h5q_buffer_storage']:
             body = function(queue, 'static void ' + name + '(')
             self.assertIn('h5q_end(p, data != NULL)', body)
-            self.assertIn('#ifndef HOMM5_LEGACY_UI', body)
+            self.assertNotIn('#ifndef HOMM5_LEGACY_UI', body)
         create = function(source, 'static int gl_image_create(')
         self.assertLess(create.index('glTexStorage2D'), create.index('h5q_validate(t->validation, 0, label)'))
         poll = function(source, 'static void frames_poll(')
@@ -225,7 +225,7 @@ int main(void) {
         self.assertLess(shutdown.index('h5q_async_cleanup()'), shutdown.index('eglMakeCurrent'))
         legacy = legacy_ui_branch(source.encode(), True).decode()
         for symbol in ['h5q_validation', 'h5q_event', 'h5q_frame_close', 'h5q_pool_refill', 'h5q_completed', 'ring_worker_reuse', 'fence_frame']:
-            self.assertNotIn(symbol, legacy)
+            self.assertIn(symbol, legacy)
 
 
 if __name__ == '__main__':

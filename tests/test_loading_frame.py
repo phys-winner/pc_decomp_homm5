@@ -28,6 +28,7 @@ HARNESS = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 static uint8_t memory[0x1200000];
 #define MEM32(a) (*(uint32_t *)(memory+(uint32_t)(a)))
 #define MEMF(a) (*(float *)(memory+(uint32_t)(a)))
@@ -88,6 +89,7 @@ static void void_touch_legacy_relayout(void){++registered_layouts;}
 #endif
 static void scale_refresh_text(void){++texts;}
 static void void_audio_loading_frame(void){}
+static void void_touch_adventure_frame(uint32_t s,float h,float t,float b){(void)s;(void)h;(void)t;(void)b;}
 static void void_touch_combat_frame(uint32_t s,float w,float h,float hud,float a,float b){(void)s;(void)w;(void)h;(void)hud;(void)a;(void)b;}
 static int scale_viewport_ready(float w,float h){(void)w;(void)h;return 0;}
 static int scale_is_root(uint32_t r){(void)r;return 0;}
@@ -138,16 +140,16 @@ MAIN = r'''
 int main(void){
  reset(2);MEM32(0x6000)=0x6100;MEM32(0x6100)=0x6000;
  assert(!scale_screen_root(loading_screen)); /* Ordinary fitting still requires an idle auxiliary list. */
- frame();near(MEMF(0xF74BE0),1366);near(MEMF(0xF74BE4),768);
+ frame();near(MEMF(0xF74BE0),(float)(1366.0/1.35));near(MEMF(0xF74BE4),(float)(768.0/1.35));
  assert(layouts==1&&invalidates==INVALIDATES&&children==1&&last_root==0x25000&&scale_percent==200);
- near(root_rect[2],1366 + 1);near(root_rect[3],768);
+ near(root_rect[2],(float)(1366.0/1.35)+1);near(root_rect[3],(float)(768.0/1.35));
  for(int i=0;i<12;i++)frame();assert(layouts==1&&invalidates==INVALIDATES&&children==1);
  /* Equal global canvas is insufficient: a deferred explicit root must be laid out later. */
  reset(2);MEMF(0xF74BE0)=1366;MEMF(0xF74BE4)=768;MEM32(loading_screen+0xA0)=0;frame();assert(!layouts);
  root_ready(0x25000);frame();assert(layouts==1);root_ready(0x26000);frame();assert(layouts==2&&last_root==0x26000);
  /* Resize races defer; a coherent resize updates the root once. */
  backbuffer_w=1280;backbuffer_h=800;frame();assert(layouts==2);
- MEMF(0xF74BF0)=1280;MEMF(0xF74BF4)=800;frame();assert(layouts==3);near(root_rect[2],1229 + 1);near(root_rect[3],768);frame();assert(layouts==3);
+ MEMF(0xF74BF0)=1280;MEMF(0xF74BF4)=800;frame();assert(layouts==3);near(root_rect[2],(float)(1229.0/1.21)+1);near(root_rect[3],(float)(768.0/1.21));frame();assert(layouts==3);
  /* A normal screen restores200 and clears the successful cache, including pointer reuse. */
  void_touch_scale_pump();near(MEMF(0xF74BE0),614.5f);assert(scale_percent==200);frame();assert(layouts==4);
  for(int fault=1;fault<=3;fault++){
@@ -159,7 +161,7 @@ int main(void){
  reset(2);fixture_hwnd=0;frame();assert(!layouts);fixture_hwnd=1;owner_thread=8;frame();assert(!layouts);owner_thread=7;
  missing_method=0xA504B0;frame();assert(!layouts);missing_method=0;allocation_fail=1;frame();assert(!layouts);
  allocation_fail=0;frame();assert(layouts==1);
- puts("PASS explicit Loading pre-context native100: ordinary current screen, ready/deferred/replaced roots, cache/idempotence/exit/resize, callback races/reentry, owner guards and full guest state");
+ puts("PASS explicit Loading pre-context fitted135/121: ordinary current screen, ready/deferred/replaced roots, cache/idempotence/exit/resize, callback races/reentry, owner guards and full guest state");
  return 0;
 }
 '''
@@ -168,7 +170,7 @@ SEAM_MAIN = r'''
 static int service_calls;
 static void /* SERVICE */(void){
  assert(g_esp==0x7f000&&machine.esi==0x30000&&g_fp_top==7);
- near(MEMF(0xF74BE0),1366);assert(layouts==1&&invalidates==INVALIDATES&&children==1);
+ near(MEMF(0xF74BE0),(float)(1366.0/1.35));assert(layouts==1&&invalidates==INVALIDATES&&children==1);
  ++service_calls;
 }
 #define RECOMP_FLAGS_OUT() do{machine.flag_k=caller.flag_k;machine.flag_a=caller.flag_a;machine.flag_b=caller.flag_b;machine.flag_cf=caller.flag_cf;}while(0)
@@ -199,17 +201,39 @@ static void scale_resource_text(uint32_t window,unsigned depth,unsigned *remaini
 
 
 def fixture(source, edition="toe", main=MAIN):
-    from test_touch_scale import LAYER_CALLBACK_STUBS
+    from test_touch_scale import LAYER_CALLBACK_STUBS, NATIVE_COMBAT_STUB
 
     host = (ROOT / "android/host/host.h").read_text()
     regs = host[host.index("typedef struct void_regs {"):host.index("} void_regs;") + len("} void_regs;")]
     globals_ = source[source.index("static pthread_mutex_t scale_lock"):source.index("static uint32_t scale_read32(")]
+    # Persistent fit I/O is outside this geometry fixture; retain the production
+    # fit-memory storage and layer declarations, with no fixture disk access.
+    globals_ = globals_.replace(function(globals_, "static void fit_memory_io("), "static void fit_memory_io(int save){(void)save;}")
     selected = "\n".join(function(source, name) for name in (
         "static uint32_t scale_read32(", "static uint32_t scale_root(",
         "static uint32_t scale_screen_root(", "static int scale_safe_screen(", "void void_touch_set_scale("))
     # Resource/income label checks (scale_resource_text) are covered by test_touch_resbar and
     # test_income_row; here they must not touch the loading frame, as in test_touch_scale.
-    selected += LAYER_CALLBACK_STUBS + RESOURCE_TEXT_STUB + source[source.index("static int scale_pump("):]
+    selected += LAYER_CALLBACK_STUBS + NATIVE_COMBAT_STUB + RESOURCE_TEXT_STUB
+    selected += r'''
+static int scale_layer_live(const scale_layer*l){(void)l;return 0;}
+static int scale_layer_fitted(scale_layer*l,int p){(void)l;(void)p;return 1;}
+static void loading_fit_logo(uint32_t p,float h,unsigned d){(void)p;(void)h;assert(!d);}
+static void loading_fit_bar(uint32_t p,float h,unsigned d){(void)p;(void)h;assert(!d);}
+static void loading_fit_text(uint32_t p,float h){(void)p;(void)h;}
+static int scale_dump_enabled(void){return 0;}
+typedef struct{float view_w,view_h;unsigned remaining;}scale_pass;
+static void loading_dump(uint32_t p,unsigned d,scale_pass*s){(void)p;(void)d;(void)s;assert(0);}
+#define LOADING_TEXT_W 1010.0
+#define LOADING_TEXT_H 313.0
+#define LOADING_ART_MIN 240.0
+'''
+    selected += "\n".join(function(source, name) for name in (
+        "static uint32_t scale_modal_widget(", "static int loading_percent(",
+        "static int scale_pump(", "void void_touch_scale_pump(",
+        "static int loading_same(", "void void_touch_loading_frame("))
+    if "static int (*loading_guard_reference)" in source:
+        selected += "\n" + next(line for line in source.splitlines() if "static int (*loading_guard_reference)" in line)
     result = HARNESS.replace("/* ACTUAL_REGS */", regs).replace("/* ACTUAL_GLOBALS */", globals_)
     result = result.replace("/* ACTUAL_FUNCTIONS */", selected).replace("/* MAIN */", main)
     if edition != "toe":
@@ -220,7 +244,8 @@ def fixture(source, edition="toe", main=MAIN):
                         lambda m: m[1] + addresses.get(m[2].upper().zfill(8), m[2]), result)
         result = result.replace('loading_screen+0xA0', 'loading_screen+0x98').replace('loading_screen+0x14C', 'loading_screen+0x144')
         result = "#define HOMM5_LEGACY_UI 1\n" + result
-    return result
+    from test_touch_scale import portable_scale
+    return portable_scale(result)
 
 
 class LoadingFrameTest(unittest.TestCase):
@@ -243,7 +268,7 @@ class LoadingFrameTest(unittest.TestCase):
         # Keep the now-unused static helper referenced without changing behavior.
         source += "\nstatic int (*loading_guard_reference)(uint32_t,uint32_t,uint32_t,float,float)=loading_same;\n"
         probe = fixture(source).replace(" reset(2);frame();", " (void)loading_guard_reference;(void)void_call_guest_this;(void)scale_refresh_window;reset(2);frame();", 1)
-        with self.assertRaisesRegex(AssertionError, r"683\.0000 != 1366\.0000"):
+        with self.assertRaisesRegex(AssertionError, r"683\.0000 != 1011\.8519"):
             compile_probe("loading-frame-old-policy-negative", probe, {})
 
     def test_original_progress_seams_and_argument_abi(self):

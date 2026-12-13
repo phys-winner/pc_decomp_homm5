@@ -51,6 +51,7 @@ typedef struct {
     uint32_t folded;            /* hash of the ASCII-case-folded name */
     unsigned char kind;         /* DT_DIR, DT_REG or DT_UNKNOWN */
     unsigned char stat_valid;
+    int hash_next;              /* index, preserving readdir order on collisions */
     struct stat st;
 } listed_entry;
 
@@ -60,6 +61,8 @@ typedef struct dir_listing {
     char *path;
     int count;
     listed_entry *entries;
+    int *name_buckets;
+    unsigned name_bucket_count;
 } dir_listing;
 
 #define LISTING_BUCKETS 2048u
@@ -104,7 +107,12 @@ static int archive_cache_disabled;
 static int archive_path(const char *path)
 {
     size_t n = path ? strlen(path) : 0;
-    return n >= 4 && cacheable(path) && !strcasecmp(path + n - 4, ".pak");
+    if (n < 4 || !cacheable(path)) return 0;
+    const char *ext = path + n - 4;
+    /* Mods/maps use the same immutable ZIP mapping path as base .pak files.
+     * Writers still disable every cached window before modifying a source. */
+    return !strcasecmp(ext, ".pak") || !strcasecmp(ext, ".zip") || !strcasecmp(ext, ".h5u") ||
+           !strcasecmp(ext, ".h5m") || !strcasecmp(ext, ".h5c") || !strcasecmp(ext, ".h5p");
 }
 static void archive_changed(const char *path)
 {
@@ -115,6 +123,7 @@ static void listing_free(dir_listing *l)
 {
     for (int i = 0; i < l->count; ++i) free(l->entries[i].name);
     free(l->entries);
+    free(l->name_buckets);
     free(l->path);
     free(l);
 }
@@ -146,6 +155,20 @@ static dir_listing *listing_get(const char *dir, int load)
         entry->kind = e->d_type == DT_DIR ? DT_DIR : e->d_type == DT_REG ? DT_REG : DT_UNKNOWN;
     }
     closedir(d);
+    /* Directory misses used to scan every entry, even with a warm listing.
+     * Keep enumeration order intact; index only the case-insensitive lookup. */
+    unsigned buckets = 32;
+    while (buckets < (unsigned)l->count && buckets < (1u << 20)) buckets *= 2;
+    l->name_buckets = malloc(buckets * sizeof *l->name_buckets);
+    if (l->name_buckets) {
+        l->name_bucket_count = buckets;
+        for (unsigned i = 0; i < buckets; ++i) l->name_buckets[i] = -1;
+        for (int i = l->count; i-- > 0;) {
+            unsigned b = l->entries[i].folded & (buckets - 1);
+            l->entries[i].hash_next = l->name_buckets[b];
+            l->name_buckets[b] = i;
+        }
+    }
     l->key = key;
     l->path = strdup(dir);
     l->next = *slot;
@@ -157,6 +180,11 @@ static dir_listing *listing_get(const char *dir, int load)
 static listed_entry *listing_find(dir_listing *l, const char *name)
 {
     uint32_t folded = folded_hash(name);
+    if (l->name_bucket_count) {
+        for (int i = l->name_buckets[folded & (l->name_bucket_count - 1)]; i >= 0; i = l->entries[i].hash_next)
+            if (l->entries[i].folded == folded && !strcasecmp(l->entries[i].name, name)) return &l->entries[i];
+        return NULL;
+    }
     for (int i = 0; i < l->count; ++i)
         if (l->entries[i].folded == folded && !strcasecmp(l->entries[i].name, name)) return &l->entries[i];
     return NULL;
@@ -1998,12 +2026,40 @@ WINAPI_EXPORT(K32, FindClose, 1)
 typedef struct {
     int fd; uint64_t size; uint32_t protect;
     int archive;
-    uint64_t identity, cached_offset;
+    uint64_t identity, cached_offset, view_identity, view_file_size;
     uint32_t cached_size;
     uint8_t *cached;
     int user_data;        /* a profile or save file (outside the installation and overlay) */
 } mapping_t;
 static uint64_t mapping_identity;
+/* Mapping handles are short lived (including one handle per pak member).
+ * Give unchanged file incarnations stable slab keys across those handles.
+ * Compare the complete key; no probabilistic pathname/hash identity. */
+static struct {
+    dev_t device; ino_t inode; off_t size;
+    struct timespec modified, changed;
+    uint64_t identity;
+} archive_view_files[64];
+static unsigned archive_view_cursor;
+static uint64_t archive_view_identity;
+static uint64_t archive_view_key(const struct stat *st)
+{
+    for (unsigned i = 0; i < 64; ++i)
+        if (archive_view_files[i].identity && archive_view_files[i].device == st->st_dev &&
+            archive_view_files[i].inode == st->st_ino && archive_view_files[i].size == st->st_size &&
+            archive_view_files[i].modified.tv_sec == st->st_mtim.tv_sec &&
+            archive_view_files[i].modified.tv_nsec == st->st_mtim.tv_nsec &&
+            archive_view_files[i].changed.tv_sec == st->st_ctim.tv_sec &&
+            archive_view_files[i].changed.tv_nsec == st->st_ctim.tv_nsec)
+            return archive_view_files[i].identity;
+    unsigned i = archive_view_cursor++ % 64;
+    archive_view_files[i].device = st->st_dev; archive_view_files[i].inode = st->st_ino;
+    archive_view_files[i].size = st->st_size; archive_view_files[i].modified = st->st_mtim;
+    archive_view_files[i].changed = st->st_ctim;
+    return archive_view_files[i].identity = ++archive_view_identity;
+}
+static uint64_t map_log_views, map_log_bytes;
+
 #define ARCHIVE_READ_AHEAD 65536u
 /* Read-only views of a user-data file larger than this map the file instead
  * of reading the whole view: the save lists map each whole save (2-10 MB) to
@@ -2027,11 +2083,28 @@ static void mapping_destroy(void_object *o)
     free(m->cached);
 }
 
+/* Totals remain available in each batch, including successful anonymous/save
+ * views. Failures are never sampled. Called with the guest machine held. */
+static void map_log_view(uint32_t handle, uint64_t offset, uint64_t size, uint32_t va)
+{
+    if (!void_verbose) return;
+    uint64_t views = ++map_log_views;
+    map_log_bytes += size;
+    if (va && views > 4 && (views & 255u)) return;
+    uint64_t bytes = map_log_bytes;
+    void_blocking_begin();
+    void_log("[void] MapViewOfFile(%08X, off %llX, %llX) = %08X; total %llu views, %llu bytes",
+             handle, (unsigned long long)offset, (unsigned long long)size, va,
+             (unsigned long long)views, (unsigned long long)bytes);
+    void_blocking_end();
+}
 WINAPI_EXPORT(K32, CreateFileMappingA, 6)
 {
     uint32_t file = ARG(0), protect = ARG(2);
     uint64_t size = ((uint64_t)ARG(3) << 32) | ARG(4);
     int fd, archive = 0, user_data = 0;
+    uint64_t view_identity = 0;
+    uint64_t view_file_size = 0;
     if (file == WIN_INVALID_HANDLE) {
         char path[1100];
         snprintf(path, sizeof path, "%s/Temp/.mapping-XXXXXX", data_root);
@@ -2047,7 +2120,11 @@ WINAPI_EXPORT(K32, CreateFileMappingA, 6)
         if (archive && (protect & 0xFFu) != 0x02u) archive_changed(f->host_path);
         fd = dup(f->fd);
         struct stat st;
-        fstat(fd, &st);
+        if (fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); void_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
+        if (archive && (protect & 0xFFu) == 0x02u) {
+            view_identity = archive_view_key(&st);
+            view_file_size = (uint64_t)st.st_size;
+        }
         if (!size) size = (uint64_t)st.st_size;
         else if (size > (uint64_t)st.st_size && (protect & 0xFFu) == 0x04u) {
             if (ftruncate(fd, (off_t)size)) { close(fd); void_set_last_error(ERROR_ACCESS_DENIED_); return 0; }
@@ -2061,6 +2138,8 @@ WINAPI_EXPORT(K32, CreateFileMappingA, 6)
     m->archive = archive;
     m->user_data = user_data;
     m->identity = ++mapping_identity;
+    m->view_identity = view_identity;
+    m->view_file_size = view_file_size;
     o->destroy = mapping_destroy;
     void_set_last_error(0);
     return void_handle_new(o);
@@ -2091,6 +2170,23 @@ WINAPI_EXPORT(K32, MapViewOfFile, 5)
     uint64_t start = void_perf_now_ns();
     uint32_t va = 0;
     int read_fd = -1;
+    /* A retained read-only file alias needs neither a per-view VM teardown nor
+     * a copy of the allocation-granularity prefix. The VM cache uses archive
+     * file incarnation + aligned offset; all writable/mutable paths stay below.
+     * The function duplicates the descriptor only on a miss before releasing. */
+    if (m->archive && !writable && (m->protect & 0xFFu) == 0x02u &&
+        size <= (256u << 10) && offset <= m->view_file_size && size <= m->view_file_size - offset &&
+        !__atomic_load_n(&archive_cache_disabled, __ATOMIC_ACQUIRE)) {
+        uint32_t handle = ARG(0);
+        uint64_t identity = m->identity;
+        va = void_vm_cached_file_view(m->fd, offset, (uint32_t)size, m->view_identity);
+        if (va) goto view_done;
+        /* Even a failed miss may have handed the machine to a closer. */
+        void_object *current = void_handle_get(handle, VOID_OBJ_MAPPING);
+        mapping_t *live = current ? current->data : NULL;
+        if (!live || live->identity != identity) return 0;
+        m = live;
+    }
     /* A read-only window of a read-only mapping (the .pak archives) is read
      * in one call: on shared storage each page fault of a file mapping is a
      * separate FUSE round trip taken with the guest machine held. */
@@ -2191,18 +2287,13 @@ WINAPI_EXPORT(K32, MapViewOfFile, 5)
             va = void_vm_map_file(m->fd, offset, (uint32_t)size, writable, shared);
         }
     }
+view_done:
     void_perf_add(VOID_PERF_FILE_MAP, void_perf_now_ns() - start, size);
     /* A verbose map load emits thousands of these lines. The log lives on
      * shared storage too: writing it (or waiting for a diagnostic writer's
      * log lock) can outlast the audio FIFO even though pread released the
      * machine above. Snapshot the last guest argument before that wait. */
-    if (void_verbose) {
-        uint32_t handle = ARG(0);
-        void_blocking_begin();
-        void_log("[void] MapViewOfFile(%08X, off %llX, %llX) = %08X", handle, (unsigned long long)offset,
-            (unsigned long long)size, va);
-        void_blocking_end();
-    }
+    map_log_view(ARG(0), offset, size, va);
     return va;
 }
 

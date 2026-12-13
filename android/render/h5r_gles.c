@@ -46,9 +46,7 @@ typedef void (GL_APIENTRYP h5r_buffer_storage_fn)(GLenum target, GLsizeiptr size
 #define LOGGL(...) void_log("[h5r-gl] " __VA_ARGS__)
 
 typedef struct gl_tex {
-#ifndef HOMM5_LEGACY_UI
     struct h5q_validation *validation;
-#endif
     GLuint name, rb;              /* texture, or a renderbuffer for a depth surface */
     GLenum target, internal, format, type;
     int compressed, depth;
@@ -184,16 +182,18 @@ static int gles_split_candidate(int cpu, const cpu_set_t *creator, const cpu_set
 }
 static int gles_split_submit(const cpu_set_t *creator)
 {
-    cpu_set_t all, available, saved, online;
+    cpu_set_t all, available, saved = *creator, online;
     memset(&all, 0xff, sizeof all);
     if (sched_getaffinity(0, sizeof saved, &saved) ||
         sched_setaffinity(0, sizeof all, &all) ||
         sched_getaffinity(0, sizeof available, &available)) {
-        sched_setaffinity(0, sizeof saved, &saved);
+        if (!sched_setaffinity(0, sizeof saved, &saved))
+            void_guest_affinity_changed();
         return 0;
     }
     /* Restore before reading sysfs so a failure leaves the creator's mask. */
     if (sched_setaffinity(0, sizeof saved, &saved)) return 0;
+    void_guest_affinity_changed();
     int known_online = gles_online_cpus(&online);
     long top = 0;
     int seen = 0;
@@ -225,6 +225,7 @@ static int gles_split_submit(const cpu_set_t *creator)
         LOGGL("h5r-submit split game=%d worker=%d not applied: %s", game, worker, strerror(errno));
         return 0;
     }
+    void_guest_affinity_changed();
     h5r_split_on = 1;
     LOGGL("h5r-submit split game=%d worker=%d", game, worker);
     return 1;
@@ -264,12 +265,16 @@ static void gl_black_read_run(void *data)
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)fb);
 }
 
+#include "h5r_dxt_parallel.h"
+/* Apply only to the generated queue's private immutable DXT payload. Ordinary
+ * guest-facing converters retain their existing threading/ownership contract. */
+#define d3d_format_convert(f,s,w,h,p,o,z,r) h5r_dxt_convert(f,s,w,h,p,o,z,r,&h5q_creator_mask)
+#include "h5r_gles_timing.h" /* Raw driver callbacks, before the GL queue macros. */
 #include "h5r_gles_submit.h"
-#ifndef HOMM5_LEGACY_UI
+#undef d3d_format_convert
 /* Include after the proxies: renderer code runs on the producer; every GL
  * operation, including binary upload/download, must reach the context owner. */
 #include "h5r_gl_program_cache.h"
-#endif
 
 int h5r_gles_submit_counters(uint64_t *replies, uint64_t *reply_ns, uint64_t *present_ns, uint64_t *busy_ns)
 {
@@ -284,9 +289,7 @@ int h5r_gles_submit_counters(uint64_t *replies, uint64_t *reply_ns, uint64_t *pr
 enum { GL_BUF_VERSIONS = 8 };
 typedef struct gl_buf_version { GLuint name; uint8_t *map; uint64_t used; } gl_buf_version;
 typedef struct gl_buf {
-#ifndef HOMM5_LEGACY_UI
     h5q_validation *validation;
-#endif
     GLuint name;                  /* the current version's buffer */
     uint32_t size;
     int persistent, cur, count, dynamic, index;
@@ -306,10 +309,8 @@ typedef struct gl_stage {
     uint64_t variant;
     uint8_t ff[96];
     GLuint name;
-#ifndef HOMM5_LEGACY_UI
     char *source;               /* final GLSL; compilation deferred until disk miss */
     int compile_failed;
-#endif
     uint32_t uid;
     struct gl_stage *next;
 } gl_stage;
@@ -322,9 +323,7 @@ typedef struct gl_program {
 
 typedef struct gl_query {
     GLuint name; GLsync fence; uint32_t type; int active, ended;
-#ifndef HOMM5_LEGACY_UI
     h5q_event *event;
-#endif
 } gl_query;
 
 enum { RING_CHUNKS = 16, RING_CHUNK = 1u << 20 };
@@ -335,9 +334,7 @@ typedef struct gl_ring {
     uint32_t size, used, align, chunk_size, chunk, chunks;
     uint8_t *ptr;
     GLsync fence[RING_CHUNKS];
-#ifndef HOMM5_LEGACY_UI
     uint64_t fence_frame[RING_CHUNKS]; /* last draw frame when the worker leaves a chunk */
-#endif
 } gl_ring;
 
 typedef struct gl_raster {
@@ -378,9 +375,7 @@ typedef struct gl_state {
     int sampler_count, sampler_cap;
     gl_buf *copies;               /* buffers holding more than one version */
     struct { GLuint color; GLenum ctarget; uint32_t face, level; GLuint depth_rb; GLsizei samples; GLuint fbo;
-#ifndef HOMM5_LEGACY_UI
         h5q_validation *validation;
-#endif
     } fbos[64];
     h5r_fb_tex_ms_fn fb_tex_ms;   /* the swap chain's multisampling (GL_EXT_multisampled_render_to_texture) */
     h5r_rb_ms_fn rb_ms;
@@ -732,16 +727,13 @@ static void held_fence_flush(void)
         gl_ring *r = held_leave[i].ring;
         uint32_t chunk = held_leave[i].chunk;
         if (!r || chunk >= r->chunks) continue;
-#ifndef HOMM5_LEGACY_UI
         if (h5q_active) { r->fence_frame[chunk] = G.frame; continue; }
-#endif
         if (r->fence[chunk]) glDeleteSync(r->fence[chunk]);
         r->fence[chunk] = AUDIT_GL_RESULT(GLsync, fence, "glFenceSync", 0, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
     }
     held_leave_n = 0;
 }
 
-#ifndef HOMM5_LEGACY_UI
 static void ring_worker_reuse(gl_ring *r, uint32_t next)
 {
     uint64_t serial = r->fence_frame[next];
@@ -754,7 +746,6 @@ static void ring_worker_reuse(gl_ring *r, uint32_t next)
         AUDIT_GL(finish, "glFinish (ring reuse)", 0, glFinish());
     r->fence_frame[next] = 0;
 }
-#endif
 
 /* Leaving a chunk records what was drawn from it; entering waits for completion.
  * Returns 0 when the chunk cannot be left safely (the caller skips the upload). */
@@ -764,19 +755,15 @@ static int ring_next_chunk(gl_ring *r)
     int deferred = ring_leave_held(r, chunk, next);
     if (deferred < 0) return 0;
     if (!deferred) {
-#ifndef HOMM5_LEGACY_UI
         if (h5q_active) r->fence_frame[chunk] = G.frame;
         else
-#endif
         {
             if (r->fence[chunk]) glDeleteSync(r->fence[chunk]);
             r->fence[chunk] = AUDIT_GL_RESULT(GLsync, fence, "glFenceSync", 0, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
         }
     }
-#ifndef HOMM5_LEGACY_UI
     if (h5q_active) ring_worker_reuse(r, next);
     else
-#endif
     if (r->fence[next]) {
         GLenum res = AUDIT_GL_RESULT(GLenum, wait, "glClientWaitSync", 0, glClientWaitSync(r->fence[next], GL_SYNC_FLUSH_COMMANDS_BIT, 0));
         if (res == GL_TIMEOUT_EXPIRED) {
@@ -892,7 +879,8 @@ static int gl_init(h5r_device *d)
     (void)d;
     memset(&G, 0, sizeof G);
     G.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (G.display == EGL_NO_DISPLAY || !eglInitialize(G.display, NULL, NULL)) {
+    EGLBoolean initialized = G.display != EGL_NO_DISPLAY && eglInitialize(G.display, NULL, NULL);
+    if (!initialized) {
         LOGGL("eglInitialize failed");
         h5r_start_error("eglInitialize: EGL error %04X", (unsigned)eglGetError());
         return 0;
@@ -933,8 +921,9 @@ static int gl_init(h5r_device *d)
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     const char *version = (const char *)glGetString(GL_VERSION);
     LOGGL("%s / %s / %s", vendor, renderer, version);
-#ifndef HOMM5_LEGACY_UI
     h5pc_init();
+#ifndef HOMM5_LEGACY_UI
+    /* Driver experiment remains ToE-only. */
     /* Opt-in only: 3x interleaved repeats on Mali-G51 r18 (relay gen36 o2) measured the
        legacy path 1.5-7.5% faster, so the compact path needs userdata/gles-stream-fast. */
     G.stream_fast = 0;
@@ -992,10 +981,8 @@ static int gl_init(h5r_device *d)
     }
 #endif
     LOGGL("texture uploads: %s", h5r_upload_coalescing ? "coalesced (inline Mali)" : "immediate");
-#ifndef HOMM5_LEGACY_UI
     if (h5q_active)
         for (unsigned k = 0; k < H5Q_POOL_COUNT; ++k) h5q_pool_refill(k);
-#endif
     G.has_aniso = has_ext("GL_EXT_texture_filter_anisotropic");
     G.max_aniso = 1;
     if (G.has_aniso) glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &G.max_aniso);
@@ -1069,18 +1056,16 @@ static void gl_shutdown(h5r_device *d)
     h5r_discard_uploads();
     h5r_upload_coalescing = 0;
     if (G.display == EGL_NO_DISPLAY) return;
-#ifndef HOMM5_LEGACY_UI
     h5q_async_cleanup();
     for (int i = 0; i < G.fbo_count; ++i) h5q_validation_release(G.fbos[i].validation);
-#endif
     eglMakeCurrent(G.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     if (G.surface != EGL_NO_SURFACE) eglDestroySurface(G.display, G.surface);
     if (G.pbuffer != EGL_NO_SURFACE) eglDestroySurface(G.display, G.pbuffer);
     if (G.context != EGL_NO_CONTEXT) eglDestroyContext(G.display, G.context);
     if (G.window) ANativeWindow_release(G.window);
     h5q_stop();
-#ifndef HOMM5_LEGACY_UI
     h5pc_report();
+    if (void_verbose) h5gl_timing_summary();
     for (unsigned b = 0; b < 256; ++b) {
         gl_stage *s = G.stages[b];
         while (s) {
@@ -1090,7 +1075,6 @@ static void gl_shutdown(h5r_device *d)
             s = next;
         }
     }
-#endif
     free(G.samplers);
     h5r_gles_compact_pool = 0;
     h5r_gles_adreno = 0;
@@ -1179,9 +1163,8 @@ static int gl_image_create(h5r_device *d, h5r_image *img)
     own_thread();
     gl_tex *t = (gl_tex *)calloc(1, sizeof *t);
     if (!t) return 0;
-#ifndef HOMM5_LEGACY_UI
-    if (h5q_active) t->validation = h5q_validation_new();
-#endif
+    /* Target creation controls scene/UI fallback: report storage errors before success. */
+    if (h5q_active && !img->render_target && !img->depth_stencil) t->validation = h5q_validation_new();
     gl_format(img->gpu, &t->internal, &t->format, &t->type, &t->compressed);
     t->width = img->width; t->height = img->height; t->levels = img->levels;
     t->depth = img->depth_stencil;
@@ -1191,11 +1174,13 @@ static int gl_image_create(h5r_device *d, h5r_image *img)
         glBindRenderbuffer(GL_RENDERBUFFER, t->rb);
         if (t->samples) AUDIT_GL(renderbuffer, "glRenderbufferStorageMultisampleEXT", img->bytes * (uint64_t)t->samples, h5q_rb_ms(G.rb_ms, GL_RENDERBUFFER, t->samples, t->internal, (GLsizei)img->width, (GLsizei)img->height));
         else AUDIT_GL(renderbuffer, "glRenderbufferStorage", img->bytes, glRenderbufferStorage(GL_RENDERBUFFER, t->internal, (GLsizei)img->width, (GLsizei)img->height));
-#ifndef HOMM5_LEGACY_UI
-        if (t->validation) h5q_validate(t->validation, 0, "depth surface create");
-        else
-#endif
-        gl_check("depth surface");
+        GLenum e = glGetError();
+        if (e) {
+            LOGGL("depth surface %ux%u: GL error %04X", img->width, img->height, e);
+            AUDIT_GL(delete_renderbuffers, "glDeleteRenderbuffers", 1, glDeleteRenderbuffers(1, &t->rb));
+            free(t);
+            return 0;
+        }
         img->backend = t;
         t->counted = img->bytes * (t->samples ? (uint64_t)t->samples : 1u);
         ++h5r_mem.images; h5r_mem.image_bytes += t->counted;
@@ -1214,21 +1199,18 @@ static int gl_image_create(h5r_device *d, h5r_image *img)
     glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_A, gl_swizzle(img->swizzle[3]));
     glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, levels - 1);
     GLenum e;
-#ifndef HOMM5_LEGACY_UI
     if (t->validation) {
         char label[96];
         snprintf(label, sizeof label, "texture %ux%u levels %u %s", img->width, img->height, img->levels, h5r_gpu_name(img->gpu));
         h5q_validate(t->validation, 0, label);
         e = GL_NO_ERROR;
     } else
-#endif
     e = glGetError();
     if (e) {
         LOGGL("texture %ux%u levels %u %s: GL error %04X", img->width, img->height, img->levels, h5r_gpu_name(img->gpu), e);
+        bind_unit_texture(31, t->target, 0);
         AUDIT_GL(delete_textures, "glDeleteTextures", 1, glDeleteTextures(1, &t->name));
-#ifndef HOMM5_LEGACY_UI
         h5q_validation_release(t->validation);
-#endif
         free(t);
         return 0;
     }
@@ -1244,9 +1226,7 @@ static void forget_texture(GLuint name, GLuint rb)
         if ((name && G.fbos[i].color == name) || (rb && G.fbos[i].depth_rb == rb)) {
             if (G.cur_fbo == G.fbos[i].fbo) { AUDIT_GL(framebuffer, "glBindFramebuffer", 0, glBindFramebuffer(GL_FRAMEBUFFER, 0)); G.cur_fbo = (GLuint)-1; }
             AUDIT_GL(delete_framebuffers, "glDeleteFramebuffers", 1, glDeleteFramebuffers(1, &G.fbos[i].fbo));
-#ifndef HOMM5_LEGACY_UI
             h5q_validation_release(G.fbos[i].validation);
-#endif
             G.fbos[i] = G.fbos[--G.fbo_count];
             --i;
         }
@@ -1264,9 +1244,7 @@ static void gl_image_destroy(h5r_device *d, h5r_image *img)
     if (t->name) AUDIT_GL(delete_textures, "glDeleteTextures", 1, glDeleteTextures(1, &t->name));
     if (t->rb) AUDIT_GL(delete_renderbuffers, "glDeleteRenderbuffers", 1, glDeleteRenderbuffers(1, &t->rb));
     --h5r_mem.images; h5r_mem.image_bytes -= t->counted;
-#ifndef HOMM5_LEGACY_UI
     h5q_validation_release(t->validation);
-#endif
     free(t);
     img->backend = NULL;
 }
@@ -1287,9 +1265,7 @@ static void gl_image_upload(h5r_device *d, h5r_image *img, uint32_t face, uint32
     (void)d; (void)slice;
     gl_tex *t = (gl_tex *)img->backend;
     if (!t || !t->name) return;
-#ifndef HOMM5_LEGACY_UI
     if (h5q_validation_failed(t->validation)) return;
-#endif
     own_thread();
     if (gl_upload_can_orphan(img, t, level, x, y, w, h, depth)) {
         h5r_image next = *img;
@@ -1389,9 +1365,7 @@ static GLuint fbo_for(GLuint color, GLenum ctarget, uint32_t face, uint32_t leve
     if (G.fbo_count == 64) {
         if (G.cur_fbo == G.fbos[0].fbo) { AUDIT_GL(framebuffer, "glBindFramebuffer", 0, glBindFramebuffer(GL_FRAMEBUFFER, 0)); G.cur_fbo = (GLuint)-1; }
         AUDIT_GL(delete_framebuffers, "glDeleteFramebuffers", 1, glDeleteFramebuffers(1, &G.fbos[0].fbo));
-#ifndef HOMM5_LEGACY_UI
         h5q_validation_release(G.fbos[0].validation);
-#endif
         G.fbos[0] = G.fbos[--G.fbo_count];
     }
     GLuint fbo;
@@ -1413,13 +1387,11 @@ static GLuint fbo_for(GLuint color, GLenum ctarget, uint32_t face, uint32_t leve
     GLenum draw = color ? GL_COLOR_ATTACHMENT0 : GL_NONE;
     glDrawBuffers(1, &draw);
     GLenum status;
-#ifndef HOMM5_LEGACY_UI
     G.fbos[G.fbo_count].validation = h5q_active ? h5q_validation_new() : NULL;
     if (G.fbos[G.fbo_count].validation) {
         h5q_validate(G.fbos[G.fbo_count].validation, 1, "framebuffer create");
         status = GL_FRAMEBUFFER_COMPLETE;
     } else
-#endif
     status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (status != GL_FRAMEBUFFER_COMPLETE) LOGGL("framebuffer incomplete %04X (color %u face %u depth %u)", status, color, face, depth_rb);
     G.fbos[G.fbo_count].color = color; G.fbos[G.fbo_count].ctarget = ctarget; G.fbos[G.fbo_count].face = face;
@@ -1483,13 +1455,11 @@ static void bind_targets(h5r_device *d, h5r_target c[4], h5r_target *z)
 /* ------------------------------------------------------------- frame fences */
 static void frames_poll(void)
 {
-#ifndef HOMM5_LEGACY_UI
     if (h5q_active) {
         uint64_t completed = atomic_load_explicit(&h5q_completed, memory_order_acquire);
         if (completed > G.completed) G.completed = completed;
         return;
     }
-#endif
     for (int i = 0; i < 8; ++i) {
         if (!G.frame_fence[i]) continue;
         GLenum r = AUDIT_GL_RESULT(GLenum, wait, "glClientWaitSync", 0, glClientWaitSync(G.frame_fence[i], 0, 0));
@@ -1505,7 +1475,6 @@ static void frames_wait(uint64_t serial)
 {
     frames_poll();
     if (serial <= G.completed) return;
-#ifndef HOMM5_LEGACY_UI
     if (h5q_active) {
         /* Fence all queued work, including a current, not-yet-closed frame.
          * CPU writes to persistent storage must still wait for GPU completion. */
@@ -1513,7 +1482,6 @@ static void frames_wait(uint64_t serial)
         G.completed = G.frame++;
         return;
     }
-#endif
     if (serial >= G.frame) {
         GLsync s = AUDIT_GL_RESULT(GLsync, fence, "glFenceSync", 0, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
         void_blocking_begin();
@@ -1537,9 +1505,7 @@ static void frames_wait(uint64_t serial)
 
 static void frames_close(void)
 {
-#ifndef HOMM5_LEGACY_UI
     if (h5q_active) { frames_poll(); h5q_frame_close(G.frame++, 0); return; }
-#endif
     frames_poll();
     int slot = -1;
     uint64_t oldest = UINT64_MAX;
@@ -1683,11 +1649,9 @@ static void *gl_buffer_create(h5r_device *d, h5r_buffer *b)
     AUDIT_GL(gen_buffers, "glGenBuffers", 1, glGenBuffers(1, &g->name));
     AUDIT_GL(bind_buffer, "glBindBuffer", 0, glBindBuffer(GL_COPY_WRITE_BUFFER, g->name));
     AUDIT_GL(buffer, "glBufferData", b->size, glBufferData(GL_COPY_WRITE_BUFFER, b->size, NULL, g->dynamic ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW));
-#ifndef HOMM5_LEGACY_UI
     if (h5q_active) g->validation = h5q_validation_new();
     if (g->validation) h5q_validate(g->validation, 0, "buffer create");
     else
-#endif
     gl_check("buffer create");
     ++h5r_mem.versions; h5r_mem.version_bytes += g->size;
     return g;
@@ -1712,9 +1676,7 @@ static void gl_buffer_write(h5r_device *d, h5r_buffer *b, uint32_t offset, uint3
 {
     (void)d;
     gl_buf *g = (gl_buf *)b->backend;
-#ifndef HOMM5_LEGACY_UI
     if (g && h5q_validation_failed(g->validation)) return;
-#endif
     if (!g) return;
     own_thread();
     if (ib_ring_write(g, offset, size, data, mode)) return;
@@ -1781,9 +1743,7 @@ static void gl_buffer_destroy(h5r_device *d, h5r_buffer *b)
         for (gl_buf **link = &G.copies; *link; link = &(*link)->next_copies)
             if (*link == g) { *link = g->next_copies; break; }
     --h5r_mem.buffers; h5r_mem.versions -= (uint32_t)n; h5r_mem.version_bytes -= (uint64_t)n * g->size;
-#ifndef HOMM5_LEGACY_UI
     h5q_validation_release(g->validation);
-#endif
     free(g);
     b->backend = NULL;
 }
@@ -1799,6 +1759,17 @@ static const char *program_source(GLenum type, const char *src)
     return src;
 }
 
+/* Only the verbose path queues this payload. The key/frame travel with the call;
+ * the worker clocks the raw driver call, excluding ring backlog and reply waits. */
+static void h5gl_timing_dispatch(GLuint object, GLenum stage, int link)
+{
+    h5gl_timing_args args = {object, stage, link, h5gl_timing_key};
+    if (!h5q_active) { h5gl_timing_run(&args); return; }
+    h5gl_timing_args *queued = h5q_begin(h5gl_timing_run, sizeof *queued);
+    *queued = args;
+    h5q_end(queued, 1);
+}
+
 static GLuint compile(GLenum type, const char *src)
 {
     src = program_source(type, src);
@@ -1806,7 +1777,8 @@ static GLuint compile(GLenum type, const char *src)
     GLuint sh = glCreateShader(type);
     glShaderSource(sh, 1, &src, NULL);
     void_blocking_begin();
-    glCompileShader(sh);
+    if (void_verbose) h5gl_timing_dispatch(sh, type, 0);
+    else glCompileShader(sh);
     GLint ok = 0;
     glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
     void_blocking_end();
@@ -1829,11 +1801,7 @@ static gl_stage *stage_get(int pixel, const h5r_lib_shader *lib, uint64_t varian
     for (gl_stage *s = G.stages[bucket]; s; s = s->next) {
         if (s->pixel != pixel || s->lib != lib || s->variant != variant) continue;
         if (!lib && memcmp(s->ff, ff, ff_size)) continue;
-#ifndef HOMM5_LEGACY_UI
         return s->compile_failed ? NULL : s;
-#else
-        return s->name ? s : NULL;
-#endif
     }
     static char defines[8192];
     const char *body;
@@ -1851,34 +1819,20 @@ static gl_stage *stage_get(int pixel, const h5r_lib_shader *lib, uint64_t varian
         }
     }
     char *src = h5r_gles_program_text(body, defines);
-#ifndef HOMM5_LEGACY_UI
     if (!src) return NULL;
     const char *final = program_source(pixel ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER, src);
     if (final != src) { free(src); src = strdup(final); }
     if (!src) return NULL;
-#endif
     if (h5r_trace_frame) LOGGL("%s %s source:\n%s", lib ? lib->name : "fixed-function", pixel ? "pixel" : "vertex", src);
-#ifdef HOMM5_LEGACY_UI
-    GLuint name = compile(pixel ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER, src);
-    free(src);
-#endif
     gl_stage *s = (gl_stage *)calloc(1, sizeof *s);
-#ifndef HOMM5_LEGACY_UI
     if (!s) { free(src); return NULL; }
     s->source = src;
-#else
-    s->name = name;
-#endif
     s->pixel = pixel; s->lib = lib; s->variant = variant;
     if (!lib) memcpy(s->ff, ff, ff_size);
     s->uid = ++G.next_uid;
     s->next = G.stages[bucket];
     G.stages[bucket] = s;
-#ifndef HOMM5_LEGACY_UI
     return s;
-#else
-    return name ? s : NULL;
-#endif
 }
 
 static gl_program *program_get(h5r_device *d, const h5r_draw *draw)
@@ -1898,23 +1852,21 @@ static gl_program *program_get(h5r_device *d, const h5r_draw *draw)
     if (!p) return NULL;
     p->vs_uid = vs->uid; p->ps_uid = ps->uid;
     GLuint prog;
-#ifndef HOMM5_LEGACY_UI
     h5pc_hash key = h5pc_key(vs->source, ps->source);
+    if (void_verbose) h5gl_timing_context(key.a, key.b, G.frame);
     prog = h5pc_load(key);
     if (!prog) {
         if (!vs->name) vs->name = compile(GL_VERTEX_SHADER, vs->source);
         if (!ps->name) ps->name = compile(GL_FRAGMENT_SHADER, ps->source);
         vs->compile_failed = !vs->name; ps->compile_failed = !ps->name;
         if (!vs->name || !ps->name) { free(p); return NULL; }
-#endif
     prog = glCreateProgram();
-#ifndef HOMM5_LEGACY_UI
     if (h5pc.enabled) glProgramParameteri(prog, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
-#endif
     glAttachShader(prog, vs->name);
     glAttachShader(prog, ps->name);
     void_blocking_begin();
-    glLinkProgram(prog);
+    if (void_verbose) h5gl_timing_dispatch(prog, 0, 1);
+    else glLinkProgram(prog);
     GLint ok = 0;
     glGetProgramiv(prog, GL_LINK_STATUS, &ok);
     void_blocking_end();
@@ -1925,10 +1877,8 @@ static gl_program *program_get(h5r_device *d, const h5r_draw *draw)
         glDeleteProgram(prog);
         prog = 0;
     }
-#ifndef HOMM5_LEGACY_UI
     if (prog) h5pc_store(key, prog);
     }
-#endif
     p->name = prog;
     p->next = G.programs[slot];
     G.programs[slot] = p;
@@ -2076,9 +2026,7 @@ static void bind_textures(h5r_device *d, const h5r_draw *draw, const h5r_target 
         GLuint unit = 4 + i;
         h5r_image *img = h5r_stage_image(d, stage);
         gl_tex *g = img ? (gl_tex *)img->backend : NULL;
-#ifndef HOMM5_LEGACY_UI
         if (g && h5q_validation_failed(g->validation)) g = NULL;
-#endif
         uint32_t want_kind;
         if (pixel && draw->ps) want_kind = (draw->ps->sampler_types >> (2 * i)) & 3u;
         else if (!pixel && draw->vs) want_kind = (draw->vs->sampler_types >> (2 * (i - 16))) & 3u;
@@ -2487,22 +2435,20 @@ static int gl_image_read(h5r_device *d, h5r_image *img, uint32_t face, uint32_t 
 /* ------------------------------------------------------------- present */
 static GLuint link_program(const char *vs_src, const char *fs_src)
 {
-#ifndef HOMM5_LEGACY_UI
     vs_src = program_source(GL_VERTEX_SHADER, vs_src);
     fs_src = program_source(GL_FRAGMENT_SHADER, fs_src);
     h5pc_hash key = h5pc_key(vs_src, fs_src);
+    if (void_verbose) h5gl_timing_context(key.a, key.b, G.frame);
     GLuint cached = h5pc_load(key);
     if (cached) return cached;
-#endif
     GLuint vs = compile(GL_VERTEX_SHADER, vs_src), fs = compile(GL_FRAGMENT_SHADER, fs_src);
     GLuint prog = vs && fs ? glCreateProgram() : 0;
     if (prog) {
-#ifndef HOMM5_LEGACY_UI
         if (h5pc.enabled) glProgramParameteri(prog, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
-#endif
         glAttachShader(prog, vs);
         glAttachShader(prog, fs);
-        glLinkProgram(prog);
+        if (void_verbose) h5gl_timing_dispatch(prog, 0, 1);
+        else glLinkProgram(prog);
         GLint ok = 0;
         glGetProgramiv(prog, GL_LINK_STATUS, &ok);
         if (!ok) {
@@ -2515,9 +2461,7 @@ static GLuint link_program(const char *vs_src, const char *fs_src)
     }
     if (vs) glDeleteShader(vs);
     if (fs) glDeleteShader(fs);
-#ifndef HOMM5_LEGACY_UI
     if (prog) h5pc_store(key, prog);
-#endif
     return prog;
 }
 
@@ -2670,12 +2614,10 @@ static void gl_present(h5r_device *d)
 {
     own_thread();
     h5r_flush_uploads();
-#ifndef HOMM5_LEGACY_UI
     /* Cache bookkeeping stays on the renderer producer; GL calls use h5q. */
     static time_t cache_report_at;
     time_t cache_now = time(NULL);
     if (cache_now - cache_report_at >= 5) { h5pc_report(); cache_report_at = cache_now; }
-#endif
     /* Present N waits for swap N-1 before this frame's fence replies, so the
      * swap stall is not buried in those replies and swap N stays in flight. */
     if (h5q_active) h5q_retire_open_swap();
@@ -2755,9 +2697,7 @@ static void *gl_query_create(h5r_device *d, uint32_t type)
     own_thread();
     gl_query *q = (gl_query *)calloc(1, sizeof *q);
     q->type = type;
-#ifndef HOMM5_LEGACY_UI
     if (h5q_active && type == 8) q->event = h5q_event_new();
-#endif
     if (type == 9) glGenQueries(1, &q->name);
     return q;
 }
@@ -2769,7 +2709,6 @@ static void gl_query_issue(h5r_device *d, h5r_query *hq, uint32_t flags)
     own_thread();
     if (q->type == 8) {
         if (flags & 1u) {
-#ifndef HOMM5_LEGACY_UI
             if (q->event) {
                 h5q_event_issue(q->event);
                 ++d->query_event_flushes;
@@ -2777,7 +2716,6 @@ static void gl_query_issue(h5r_device *d, h5r_query *hq, uint32_t flags)
                 q->ended = 1;
                 return;
             }
-#endif
             if (q->fence) glDeleteSync(q->fence);
             q->fence = AUDIT_GL_RESULT(GLsync, fence, "glFenceSync", 0, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
             AUDIT_GL(flush, "glFlush", 0, glFlush());
@@ -2807,13 +2745,11 @@ static int gl_query_result(h5r_device *d, h5r_query *hq, uint32_t *value)
     if (!q || !q->ended) { *value = q && q->type == 8 ? 1u : d->st.viewport[2] * d->st.viewport[3]; return 1; }
     own_thread();
     if (q->type == 8) {
-#ifndef HOMM5_LEGACY_UI
         if (q->event) {
             if (!h5q_event_ready(q->event)) return 0;
             *value = 1;
             return 1;
         }
-#endif
         if (q->fence) {
             /* The fence was submitted at Issue(END). */
             GLenum r = AUDIT_GL_RESULT(GLenum, wait, "glClientWaitSync", 0, glClientWaitSync(q->fence, 0, 0));
@@ -2849,9 +2785,7 @@ static void gl_query_destroy(h5r_device *d, h5r_query *hq)
     if (q->active) AUDIT_GL(query_end, "glEndQuery", 0, glEndQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE));
     if (q->name) glDeleteQueries(1, &q->name);
     if (q->fence) glDeleteSync(q->fence);
-#ifndef HOMM5_LEGACY_UI
     h5q_event_destroy(q->event);
-#endif
     free(q);
     hq->backend = NULL;
 }

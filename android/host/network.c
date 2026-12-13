@@ -344,7 +344,10 @@ void void_lan_vpn_peers(const char *list)
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        if (pthread_create(&thread, &attr, vpn_resolver, NULL)) void_log("[network] VPN peer resolver failed to start");
+        void_native_worker_affinity_begin();
+        int create_result = pthread_create(&thread, &attr, vpn_resolver, NULL);
+        void_native_worker_affinity_end();
+        if (create_result) void_log("[network] VPN peer resolver failed to start");
         pthread_attr_destroy(&attr);
     }
 }

@@ -1,14 +1,33 @@
 """Run native UI scaling against the original viewport and relayout ABI."""
 from pathlib import Path
 import unittest
-from test_static_tls import compile_probe
+from test_static_tls import compile_probe as native_compile_probe
+from test_d3d_lifecycle import function
+
+def portable_scale(source):
+    """Keep the production logic while spelling POSIX I/O and GNU types for MSVC."""
+    # Renderer CPU atlas access has its own real-alpha fixtures in test_scale_text_fit.
+    source = source.replace('#include "../render/h5r_internal.h"\n', '')
+    marker = 'static int scale_font_image('
+    if marker in source:
+        source = source.replace(function(source, marker),
+            'static int scale_font_image(uint32_t texture, scale_alpha_image *image)'
+            '{ (void)texture; (void)image; return 0; }')
+    source = source.replace("#include <unistd.h>", "#include <io.h>\n#define unlink _unlink\n#define access _access\n#define F_OK 0")
+    declaration = "struct { uint32_t type; int requested, percent; float base_w, base_h; }"
+    source = source.replace("static " + declaration + " fit_memory[16];", "typedef " + declaration + " fit_memory_entry;\nstatic fit_memory_entry fit_memory[16];")
+    return source.replace("__typeof__(fit_memory) data;", "fit_memory_entry data[16];").replace("__typeof__(fit_memory[0])", "fit_memory_entry")
+
+def compile_probe(name, harness, headers):
+    native_compile_probe(name, portable_scale(harness), {key: portable_scale(value) for key, value in headers.items()})
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
 LOADING_PROBE = r'''
     {
-    /* The first pump after screen installation must use the native canvas.
-       Adaptive fitting a loading image later does not meet this contract. */
+    /* The first loading pump fits the 1010 px text width and reserves 313 px of text
+       plus 240 px of artwork: floor(min(1366/1010, 768/553) * 100) = 135%. */
     backbuffer_w=1920;backbuffer_h=1080;dimensions(1920,1080,1366,768);
     MEM32(0x22000)=0x00E1DA84u;void_touch_set_scale(2.f);pump();
     near(MEMF(0xF74BE0),683);near(MEMF(0xF74BE4),384);
@@ -16,8 +35,8 @@ LOADING_PROBE = r'''
     int before=relayouts,abort_count=aborts;
     unsigned battle_frames=native_combat_frames;
     MEM32(0x22000)=0x00E34674u;gesture_active=1;pump();
-    near(MEMF(0xF74BE0),1366);near(MEMF(0xF74BE4),768);
-    assert(scale_percent==200&&fit.requested==100&&fit.percent==100);
+    near(MEMF(0xF74BE0),1366/1.35f);near(MEMF(0xF74BE4),768/1.35f);
+    assert(scale_percent==200&&fit.requested==135&&fit.percent==135);
     /* The loading root is laid out by void_touch_loading_frame, not the global relayout. */
     assert(relayouts==before&&aborts==abort_count+1&&!gesture_active);
     assert(native_combat_frames==battle_frames);
@@ -25,19 +44,19 @@ LOADING_PROBE = r'''
     for(unsigned idle=0;idle<12;++idle)pump();
     assert(relayouts==before&&aborts==abort_count&&scale_percent==200);
     dimensions(1920,1080,777,666);pump();
-    near(MEMF(0xF74BE0),1366);near(MEMF(0xF74BE4),768);
-    assert(relayouts==before&&fit.requested==100&&scale_percent==200);
+    near(MEMF(0xF74BE0),1366/1.35f);near(MEMF(0xF74BE4),768/1.35f);
+    assert(relayouts==before&&fit.requested==135&&scale_percent==200);
     before=relayouts;backbuffer_w=1280;backbuffer_h=800;pump();
     assert(relayouts==before); /* Wait for the original UI physical resize. */
     dimensions(1280,800,777,666);pump();
-    near(MEMF(0xF74BE0),1229);near(MEMF(0xF74BE4),768);
-    assert(relayouts==before&&fit.requested==100&&scale_percent==200);
+    near(MEMF(0xF74BE0),1229/1.21f);near(MEMF(0xF74BE4),768/1.21f);
+    assert(relayouts==before&&fit.requested==121&&scale_percent==200);
     /* Reuse the same address for ordinary UI: the saved request returns. */
     MEM32(0x22000)=0x00E1DA84u;pump();
     near(MEMF(0xF74BE0),614.5f);near(MEMF(0xF74BE4),384);
     assert(scale_percent==200&&fit.requested==200&&fit.percent==200);
     assert(native_combat_frames>battle_frames);
-    puts("PASS LoadingScreen first pump100 from UI200, no adaptive fallback, preserved choice, resize/idempotence and ordinary UI200 restore");
+    puts("PASS LoadingScreen first pump135/121 from UI200, bounded text/art fit, preserved choice, resize/idempotence and ordinary UI200 restore");
     }
 '''
 
@@ -47,6 +66,10 @@ CINEMATIC_PROBE = r'''
     const float user_scales[]={.5f,1.25f,2.f};
     for(unsigned kind=0;kind<4;++kind)for(unsigned choice=0;choice<3;++choice){
         float scale=user_scales[choice];int requested=(int)lroundf(scale*100);
+        /* Independent reference limits: text width at 1920x1080 allows 135%,
+           the 1280x800 canvas allows 121%; requests below 100 use native 100. */
+        int percent=kind==3?(requested<100?100:requested>135?135:requested):100;
+        int resized_percent=kind==3?(requested<100?100:requested>121?121:requested):100;
         backbuffer_w=1920;backbuffer_h=1080;dimensions(1920,1080,1366,768);
         MEM32(0x22000)=0x00E1DA84u;void_touch_set_scale(scale);pump();
         near(MEMF(0xF74BE0),1366.0f/scale);near(MEMF(0xF74BE4),768.0f/scale);
@@ -54,28 +77,30 @@ CINEMATIC_PROBE = r'''
         unsigned battle_frames=native_combat_frames;int before=relayouts;
         /* The same screen allocation may be reused for a cinematic. */
         MEM32(0x22000)=cinematic_types[kind];gesture_active=1;pump();
-        near(MEMF(0xF74BE0),1366);near(MEMF(0xF74BE4),768);
+        near(MEMF(0xF74BE0),136600.0f/percent);near(MEMF(0xF74BE4),76800.0f/percent);
         /* Loading skips the global walk; cutscene, dialog and video still relayout once. */
         int relayout=cinematic_types[kind]==0x00E34674u?0:1;
-        assert(scale_percent==requested&&relayouts==before+relayout&&!gesture_active);
+        assert(scale_percent==requested&&relayouts==before+relayout);
+        assert(gesture_active==(kind==3&&percent==requested)); /* No abort when the canvas already fits. */
+        gesture_active=0;
         assert(native_combat_frames==battle_frames);
         before=relayouts;int abort_count=aborts;
         for(unsigned idle=0;idle<12;++idle)pump();
         assert(relayouts==before&&aborts==abort_count&&scale_percent==requested);
         /* Native relayout can reset the canvas while the cinematic is active. */
         dimensions(1920,1080,777,666);pump();
-        near(MEMF(0xF74BE0),1366);near(MEMF(0xF74BE4),768);
+        near(MEMF(0xF74BE0),136600.0f/percent);near(MEMF(0xF74BE4),76800.0f/percent);
         assert(relayouts==before+relayout&&scale_percent==requested);
         before=relayouts;backbuffer_w=1280;backbuffer_h=800;pump();
         assert(relayouts==before); /* D3D/UI physical-size race: no premature write. */
         dimensions(1280,800,777,666);pump();
-        near(MEMF(0xF74BE0),1229);near(MEMF(0xF74BE4),768);
+        near(MEMF(0xF74BE0),122900.0f/resized_percent);near(MEMF(0xF74BE4),76800.0f/resized_percent);
         assert(relayouts==before+relayout&&scale_percent==requested);
         MEM32(0x22000)=0x00E1DA84u;pump();
         near(MEMF(0xF74BE0),1229.0f/scale);near(MEMF(0xF74BE4),768.0f/scale);
         assert(scale_percent==requested&&native_combat_frames>battle_frames);
     }
-    puts("PASS native canvas100 at UI50/125/200 for cutscene/dialog/video/loading, stored choice and battle restore, pointer reuse, idempotence, native reset and resize race");
+    puts("PASS cinematic canvas100 and loading text/art fit at UI50/125/200, stored choice and battle restore, pointer reuse, idempotence, native reset and resize race");
     }
 '''
 CINEMATIC_PROBE = LOADING_PROBE + CINEMATIC_PROBE
@@ -86,6 +111,8 @@ HARNESS = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+/* No persistence across probes and no writes to real user data. */
+static const char *void_data_dir(void){return "missing-test-userdata";}
 static unsigned char memory[0x1100000];
 #define MEM32(a) (*(uint32_t *)(memory+(uint32_t)(a)))
 #define MEMF(a) (*(float *)(memory+(uint32_t)(a)))
@@ -99,7 +126,15 @@ static void pthread_mutex_unlock(pthread_mutex_t *m) {(void)m;assert(locked);loc
 enum { TOUCH_ABORT=10 };
 typedef struct {int kind;float x,y,dx,dy,scale;} void_touch_event;
 typedef void (*void_fn)(void);
-#define VLOG(...) ((void)0)
+static float old_w,old_h;
+/* A pump can now settle several fits using retained layers without calling native relayout.
+   Observe each completed canvas write so the next abort still checks the preceding canvas. */
+static void fixture_log(const char *format,...){
+    if(strstr(format,"ui-scale=")||strstr(format,"ui-modal screen=")){
+        old_w=MEMF(0xF74BE0);old_h=MEMF(0xF74BE4);
+    }
+}
+#define VLOG(...) fixture_log(__VA_ARGS__)
 static int mapped=1, writable=1, dispatch=1, has_screen=1;
 static unsigned native_combat_frames;
 static float last_combat_height,last_combat_hud,last_combat_top,last_combat_bottom;
@@ -171,7 +206,6 @@ static void native_children(uint32_t complete) {
     for(uint32_t i=MEM32(complete+0xA4);i<MEM32(complete+0xA8);i+=4)layout_through_override(MEM32(i),r);
 }
 static uint32_t module=0x400000;
-static float old_w,old_h;
 static int native_w=2399,native_h=1501;
 static int native_size(int*w,int*h){*w=native_w;*h=native_h;return 1;}
 static int (*void_android_display_size)(int*,int*);
@@ -245,7 +279,7 @@ static uint32_t void_call_guest_this(uint32_t va,uint32_t self,int n,const uint3
     assert(!n&&!args);
     if(va==0x488330) {
         uint32_t root=self-0xF8;
-        assert(root==(alternate_top?0x25000u-0xF8u:0x24000u-0xF8u)&&!gesture_active);
+        assert((root==0x25000u-0xF8u||root==0x24000u-0xF8u)&&!gesture_active);
         MEMF(root+0x64)=MEMF(root+0x68)=0;
         native_children(root);
         old_w=MEMF(0xF74BE0);old_h=MEMF(0xF74BE4);
@@ -388,9 +422,9 @@ int main(void) {
     MEM8(0x72000+0x70)=MEM8(0x73000+0x70)=1;
     MEM32(root+0xA4)=0x74000;MEM32(root+0xA8)=0x74000+4*5;
     /* A bottom-right button, a top-left logo, a bottom panel placed by absolute position,
-       a window its own code moves and a hidden dialog larger than the scaled screen. */
+       a window its own code moves and a hidden non-centred panel larger than the scaled screen. */
     static const float spec[5][7]={{100,50,2,2,-10,-20,1},{300,100,0,0,0,0,1},{200,150,0,0,2,600,1},
-                                   {80,40,0,0,0,0,1},{900,700,1,1,0,0,0}};
+                                   {80,40,0,0,0,0,1},{900,700,0,0,0,0,0}};
     for(int i=0;i<5;i++){
         uint32_t e=elements[i],q=0x63000+0x200*i;
         MEM32(0x74000+4*i)=e;MEM32(e)=0x71000;MEM32(e+0x140)=q;MEM32(e+0x28)=root;
@@ -436,12 +470,14 @@ int main(void) {
         scale_anchor(root,0,&measured);assert(measured.map_army==(unsigned)visible);
     }
     MEM32(sp+0x58)=MEM32(sp+0x5C)=0;
-    /* A dialog larger than the screen lowers its screen's scale until it fits. */
+    /* A centred dialog reserves 700 + 24 px for its title: floor(76800/724) = 106%. */
+    MEM32(0x63800+0x9C)=MEM32(0x63800+0x94)=1;
     MEM8(0x63000+0x200*4+0x70)=1;pump();
-    near(MEMF(0xF74BE0),1366/1.09);near(MEMF(0xF74BE4),768/1.09);
+    near(MEMF(0xF74BE0),1366/1.06);near(MEMF(0xF74BE4),768/1.06);
     assert(relayouts==relayouts_before+2&&viewport_calls==3);
-    AT(4,183,2);AT(0,7+1366/1.09-110,635);AT(2,9,537);
+    AT(4,201,12);AT(0,7+1366/1.06-110,655);AT(2,9,557);
     for(int i=0;i<5;i++)pump();assert(relayouts==relayouts_before+2&&viewport_calls==3);
+    MEM32(0x63800+0x9C)=MEM32(0x63800+0x94)=0;
     MEM8(0x63000+0x200*4+0x70)=0;pump(); /* Closed: the requested scale returns. */
     near(MEMF(0xF74BE0),683);near(MEMF(0xF74BE4),384);assert(relayouts==relayouts_before+3);
     AT(0,573,314);AT(2,2,216);
@@ -462,7 +498,7 @@ int main(void) {
     AT(0,1366-110,768-70);AT(1,0,0); /* At 100% every element is where the original puts it. */
     assert(MEM32(0xD0FC)==3&&MEM32(0xD100)==3); /* Resource layout was never mutated. */
     /* HoF JoinFleeBox keeps its own position when the larger canvas now fits it.
-       Both sides of the old 200 -> 165 -> 200 feedback must choose 165. */
+       Both sides of the fit must choose 157, including the 24 px title margin. */
     MEMF(root+0x64)=MEMF(root+0x68)=0;
     MEMF(0x720A4)=1024;MEMF(0x720A8)=768;
     for(int i=0;i<5;++i)MEM8(0x63000+0x200*i+0x70)=0;
@@ -472,12 +508,12 @@ int main(void) {
     MEMF(modal_placement+0x88)=MEMF(modal_placement+0x8C)=0;
     MEMF(modal_window+0x64)=168;MEMF(modal_window+0x68)=0;
     fit.screen=0x22000;MEM32(0x52000)=0x52010;
-    assert(scale_fits(root,0,862,384,1724,768,200)==165);
-    assert(scale_fits(root,0,172400.0f/165,76800.0f/165,1724,768,200)==165);
+    assert(scale_fits(root,0,862,384,1724,768,200)==157);
+    assert(scale_fits(root,0,172400.0f/157,76800.0f/157,1724,768,200)==157);
     MEM32(0x52000)=0x52000; /* Self-positioned non-modal dialogs must fit too. */
-    assert(scale_fits(root,0,172400.0f/165,76800.0f/165,1724,768,200)==165);
+    assert(scale_fits(root,0,172400.0f/157,76800.0f/157,1724,768,200)==157);
     MEM8(modal_placement+0x70)=0;
-    assert(scale_fits(root,0,172400.0f/165,76800.0f/165,1724,768,200)==200);
+    assert(scale_fits(root,0,172400.0f/157,76800.0f/157,1724,768,200)==165); /* Hidden centred pages reserve their native height. */
     /* The console owns its off-screen ShowConsole animation and must not drive fitting. */
     memcpy(GPTR(0x7E000),"Console",7);MEM32(modal_placement+0x58)=0x7E000;MEM32(modal_placement+0x5C)=0x7E007;
     MEM8(modal_placement+0x70)=1;MEMF(modal_window+0x68)=-400;
@@ -517,7 +553,7 @@ int main(void) {
     MEM8(MEM32(elements[1]+0x140)+0x70)=0;
     assert(scale_fits(root,0,832,384,1664,768,200)==200); /* no hidden dial reservation */
     MEM8(MEM32(elements[1]+0x140)+0x70)=1;MEM32(viewport.screen)=0;
-    assert(scale_fits(root,0,832,384,1664,768,200)==200); /* unrelated screens unchanged */
+    assert(scale_fits(root,0,832,384,1664,768,200)==164); /* Opposite anchored panels now reserve space on every screen. */
     }
     /* Battle projection is armed before any creature label exists, also at enlarged UI. */
     MEM32(0x22000)=0xE1DA84;
@@ -606,7 +642,7 @@ int main(void) {
     MEM32(map_window)=MEM32(pause_window)=0xAA00;MEM32(0xAA38)=0x48E850;
     for(int i=0;i<5;++i)MEM8(0x63000+0x200*i+0x70)=i==2;
     MEMF(0x63400+0xA8)=600;
-    MEM32(0x22000)=0xABCDEF;MEM32(0x23000)=0xABCDE0;
+    MEM32(0x22000)=0x00E230E4u;MEM32(0x23000)=0xABCDE0;
     void_touch_set_scale(2);pump();
     float map_width=MEMF(0xF74BE0),map_height=MEMF(0xF74BE4);
     assert(root_draw_entry&&map_height>=600&&map_height<768);
@@ -678,20 +714,38 @@ static int scale_fit_modal(scale_layer *layer,int requested,float w,float h){
     (void)layer;(void)requested;(void)w;(void)h;return 0;
 }
 '''
+# These isolated pump fixtures never install a native combat tree. Full HARNESS
+# runs the actual measurement and scale_anchor; reject an unexpected tree here.
+NATIVE_COMBAT_STUB = r'''
+static void scale_measure_native_combat(uint32_t screen,uint32_t root,float width,float height){
+    (void)screen;(void)root;(void)width;(void)height;assert(0);
+}
+'''
 LAYER_STUBS = r'''
-typedef struct {float width,height;uint32_t root;int requested,percent;struct{uint32_t window;} modal;} scale_layer;
+typedef struct {float width,height;uint32_t root,screen;unsigned drawn,draw_order,prepared_epoch,text_epoch;uint32_t fitted_modal;int ready,cap,requested,percent;struct{uint32_t window;} modal;} scale_layer;
 static scale_layer layers[1];
 static unsigned drawing_layer;
 static unsigned resource_check_pump;
+static unsigned layer_frame,layer_draw_order,canvas_epoch=1;
+static void scale_observe_canvas(uint32_t s,uint32_t r,uint32_t m,int p){(void)s;(void)r;(void)m;(void)p;}
+static uint32_t scale_modal_widget(uint32_t r){(void)r;return 0;}
+static int scale_layer_fitted(scale_layer *l,int p){(void)l;(void)p;return 1;}
+typedef struct { uint32_t type; int requested, percent; float base_w, base_h; } fit_memory_entry;
+static fit_memory_entry fit_memory[16];
+static void fit_memory_io(int save){(void)save;}
+static int scale_layer_live(const scale_layer *layer){(void)layer;return 0;}
+static void void_touch_adventure_frame(uint32_t s,float h,float t,float b){(void)s;(void)h;(void)t;(void)b;}
+
 typedef struct {unsigned value;} void_regs;
 static void void_regs_save(void_regs *r){(void)r;}
 static void void_regs_load(const void_regs *r){(void)r;}
 static void scale_resource_text(uint32_t window,unsigned depth,unsigned *remaining,int inside){
  (void)window;(void)depth;(void)remaining;(void)inside;
 }
-''' + LAYER_CALLBACK_STUBS
+''' + LAYER_CALLBACK_STUBS + NATIVE_COMBAT_STUB + '\n#define LOADING_TEXT_W 1010.0\n#define LOADING_TEXT_H 313.0\n#define LOADING_ART_MIN 240.0\n' + function((ROOT / 'android/host/touch_scale.c').read_text(encoding='utf-8'), 'static int loading_percent(')
 
 LEGACY_CINEMATIC_HARNESS = r'''
+#define HOMM5_LEGACY_UI 1
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -701,7 +755,8 @@ LEGACY_CINEMATIC_HARNESS = r'''
 static uint8_t memory[0x1200000];
 #define MEM32(a) (*(uint32_t *)(memory+(uint32_t)(a)))
 #define MEMF(a) (*(float *)(memory+(uint32_t)(a)))
-#define VLOG(...) ((void)0)
+static void fixture_log(const char *format,...){(void)format;}
+#define VLOG(...) fixture_log(__VA_ARGS__)
 typedef int pthread_mutex_t;
 static int locked;
 static void pthread_mutex_lock(pthread_mutex_t *p){(void)p;assert(!locked);locked=1;}
@@ -757,6 +812,7 @@ static int scale_is_root(uint32_t r){(void)r;return 1;}
 static int scale_fits(uint32_t r,int a,float w,float h,float bw,float bh,int requested){
  (void)r;(void)a;(void)w;(void)h;(void)bw;(void)bh;return requested;
 }
+/* ACTUAL_ROOT */
 /* ACTUAL */
 static void near(float a,float b){if(fabsf(a-b)>=.0002f)fprintf(stderr,"%.4f != %.4f\n",a,b);assert(fabsf(a-b)<.0002f);}
 static void dimensions(float pw,float ph,float vw,float vh){MEMF(0xF74BF0)=pw;MEMF(0xF74BF4)=ph;MEMF(0xF74BE0)=vw;MEMF(0xF74BE4)=vh;}
@@ -766,10 +822,156 @@ int main(void){
  /* CINEMATIC_PROBE */
  return 0;
 }
-'''.replace('/* ACTUAL */', LAYER_STUBS + '/* ACTUAL */').replace(' /* CINEMATIC_PROBE */', CINEMATIC_PROBE)
+'''.replace('/* ACTUAL_ROOT */', function((ROOT / 'android/host/touch_scale.c').read_text(encoding='utf-8'), 'static uint32_t scale_root(')).replace('/* ACTUAL */', LAYER_STUBS + '/* ACTUAL */').replace(' /* CINEMATIC_PROBE */', CINEMATIC_PROBE)
+
+
+
+U4_PROBE = r'''
+    {
+    /* The retained map and the free-size foreground are also the town/hire
+       topology: caps must be directed and survive pumps with no intervening draw. */
+    scale_layer *map_layer=scale_layer_current(0x22000);
+    scale_layer *top_layer=scale_layer_current(0x23000);
+    assert(map_layer&&top_layer);
+    alternate_top=1;pump();
+    g_ecx=map_window;g_esp=0x7F000;root_draw_entry();
+    g_ecx=pause_window;root_draw_entry();
+    pump();assert(fit.percent==map_layer->percent&&top_layer->cap==map_layer->percent);
+    int capped=fit.percent;
+    for(unsigned i=0;i<20;++i){
+        g_ecx=map_window;g_esp=0x7F000;root_draw_entry();
+        g_ecx=pause_window;root_draw_entry();pump();
+        assert(fit.percent==capped&&top_layer->ready&&!void_touch_scale_unfitted());
+    }
+    top_layer->ready=0;assert(!void_touch_scale_unfitted());pump();
+    unsigned settled_epoch=canvas_epoch;int settled_layouts=relayouts;
+    for(unsigned i=0;i<20;++i){pump();assert(fit.percent==capped);}
+    assert(canvas_epoch==settled_epoch&&relayouts==settled_layouts);
+    /* Return to the map: a foreground drawn later cannot cap the map. */
+    alternate_top=0;pump();
+    assert(map_layer->cap==200&&fit.percent==map_layer->percent);
+    g_ecx=map_window;g_esp=0x7F000;root_draw_entry();
+    /* Once the old composition is absent the next overlay draw drops its cap. */
+    alternate_top=1;pump();
+    g_ecx=pause_window;g_esp=0x7F000;root_draw_entry();pump();
+    assert(top_layer->cap==200&&fit.percent==200);
+    /* An unmeasurable tracked screen must present after exactly three holds,
+       with no epoch churn while repeated pumps keep returning not-ready. */
+    alternate_top=0;u4_fail_fit=1;pump();
+    assert(!map_layer->ready);
+    settled_epoch=canvas_epoch;
+    for(unsigned i=0;i<40;++i){
+        assert(void_touch_scale_unfitted()==(i<3));pump();
+        assert(canvas_epoch==settled_epoch&&!map_layer->ready);
+    }
+    u4_fail_fit=0;pump();assert(map_layer->ready&&!void_touch_scale_unfitted());
+    map_layer->ready=0; /* A retry on the same identity cannot rearm a hold. */
+    assert(!void_touch_scale_unfitted());pump();
+    /* A modal transition on the same screen gets its own bounded budget. */
+    MEM32(root+0x1F4)=modal;MEM8(modal_spec+0x70)=1;
+    MEM32(modal_spec+0x94)=MEM32(modal_spec+0x9C)=1;
+    assert(void_touch_scale_unfitted());fit.screen=0x23000;pump();
+    assert(map_layer->ready&&!void_touch_scale_unfitted());
+    settled_epoch=canvas_epoch;settled_layouts=relayouts;
+    for(unsigned i=0;i<40;++i){pump();assert(!void_touch_scale_unfitted());}
+    assert(canvas_epoch==settled_epoch&&relayouts==settled_layouts);
+    MEM32(root+0x1F4)=0;MEM8(modal_spec+0x70)=0;pump();
+    /* The pump also converges when the current screen loses its root. */
+    MEM32(0x220A0)=0;pump();settled_epoch=canvas_epoch;
+    for(unsigned i=0;i<20;++i){pump();assert(canvas_epoch==settled_epoch);}
+    MEM32(0x220A0)=0x24000;pump();
+    /* Missing/untracked layers still commit the observed epoch identity. */
+    unsigned seen_epoch=canvas_epoch;
+    scale_observe_canvas(0x1234,0,0,200);assert(canvas_epoch==seen_epoch+1);
+    for(unsigned i=0;i<40;++i)scale_observe_canvas(0x1234,0,0,200);
+    assert(canvas_epoch==seen_epoch+1);
+    scale_observe_canvas(0,0,0,200);seen_epoch=canvas_epoch;
+    for(unsigned i=0;i<40;++i)scale_observe_canvas(0,0,0,200);
+    assert(canvas_epoch==seen_epoch);
+    /* A text cache outside resource-bar is repaired by the broad pass only. */
+    unsigned budget=4096;int text_before=text_refreshes[0];
+    MEMF(0x40068)=MEMF(0x4006C)=0;
+    scale_resource_text(0x32000,0,&budget,0);assert(text_refreshes[0]==text_before);
+    budget=4096;scale_resource_text(0x32000,0,&budget,6);
+    assert(text_refreshes[0]==text_before+1);
+    budget=4096;scale_resource_text(0x32000,0,&budget,0);
+    assert(text_refreshes[0]==text_before+1);
+    /* Broad text checks happen once per layer per epoch; the following draw
+       uses the original resource-only path. Guest registers survive preparation. */
+    ++canvas_epoch;
+    int full_before=u4_full_walks,cheap_before=u4_cheap_walks;
+    g_ecx=map_window;g_esp=0x7F000;root_draw_entry();
+    assert(g_ecx==map_window&&g_esp==0x7F008);
+    assert(u4_full_walks==full_before+1&&u4_cheap_walks==cheap_before);
+    g_ecx=map_window;g_esp=0x7F000;root_draw_entry();
+    assert(u4_full_walks==full_before+1&&u4_cheap_walks==cheap_before+1);
+    /* A guest relayout can remove the root: skip text/draw and honor RET 4. */
+    ++canvas_epoch;u4_kill_root=1;
+    float foreground_w=MEMF(0xF74BE0),foreground_h=MEMF(0xF74BE4);
+    draw_width=-1;g_ecx=map_window;g_esp=0x7F000;root_draw_entry();
+    assert(draw_width==-1&&g_ecx==map_window&&g_esp==0x7F008);
+    assert(!drawing_layer&&!preparing_layer);
+    near(MEMF(0xF74BE0),foreground_w);near(MEMF(0xF74BE4),foreground_h);
+    MEM32(0x220A0)=0x24000;u4_kill_root=0;pump();
+    /* UI100 checks once per transition, including a cache built at startup's
+       old physical/virtual ratio. No preparation/geometry pass is allowed. */
+    void_touch_set_scale(1);pump();
+    settled_layouts=relayouts;int settled_lifted=lifted_layouts;
+    full_before=u4_full_walks;cheap_before=u4_cheap_walks;
+    ++canvas_epoch;
+    for(unsigned i=0;i<16;++i){
+        assert(!void_touch_scale_unfitted());
+        g_ecx=map_window;g_esp=0x7F000;root_draw_entry();pump();
+    }
+    assert(u4_full_walks==full_before+1&&u4_cheap_walks==cheap_before);
+    assert(relayouts==settled_layouts&&lifted_layouts==settled_lifted);
+    unsigned text_epoch=0;
+    float width=MEMF(0xF74BE0),height=MEMF(0xF74BE4);
+    MEMF(0x40068)=MEMF(0x4006C)=1; /* Stale startup ratio; render scale is smaller. */
+    text_before=text_refreshes[0];full_before=u4_full_walks;
+    scale_draw_in_canvas(dummy,width,height,0x32000,NULL,&text_epoch);
+    assert(text_refreshes[0]==text_before+1&&text_epoch==canvas_epoch);
+    for(unsigned i=0;i<32;++i)scale_draw_in_canvas(dummy,width,height,0x32000,NULL,&text_epoch);
+    assert(text_refreshes[0]==text_before+1&&u4_full_walks==full_before+1);
+    /* A real backbuffer resize at the same aspect rearms exactly one check,
+       even when the virtual UI100 geometry does not change. */
+    unsigned old_epoch=canvas_epoch;
+    backbuffer_w/=2;backbuffer_h/=2;
+    dimensions((float)backbuffer_w,(float)backbuffer_h,width,height);pump();
+    assert(canvas_epoch!=old_epoch);
+    scale_draw_in_canvas(dummy,width,height,0x32000,NULL,&text_epoch);
+    assert(text_refreshes[0]==text_before+2&&u4_full_walks==full_before+2);
+    /* A matching cache survives the next transition without a rebuild. */
+    MEMF(0x40068)=MEMF(0xF74BF0)/width;MEMF(0x4006C)=MEMF(0xF74BF4)/height;
+    ++canvas_epoch;
+    scale_draw_in_canvas(dummy,width,height,0x32000,NULL,&text_epoch);
+    assert(text_refreshes[0]==text_before+2&&u4_full_walks==full_before+3);
+    near(MEMF(0xF74BE0),width);near(MEMF(0xF74BE4),height);
+    assert(relayouts==settled_layouts&&lifted_layouts==settled_lifted);
+    puts("PASS U4 bounded holds, epoch convergence, directed caps; UI100 repairs stale text once per transition without relayout");
+    }
+'''
 
 
 class TouchScaleTest(unittest.TestCase):
+    def test_u4_layer_transitions(self):
+        source = (ROOT / "android/host/touch_scale.c").read_text(encoding="utf-8")
+        for name in ("host.h", "audio_native.h", "input.h", "touch.h"):
+            source = source.replace(f'#include "{name}"\n', '')
+        source = '\n'.join(line for line in source.splitlines()
+                           if not line.startswith("extern int void_android_"))
+        # Count broad vs steady text walks and inject failure at the measurement seam.
+        original = function(source, 'static int scale_fits(')
+        source = source.replace(original, original.replace('{', '{\n    if (u4_fail_fit) return 0;', 1))
+        walk = function(source, 'static void scale_resource_text(uint32_t window, unsigned depth, unsigned *remaining, int inside)\n{')
+        source = source.replace(walk, walk.replace('{',
+            '{\n    if (!depth) { if (inside & 4) ++u4_full_walks; else ++u4_cheap_walks; }', 1))
+        harness = 'static int u4_fail_fit,u4_full_walks,u4_cheap_walks,u4_kill_root;\n' + HARNESS
+        harness = harness.replace('        uint32_t root=self-0xF8;',
+            '        if(u4_kill_root){MEM32(0x220A0)=0;return 0;}\n        uint32_t root=self-0xF8;')
+        harness = harness.replace('    puts("PASS native UI scale:', U4_PROBE + '    puts("PASS native UI scale:')
+        compile_probe("touch_scale_u4", harness, {"touch_scale_impl.h": source})
+
     def test_legacy_stack_bounds(self):
         import re
         import sys
@@ -804,8 +1006,9 @@ class TouchScaleTest(unittest.TestCase):
     def test_cinematic_scale_rejects_disabled_screen_policy(self):
         source = (ROOT / "android/host/touch_scale.c").read_text(encoding="utf-8")
         for vtable in ('0x00E3261Cu', '0x00E3DD4Cu', '0x00E3D1ECu'):
-            self.assertEqual(source.count(vtable), 1)
-            source = source.replace(vtable, '0x00E00001u', 1)
+            policy = 'scale_read32(screen) == ' + vtable
+            self.assertEqual(source.count(policy), 1)
+            source = source.replace(policy, 'scale_read32(screen) == 0x00E00001u', 1)
         for name in ("host.h", "audio_native.h", "input.h", "touch.h"):
             source = source.replace(f'#include "{name}"\n', '')
         source = '\n'.join(line for line in source.splitlines()
@@ -815,14 +1018,14 @@ class TouchScaleTest(unittest.TestCase):
 
     def test_loading_first_pump_rejects_missing_policy(self):
         source = (ROOT / "android/host/touch_scale.c").read_text(encoding="utf-8")
-        policy = 'scale_read32(screen) == 0x00E34674u) requested = 100;'
+        policy = 'scale_read32(screen) == 0x00E34674u) requested = loading_percent(requested, base_w, base_h);'
         self.assertEqual(source.count(policy), 1)
         source = source.replace(policy, policy.replace('0x00E34674u', '0x00E00001u'), 1)
         for name in ("host.h", "audio_native.h", "input.h", "touch.h"):
             source = source.replace(f'#include "{name}"\n', '')
         source = '\n'.join(line for line in source.splitlines()
                            if not line.startswith("extern int void_android_"))
-        with self.assertRaisesRegex(AssertionError, r'683\.0000 != 1366\.0000'):
+        with self.assertRaisesRegex(AssertionError, r'683\.0000 != 1011\.8518'):
             compile_probe("touch_scale_loading_negative", HARNESS, {"touch_scale_impl.h": source})
 
     def test_legacy_cinematic_scale_uses_original_screen_types(self):

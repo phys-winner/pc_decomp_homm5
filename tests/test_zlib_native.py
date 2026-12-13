@@ -24,14 +24,27 @@ static uint32_t *guest_word(uint32_t va) { assert(machine_owned); return (uint32
 #define MEM32(va) (*guest_word((uint32_t)(va)))
 #define MEM8(va) (*GPTR(va))
 typedef void (*void_fn)(void);
-static uint32_t g_esp = 0x1000, g_eax;
+static uint32_t g_esp = 0x1000, g_eax, g_ecx, g_edx;
+static uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;
+enum { FK_TEST = 1 };
 static uint32_t heap_top = 0x180000, guest_frees, guest_allocs;
 static int fail_guest, fail_host, fail_native, native_live, host_live;
+static void *counted_allocations[64];
 static void *bridge_calloc(size_t n, size_t size) {
     if (fail_host) return NULL;
-    void *p = calloc(n, size); if (p) ++host_live; return p;
+    void *p = calloc(n, size);
+    if (p) {
+        unsigned i=0;while(i<64 && counted_allocations[i])++i;
+        assert(i<64);counted_allocations[i]=p;++host_live;
+    }
+    return p;
 }
-static void bridge_free(void *p) { if (p) --host_live; free(p); }
+static void bridge_free(void *p) {
+    if(p)for(unsigned i=0;i<64;++i)if(counted_allocations[i]==p) {
+        counted_allocations[i]=NULL;--host_live;break;
+    }
+    free(p);
+}
 static uint32_t void_galloc(uint32_t size) {
     if (fail_guest) return 0;
     uint32_t out = heap_top; heap_top += (size + 7u) & ~7u;
@@ -48,6 +61,7 @@ static int void_vm_readable(uint32_t va, uint32_t size) {
 }
 static int void_vm_writable(uint32_t va, uint32_t size) { return void_vm_readable(va, size); }
 static void void_log(const char *fmt, ...) { (void)fmt; }
+static void void_zlib_writer_init(void) {}
 /* The deflate side of zlib_native.c (zlib_deflate_native.c, native_mode.h) is tested by
    tests/test_deflate_native.py; here its hooks stay unregistered and these only link. */
 static const char *void_data_dir(void) { return NULL; }
@@ -267,7 +281,8 @@ class ZlibNativeTest(unittest.TestCase):
                          " { (void)level; (void)method; (void)bits; (void)memory; (void)strategy; *out = NULL; return -2; }\n"
                          "int h5z_deflate(h5z_stream *s, h5z_io *io, int flush) { (void)s; (void)io; (void)flush; return -2; }\n"
                          "int h5z_deflate_end(h5z_stream *s) { (void)s; return -2; }\n")
-        compile_probe("zlib_native", HARNESS, {"actual_zlib_native.h": source + deflate_stubs, "fixtures.h": fixtures},
+        adler = (ROOT / "android/host/zlib_adler_native.c").read_text()
+        compile_probe("zlib_native", HARNESS, {"actual_zlib_native.h": source + deflate_stubs + adler, "fixtures.h": fixtures},
                       ["/I" + str(ROOT / "reference/zlib"), "/I" + str(ROOT / "android/host"), "/wd4459",
                        "/wd4701"])  # MSVC C4701: t0/t1 are set and read under the same back_trace > 0 test
 

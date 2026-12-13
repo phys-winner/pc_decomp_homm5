@@ -1,6 +1,5 @@
-/* ToE submit helpers. Included before the generated GL macros: callbacks below
+/* Shared submit helpers. Included before the generated GL macros: callbacks below
  * call the driver directly, and never touch renderer or guest state. */
-#ifndef HOMM5_LEGACY_UI
 enum { H5Q_POOL_TEXTURE, H5Q_POOL_BUFFER, H5Q_POOL_FRAMEBUFFER,
        H5Q_POOL_RENDERBUFFER, H5Q_POOL_SAMPLER, H5Q_POOL_QUERY,
        H5Q_POOL_VAO, H5Q_POOL_COUNT, H5Q_POOL_CAP = 128, H5Q_POOL_BATCH = 64 };
@@ -253,4 +252,3 @@ static void h5q_async_cleanup(void)
     void *p = h5q_begin(h5q_run_async_cleanup, 0);
     h5q_end(p, 0);
 }
-#endif

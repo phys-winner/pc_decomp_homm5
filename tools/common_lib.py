@@ -59,6 +59,7 @@ RUNTIME_IMPORTS = (
     "void_fpu_remainder", "void_cpuid", "void_resolve", "void_lift_trap",
     "recomp_x87_violation", "recomp_protocol_violation", "recomp_eh_push", "recomp_eh_pop",
     "recomp_dump_trace",
+    "g_fpu_sw", "g_fpu_tw", "g_fpu_top_bias", "void_lift32_span",
 )
 VISIBILITY_ANCHOR = b'#define VOID_HIDDEN __attribute__((visibility("hidden")))'
 SYSTEM_LIBRARIES = {"libc.so", "libm.so", "libdl.so"}
@@ -457,6 +458,8 @@ def build_common(ba, args, modes):
     runtime = root / "runtime"
     write_if_changed(runtime / "h5_common_imports.h", imports_header(overrides, variable).encode())
     write_if_changed(runtime / "recomp_types.h", runtime_header(ba.ROOT))
+    # recomp_types.h includes it by name; the staged copy needs it next to itself.
+    write_if_changed(runtime / "instruction_math.h", (ba.ROOT / "android/runtime/instruction_math.h").read_bytes())
     runtime_rel = runtime.relative_to(ba.ROOT).as_posix()
     base = []
     for flag in ba.GENERATED_FLAGS:
@@ -468,14 +471,14 @@ def build_common(ba, args, modes):
     if "-fvisibility=protected" not in base or "-I" + runtime_rel not in base:
         raise SystemExit("[common] build_android.GENERATED_FLAGS changed shape; update tools/common_lib.py")
     compiler_sha = sha_file(ba.CLANG)
-    runtime_digest = ba.header_digest([runtime / "recomp_types.h", runtime / "h5_common_imports.h"])
+    runtime_digest = ba.header_digest([runtime / "recomp_types.h", runtime / "h5_common_imports.h", runtime / "instruction_math.h"])
     cache_path = root / "objects.json"
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
     jobs, sources, flags_by_module = [], {}, {}
     for module in shared:
         row = inventories["toe"][module]
         folder = row["folder"]
-        module_digest = ba.header_digest([runtime / "recomp_types.h", runtime / "h5_common_imports.h"] +
+        module_digest = ba.header_digest([runtime / "recomp_types.h", runtime / "h5_common_imports.h", runtime / "instruction_math.h"] +
                                          sorted(folder.glob("*.h")))
         constant = yields[module]["toe"]
         extra = ([f"-DRECOMP_YIELD_EVERY={yield_symbol(module)}"] if module in variable else

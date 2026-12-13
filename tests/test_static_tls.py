@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import subprocess
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -102,12 +103,62 @@ int main(void) {
 '''
 
 
+_instruction_math_lock = threading.Lock()
+
+
+def ensure_instruction_math(directory):
+    """A copied recomp_types.h/runtime.h includes instruction_math.h by name.
+
+    Compiles that materialise the runtime header in a temp directory do not
+    inherit android/runtime on the include path. Put the sibling header next
+    to the copy when that copy still names it. A header the caller already
+    staged under the same file name is left alone.
+    """
+    directory = Path(directory)
+    if not directory.is_dir():
+        return
+    src = ROOT / "android/runtime/instruction_math.h"
+    if not src.is_file():
+        return
+    with _instruction_math_lock:
+        dest = directory / "instruction_math.h"
+        if dest.is_file():
+            return
+        needed = False
+        for name in ("recomp_types.h", "runtime.h", "probe.c"):
+            path = directory / name
+            if path.is_file() and b"instruction_math.h" in path.read_bytes():
+                needed = True
+                break
+        if needed:
+            dest.write_bytes(src.read_bytes())
+
+
+def _staged_include_dirs(args):
+    dirs = []
+    args = [str(arg) for arg in args]
+    flags = {"/I", "-I", "-isystem", "/external:I", "/FI", "-include"}
+    for index, arg in enumerate(args):
+        if arg in flags and index + 1 < len(args):
+            dirs.append(args[index + 1])
+        elif arg[:2] in ("/I", "-I") and len(arg) > 2:
+            dirs.append(arg[2:])
+        elif arg.startswith("/FI") and len(arg) > 3:
+            dirs.append(arg[3:])
+    return dirs
+
+
 def compile_probe(name, harness, headers, extra_flags=(), compiler_override=None):
     out = ROOT / "build/tests" / name
     out.mkdir(parents=True, exist_ok=True)
     for filename, text in headers.items():
         (out / filename).write_text(text, encoding="utf-8")
     (out / "probe.c").write_text(harness, encoding="utf-8")
+    if "instruction_math.h" not in headers:
+        ensure_instruction_math(out)
+        for include in _staged_include_dirs(extra_flags):
+            path = Path(include)
+            ensure_instruction_math(path if path.is_dir() else path.parent)
     vswhere = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
     installation = Path(subprocess.check_output([str(vswhere), "-latest", "-products", "*", "-property", "installationPath"], text=True).strip())
     msvc = sorted((installation / "VC/Tools/MSVC").iterdir())[-1]

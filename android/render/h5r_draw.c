@@ -126,8 +126,10 @@ void h5r_scale_edges(const h5r_device *d, int32_t rect[4])
     rect[1] = (int32_t)lround(rect[1] * y); rect[3] = (int32_t)lround(rect[3] * y);
 }
 
+int h5r_present_hold;   /* set around one present: show nothing, keep the last shown frame */
 h5r_image *h5r_present_image(h5r_device *d)
 {
+    if (h5r_present_hold) return NULL;
     if (d->ui_active && d->ui_img.backend) return &d->ui_img;
     return d->backbuffer && d->backbuffer->has_gpu ? &d->backbuffer->img : NULL;
 }

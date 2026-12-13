@@ -22,7 +22,7 @@ EXPECTED = {
     "skin": (("00C6B0B0", "008C86D0", "00A48AA0"), "void_skin_native_dispatch", "void_skin_native_combine"),
     "curve_word": (("00BF5F30", "00A92870", "00B8D900"), "void_curve_native_word_dispatch", "void_curve_native_word"),
     "curve_scalar": (("00BF60E0", "00A92A20", "00B8DAB0"), "void_curve_native_scalar_dispatch", "void_curve_native_scalar"),
-    "skin_math_one": (("00C68210", "008C52B0", "00A45B90"), "void_skin_math_one_dispatch", "void_skin_math_one"),
+    "skin_math_one": (("00C68210", "008C52B0", "00A45B90"), "void_resource_skin_one", "void_skin_math_one"),
     "skin_math_two": (("00C682D0", "008C5370", "00A45C50"), "void_skin_math_two_dispatch", "void_skin_math_two"),
     "skin_math_three": (("00C683E0", "008C5480", "00A45D60"), "void_skin_math_three_dispatch", "void_skin_math_three"),
     "reference_object": (("004FA280", "00459100", "0047B340"), "void_reference_native_object_dispatch", "void_reference_native_object"),
@@ -122,12 +122,12 @@ class NativeCatalogTest(unittest.TestCase):
         self.assertEqual(routes.NATIVE_SOURCES, {"scene_native.c", "grid_native.c", "observer_native.c",
             "vector_native.c", "skin_native.c", "leaves_native.c", "curves_native.c", "skin_math_native.c", "object_refs_native.c",
             "vertex_native.c", "dilate_native.c", "ai_turn_native.c", "ai_names_native.c", "ai_undo_native.c",
-            "radix_native.c"})
+            "radix_native.c", "zlib_resource_native.c", "zlib_terrain_native.c", "zlib_terrain_bulk_native.c"})
         for edition in ("toe", "vanilla", "hof"):
             records = routes.algorithm_entries(edition)
             # 2026-11-22: the radix pass in every edition (TECHDEBT-LEGACY T22).
-            self.assertEqual(len(records), {"toe": 289, "vanilla": 33, "hof": 34}[edition])
-            self.assertEqual(sum(r["global_route"] for r in records), 283 if edition == "toe" else 27)
+            self.assertEqual(len(records), {"toe": 295, "vanilla": 38, "hof": 40}[edition])
+            self.assertEqual(sum(r["global_route"] for r in records), {"toe":289,"vanilla":32,"hof":33}[edition])
             contextual = {"grid_field", "vector_field", "reference_tile_cast", "reference_tile_assign", "reference_release", "reference_virtual_base"}
             if edition == "hof":
                 contextual.add("reference_hof_base")
@@ -159,8 +159,21 @@ class NativeCatalogTest(unittest.TestCase):
                                  "void_open_mod_texture", "void_open_mod_texture"))
                 expected += [({"toe": "008800B0", "vanilla": "008C7930", "hof": "008613A0"}[edition],
                               "void_radix_pass_dispatch", "void_radix_pass")]
+                expected += [({"toe":"00C67E00","vanilla":"008C4EA0","hof":"00A45780"}[edition],
+                              "void_resource_matrix_dispatch","void_resource_matrix"),
+                             ({"toe":"00B73DB0","vanilla":"009354B0","hof":"00480D40"}[edition],
+                              "void_resource_wait_dispatch","void_resource_wait"),
+                             ({"toe":"00C68F50","vanilla":"008C5FF0","hof":"00A468D0"}[edition],
+                              "void_resource_geometry_wait_dispatch","void_resource_geometry_wait")]
+                if edition != "vanilla":
+                    expected += [("004FAD90" if edition=="toe" else "004E25E0",
+                                  "void_terrain_crc_dispatch","void_terrain_crc")]
+                expected += [({"toe":"004FAC50","vanilla":"004AED80","hof":"004E24A0"}[edition],
+                              "void_terrain_byte_crc_dispatch","void_terrain_byte_crc"),
+                             ({"toe":"004FACF0","vanilla":"00411CB0","hof":"004E2540"}[edition],
+                              "void_terrain_word_crc_dispatch","void_terrain_word_crc")]
                 count = len(expected)
-                self.assertEqual(count, 284 if edition == "toe" else 28)
+                self.assertEqual(count,{"toe":290,"vanilla":33,"hof":34}[edition])
                 prefix = """
 #include <assert.h>
 #include <stdint.h>

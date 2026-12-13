@@ -29,6 +29,14 @@ static uint32_t args[5],last_error;
 #define __atomic_load_n(p, order) (*(p))
 #define __atomic_store_n(p, value, order) (*(p) = (value))
 static int archive_cache_disabled,folder_cache_off;
+/* Backing/cache bytes are tested by the actual VM slab fixture. Record API
+ * routing here, enabling a synthetic hit only in its dedicated final cases. */
+static uint32_t slab_result,slab_calls,slab_size;
+static uint64_t slab_identity,slab_offset;
+static int slab_fd;
+static uint32_t void_vm_cached_file_view(int fd,uint64_t offset,uint32_t size,uint64_t identity){
+    ++slab_calls;slab_fd=fd;slab_offset=offset;slab_size=size;slab_identity=identity;return slab_result;
+}
 #define ARCHIVE_READ_AHEAD 65536u
 #ifndef S_ISREG
 #define S_ISREG(m) (((m)&_S_IFMT)==_S_IFREG)
@@ -344,6 +352,25 @@ int main(void) {
     args[0]=0x6000;disable_cache_at_begin=1;assert(MapViewOfFile_impl()==0x200000&&!mapping.cached);
     assert(!memcmp(GPTR(alloc_va),file_bytes,1024));args[0]=alloc_va;assert(UnmapViewOfFile_impl());archive_cache_disabled=0;
 
+    /* A real file extent, not the mapping object's larger declared extent,
+     * limits alias admission. Hits bypass read/copy and descriptor churn. */
+    free(mapping.cached);mapping.cached=NULL;mapping.cached_size=0;
+    mapping.fd=fd;mapping.archive=1;mapping.protect=2;mapping.size=sizeof file_bytes+8192;
+    mapping.view_identity=0xABCDEF;mapping.view_file_size=sizeof file_bytes;
+    args[0]=0x6000;args[1]=4;args[2]=args[3]=0;args[4]=1024;
+    slab_result=0x200000;unsigned slab_before=slab_calls;
+    reads=pread_calls;unsigned dup_before=dup_calls,alloc_before=alloc_calls;
+    assert(MapViewOfFile_impl()==slab_result&&slab_calls==slab_before+1);
+    assert(slab_fd==fd&&slab_offset==0&&slab_size==1024&&slab_identity==mapping.view_identity);
+    assert(pread_calls==reads&&dup_calls==dup_before&&alloc_calls==alloc_before&&!alloc_va);
+    args[3]=sizeof file_bytes-1024;args[4]=2048;slab_before=slab_calls;
+    assert(MapViewOfFile_impl()==0x200000&&slab_calls==slab_before);
+    assert(!memcmp(GPTR(alloc_va),file_bytes+sizeof file_bytes-1024,1024));
+    for(unsigned i=1024;i<2048;++i)assert(!((uint8_t*)GPTR(alloc_va))[i]);
+    args[0]=alloc_va;assert(UnmapViewOfFile_impl());
+    archive_cache_disabled=1;args[0]=0x6000;args[3]=0;args[4]=1024;
+    assert(MapViewOfFile_impl()==0x200000&&slab_calls==slab_before);
+    args[0]=alloc_va;assert(UnmapViewOfFile_impl());slab_result=0;
     uint8_t *last_cache=mapping.cached;mapping.fd=-1;mapping_destroy(&object);assert(freed_cache==last_cache);
     mapping.cached=NULL;
     assert(_close(fd)==0&&!blocking);
@@ -361,6 +388,7 @@ class FileMappingTest(unittest.TestCase):
         mapping_type=re.search(r"typedef struct \{[^{}]*\} mapping_t;",text).group()
         user_view=text[text.index("#define USER_VIEW_MAPPED"):text.index("static void mapping_destroy(")]
         code=body(text,"WINAPI_EXPORT(K32, MapViewOfFile,")+body(text,"WINAPI_EXPORT(K32, UnmapViewOfFile,")
+        code="static uint64_t map_log_views,map_log_bytes;\n"+body(text,"static void map_log_view(")+code
         code+=body(text,"static void mapping_destroy(").replace("free(m->cached)","counted_free(m->cached)")
         path=json.dumps(str(ROOT/"build/tests/file_mapping/mapped-save.bin"))
         fixture=(HARNESS.replace("/* ACTUAL_PERF_KINDS */",perf_kinds).replace("/* ACTUAL_MAPPING_TYPE */",mapping_type)
@@ -373,7 +401,7 @@ class FileMappingTest(unittest.TestCase):
         ):
             with self.subTest(negative=name), self.assertRaises(AssertionError):
                 negative_path=json.dumps(str(ROOT/f"build/tests/file_mapping_negative_{name}/mapped-save.bin"))
-                compile_probe("file_mapping_negative_"+name,fixture.replace(old,new,1).replace(path,negative_path),{})
+                compile_probe("file_mapping_negative_"+name,fixture.replace(old,new).replace(path,negative_path),{})
 
 
 if __name__=="__main__":

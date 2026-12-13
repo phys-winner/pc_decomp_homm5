@@ -279,6 +279,8 @@ double g_st_win[RECOMP_X87_SLOTS];
 int64_t g_st_i64_win[RECOMP_X87_SLOTS];
 int g_fp_sp, g_fp_top, void_fpu_cmp;
 uint16_t g_fpu_cw;
+uint16_t g_fpu_sw, g_fpu_tw = 0xffff; unsigned g_fpu_top_bias;
+int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc) { (void)memory; (void)bytes; (void)write; (void)pc; return 1; }
 uint64_t g_fp_round_mask, g_fp_store_mask;
 void (*recomp_yield_hook)(void);
 
@@ -1309,8 +1311,8 @@ class WorldPoseNativeTest(unittest.TestCase):
         self.assertIsNone(re.search(r"\bf(?:n)?m(?:la|ls|add|sub)\b", listing.stdout))
 
 
-PINNED_DIGESTS = {"5004B630": "6097fac7df0c21be", "5003ECC0": "0cfae53bcbb09e70", "50010CB0": "0d7fb99070eceda3",
-                  "50010B20": "47516768cdcde28e", "50010900": "796e23e6c8b98643"}
+PINNED_DIGESTS = {"5004B630": "6097fac7df0c21be", "5003ECC0": "9c425fc5566592c0", "50010CB0": "0d7fb99070eceda3",
+                  "50010B20": "4c1ee7ec42bb0319", "50010900": "796e23e6c8b98643"}
 
 class WorldPoseNativeLegacyTest(unittest.TestCase):
     """The kernel in Heroes V 1.6 and Hammers of Fate 2.1: granny2.dll is the same code in all three editions (its
