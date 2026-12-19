@@ -86,7 +86,7 @@ enum {TOUCH_ABORT=10};
 #define D3DERR_INVALIDCALL 0x8876086Cu
 typedef struct {int kind;float x,y,dx,dy,scale,rotation;} void_touch_event;
 typedef void (*void_fn)(void);
-typedef struct {struct {uint32_t guest;} com;uint32_t window,pp[14];int in_scene;void *recording;} d3d_device;
+typedef struct {struct {uint32_t guest;} com;uint32_t window,pp[14],frame;int in_scene;void *recording;} d3d_device;
 static d3d_device storage,replacement,*g_d3d_device=&storage;
 static struct {uint32_t max_texture;} d3d_gl_limits={8192};
 static int mapped=1,writable=1,dispatch=1,surface=1,physical_valid=1;

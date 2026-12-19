@@ -195,7 +195,7 @@ def apply_native_routes(text, edition, *, module, dispatch=False, groups=("scene
         raise ValueError("Unknown native-route edition: " + str(edition))
     if not isinstance(text, bytes):
         raise TypeError("Native routes require generated source bytes")
-    if len(set(groups)) != len(groups) or any(name not in ROUTE_GROUPS and name != "leaves" and name not in LATE_ROUTES
+    if len(set(groups)) != len(groups) or any(name not in ROUTE_GROUPS and name not in ("leaves", "vorbis_mdct") and name not in LATE_ROUTES
                                               for name in groups):
         raise ValueError("Invalid native route group selection")
     targets={ROUTE_GROUPS[name]["entries"][edition].encode():ROUTE_GROUPS[name]["router"].encode() for name in groups
@@ -206,6 +206,8 @@ def apply_native_routes(text, edition, *, module, dispatch=False, groups=("scene
         targets[COMBAT_DIRECT_ENTRIES[edition].encode()] = COMBAT_DIRECT_ROUTER.encode()
     if "leaves" in groups and edition == "toe":
         targets.update({("sub_"+address).encode():("void_leaf_dispatch_"+address).encode() for address in LEAF_ENTRIES})
+    if "vorbis_mdct" in groups and (module == "fmod" or dispatch):
+        targets[b"sub_1103A40A"] = b"vorbis_mdct_route"
     observed={original:[] for original in targets}
     used=set()
     calls = entries = 0

@@ -25,6 +25,7 @@ HARNESS = r'''
 static unsigned char memory[0x100000];
 static uint32_t split_amount = 1;
 #define ADDR(p) (memory + (uint32_t)(p))
+#define GPTR(p) ADDR(p)
 #define MEM32(p) (*(uint32_t *)ADDR(p))
 #define MEM16(p) (*(uint16_t *)ADDR(p))
 #define MEM8(p) (*(uint8_t *)ADDR(p))
@@ -43,6 +44,7 @@ static struct {
 static uint32_t g_ecx, scratch = 0x1000, picked, cast_target, cast_result, parent_of[2][2], updates;
 static struct { uint32_t va, self, n, args[10]; } calls[32];
 static unsigned call_count;
+static int book_native_state;
 static uint32_t reserve[7];
 static int void_vm_readable(uint32_t p, uint32_t n) { return p >= 0x100 && (uint64_t)p + n <= sizeof memory; }
 static int void_vm_writable(uint32_t p, uint32_t n) { return void_vm_readable(p, n); }
@@ -57,6 +59,8 @@ static void_fn original_choice_update = dummy;
 static void void_regs_save(void_regs *r) { (void)r; }
 static void void_regs_load(void_regs *r) { (void)r; }
 static uint32_t void_galloc(uint32_t n) { (void)n; return 0x80000; }
+static void void_gfree(uint32_t p) { assert(p == 0x80000); }
+static uint32_t object_method(uint32_t object, unsigned slot) { return read32(read32(object) + slot); }
 static uint32_t logical_point(float x, float y) { MEMF(0x2000) = x; MEMF(0x2004) = y; return 0x2000; }
 static int placement_reserve_slot(float x, float y) { (void)y; return x >= 0 && x < 700 ? (int)(x / 100) : -1; }
 static uint32_t window_placement(uint32_t window) { return window == 0x6200 ? 0x6300 : 0; }
@@ -74,6 +78,16 @@ static uint32_t log_call(uint32_t va, uint32_t self, int n, const uint32_t *args
 }
 static uint32_t void_call_guest_this(uint32_t va, uint32_t self, int n, const uint32_t *args) {
     log_call(va, self, n, args);
+    if (book_native_state && (va == VA_BOOKMARK_DOWN || va == VA_BOOKMARK_UP))
+        MEM32(self + SCHOOL) = (MEM32(self + SCHOOL) + (va == VA_BOOKMARK_DOWN ? 1 : 6)) % 7;
+    if (va == 0x77700) {
+        /* The native selected bookmark key must reach the new mesh now,
+           without changing the page animation, selected school or sort mode. */
+        const uint32_t key[] = {0, 0, 0, 0, 0x3F800000, 0xBE8A3D71, 0, 0x3F0CCCCD};
+        assert(self == 0x71000 && n == 3 && args[0] == 0x76540 + MEM32(0x4000 + SCHOOL));
+        assert(MEM32(args[1]) == 0 && MEM32(args[2]+4) - MEM32(args[2]) == sizeof key);
+        assert(!memcmp(ADDR(MEM32(args[2])), key, sizeof key));
+    }
     if (va == VA_ATB) return 0x777;
     if (va == VA_RESERVE_GET) return reserve[args[0]];
     if (va == VA_CREATURE) return self + 0x40;
@@ -90,7 +104,7 @@ static uint32_t void_call_guest(uint32_t va, int n, const uint32_t *args, int co
     return args[0] == picked && args[3] == cast_target ? cast_result : 0;
 }
 /* HOST */
-static void reset(void) { memset(memory, 0, sizeof memory); call_count = 0; memset(&gesture, 0, sizeof gesture); }
+static void reset(void) { memset(memory, 0, sizeof memory); call_count = 0; book_native_state = 0; memset(&gesture, 0, sizeof gesture); }
 static unsigned find(uint32_t va) { for (unsigned i = 0; i < call_count; ++i) if (calls[i].va == va) return i + 1; return 0; }
 int main(void) {
     /* The initiative bar on its combat screen offset; its pick is thiscall (point) on the bar. */
@@ -122,6 +136,27 @@ int main(void) {
     assert(book_swipe(500, 400) && calls[3].va == VA_BOOKMARK_DOWN);
     MEM8(0x4000 + CLOSING) = 1; assert(!book_swipe(300, 250) && call_count == 4);
     picked = 0x7000; MEM8(0x4000 + CLOSING) = 0; assert(!book_swipe(300, 250));   /* a swipe from a button */
+
+    picked = 0; call_count = 0;
+    book_native_state = 1;
+    MEM32(0x4000 + SCHOOL) = 2;
+    MEM32(0x4000 + ANIMATION) = 1;
+    MEM32(0x4000 + TABS) = 0x70000;
+    MEM32(0x4000 + TABS + 4) = 0x7001C;
+    for (unsigned i=0;i<7;++i) MEM32(0x70000+i*4)=0x76540+i;
+    MEM32(0x4000 + MESH) = 0x71000;
+    MEM32(0x71000) = 0x72000; MEM32(0x72080) = 0x77700;
+    assert(book_swipe(500, 400) && call_count == 2 && calls[1].va == 0x77700);
+    assert(MEM32(0x4000+SCHOOL)==3 && MEM32(0x4000+ANIMATION)==1);
+    assert(book_swipe(500, 100) && call_count == 4 && calls[3].va == 0x77700);
+    assert(book_swipe(300, 250) && call_count == 5); /* A page within one school keeps its tab. */
+    book_native_state=0;MEM32(0x4000+SCHOOL)=7;
+    assert(book_swipe(500, 400) && call_count == 6); /* An invalid section never indexes the mesh. */
+    MEM32(0x4000+SCHOOL)=3; MEM32(0x4000+TABS+4)=0x70005;
+    assert(book_swipe(500, 400) && call_count == 7); /* Corrupt part vectors fail closed. */
+    MEM32(0x4000+TABS+4)=0x7001C;MEM32(0x4000+SCHOOL)=6;book_native_state=1;
+    assert(book_swipe(500,400)&&MEM32(0x4000+SCHOOL)==0&&call_count==9);
+    assert(book_swipe(500,100)&&MEM32(0x4000+SCHOOL)==6&&call_count==11);
 
     /* The scenario hero icon's tooltip gets the specialization text (hero record field per edition). */
     reset(); g_ecx = 0x20000; updates = 0;
@@ -171,6 +206,8 @@ FUNCTIONS = ("static uint32_t atb_unit_at(", "static int minimap_at(", "static i
              "static int book_swipe(", "static void choice_update(", "static void placement_cancel(", "static int placement_second(")
 # 3.1 field offsets and what 1.6 / 2.1 use.
 FIELDS = {"BAR": (0x494, 0x468, 0x480), "STATE": (0x2E0, 0x2D8, 0x2F0), "PLACEMENT": (0x488, 0x45C, 0x474),
+          "SCHOOL": (0x19C, 0x194, 0x190), "ANIMATION": (0x1C4, 0x1BC, 0x1B8),
+          "TABS": (0x1D0, 0x1C8, 0x1C4), "MESH": (0x1E4, 0x1DC, 0x1D8),
           "CLOSING": (0x1ED, 0x1E5, 0x1E1), "HERO_TEXT": (0x118, 0x108, 0x118), "PARENT_SLOT": (0xD8, 0xCC, 0xD4)}
 ADDRESSES = {"VA_ATB": "0055DC40", "VT_COMBAT": "00E1DA84", "VA_CAST": "00D119FC", "RTTI_IWINDOW": "00F2DAF4",
              "RTTI_MINIMAP": "00F34164", "VT_MINIMAP": "00E23B50", "RTTI_SLIDER": "00F2DC80", "VT_SLIDER": "00E13F2C",

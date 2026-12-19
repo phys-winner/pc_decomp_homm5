@@ -105,6 +105,19 @@ static void put_float(uint32_t va, double value)
     memcpy(GPTR(va), &f, sizeof f);
 }
 
+/* Linear fit bounds are in light-space world units in both stock and stable
+ * modes. A logarithmic projection has no single world-unit texel size. */
+int void_shadow_fit_span(float span[2])
+{
+    if (!void_vm_readable(0x00F44E06u, 1) || !MEM8(0x00F44E06u) ||
+        !void_vm_readable(0x00F2D3ACu, 4 * sizeof(float))) return 0;
+    float bounds[4];   /* v0, v1, u0, u1 in all three engines */
+    memcpy(bounds, GPTR(0x00F2D3ACu), sizeof bounds);
+    span[0] = bounds[3] - bounds[2];
+    span[1] = bounds[1] - bounds[0];
+    return isfinite(span[0]) && isfinite(span[1]) && span[0] > 0 && span[1] > 0;
+}
+
 static void put_row(uint32_t va, const double row[4])
 {
     for (int i = 0; i < 4; ++i) put_float(va + 4u * (uint32_t)i, row[i]);

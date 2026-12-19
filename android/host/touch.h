@@ -50,7 +50,9 @@ void void_touch_scale_pump(void);
 /* Drops at most three presents per UI screen/modal transition above 100%. */
 int void_touch_scale_unfitted(void);
 int void_touch_present_hold(void);
-int void_touch_combat_unfitted(void);
+int void_touch_combat_unfitted(int ui_held);
+int void_touch_duel_entry_pending(uint32_t camera);
+void void_touch_battle_trace(int held);
 int void_touch_ui_pan(uint32_t screen, float dx, float dy);
 void void_touch_set_render_scale(float scale);
 void void_touch_render_pump(void);
@@ -107,5 +109,6 @@ int void_port_battle_blur(void);
 int void_port_shadow_fix(void);
 int void_port_fast_ai(void);
 void void_port_settings_pump(void);
+void void_touch_menu_pump(void);
 
 #endif

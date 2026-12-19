@@ -61,7 +61,7 @@ static const char *const port_names[PORT_COUNT] = {
     "port_lod_fix", "port_fog", "port_battle_blur", "port_fast_ai", "port_army_actions", "port_shadow_fix",
     "port_cutout_margin",
 };
-static float port_defaults[PORT_COUNT] = { 1.0f, 1.0f, 1.0f, 60.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+static float port_defaults[PORT_COUNT] = { 2.0f, 1.0f, 1.0f, 60.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                                          0.0f, 2.0f, 1.0f, 0.25f, 1.0f
                                          , 1.0f, 1.0f, 0.0f, 0.0f, 1.0f
                                          , 0.0f, 1.0f, 0.0f, 1.0f, 0.0f
@@ -78,8 +78,8 @@ static float port_applied[PORT_COUNT] = { -1.0f, -1.0f, -1.0f, -1.0f, [PORT_ARMY
 static uint32_t port_storage;             /* PORT_COUNT guest floats */
 static int port_state;                    /* 0 not yet, 1 registering, 2 registered */
 /* The interface scale is a list (tools/port_ui.py: OPTION_COMBO_BOX). A native combobox stores
- * its item's index, so the list has a variable of its own, port_ui_scale_item (level 2, -1 until
- * known); port_ui_scale keeps the value everything else reads. Profiles from the former slider hold
+ * its item's index, so the list has a variable of its own, port_ui_scale_item (level 2,
+ * seeded from the scale); port_ui_scale keeps the value everything else reads. Profiles from the former slider hold
  * only the value: the list then shows the nearest item and the saved value stays as it is until
  * the player picks an item. The items must match port_ui.py's port_ui_scale values. */
 static const float port_ui_items[] = { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f };
@@ -89,6 +89,14 @@ static float port_ui_item_seen, port_ui_value_seen;
 static int port_ui_list_synced;
 static pthread_mutex_t port_lock = PTHREAD_MUTEX_INITIALIZER;
 static int port_restore_render_pending;
+
+static int port_ui_nearest(float scale)
+{
+    int nearest = 0;
+    for (int i = 1; i < PORT_UI_ITEMS; ++i)
+        if (fabsf(port_ui_items[i] - scale) < fabsf(port_ui_items[nearest] - scale)) nearest = i;
+    return nearest;
+}
 
 /* Android UI thread: guest registers/profile storage are touched only by the frame pump. */
 void void_port_request_render_scale_restore(void)
@@ -180,8 +188,13 @@ static void register_port_variables(void)
     }
     port_ui_item_storage = void_galloc(4);
     if (port_ui_item_storage) {
-        MEMF(port_ui_item_storage) = -1.0f;
-        if (!register_variable(scratch, "port_ui_scale_item", port_ui_item_storage, 0x00499630u, -1.0f, "-1", 2))
+        /* A combobox can be constructed before the first pump. An invalid -1
+         * displays its first row (50%), irrespective of the actual scale. */
+        int index = port_ui_nearest(MEMF(port_storage + 4 * PORT_UI));
+        char text[16];
+        snprintf(text, sizeof text, "%d", index);
+        MEMF(port_ui_item_storage) = (float)index;
+        if (!register_variable(scratch, "port_ui_scale_item", port_ui_item_storage, 0x00499630u, (float)index, text, 2))
             port_ui_item_storage = 0;
     }
     void_gfree(scratch);
@@ -242,7 +255,7 @@ int void_port_fog(void) { return port_value(PORT_FOG, 0.0f, 1.0f) >= 0.5f; }
 int void_port_battle_blur(void) { return port_value(PORT_BATTLE_BLUR, 0.0f, 1.0f) >= 0.5f; }
 int void_port_shadow_fix(void) { return port_value(PORT_SHADOW_FIX, 0.0f, 1.0f) >= 0.5f; }
 int void_port_fast_ai(void) { return port_value(PORT_FAST_AI, 0.0f, 1.0f) >= 0.5f; }
-int void_port_filter(int ui) { return (int)lroundf(port_value(ui ? PORT_UI_FILTER : PORT_WORLD_FILTER, 0.0f, ui ? 3.0f : 2.0f)); }
+int void_port_filter(int ui) { return (int)lroundf(port_value(ui ? PORT_UI_FILTER : PORT_WORLD_FILTER, 0.0f, 3.0f)); }
 float void_port_sharpness(void) { return port_value(PORT_SHARPNESS, 0.0f, 1.0f); }
 /* 0 none, 1 the description screens (the hero screen's page layout), 2 every screen. */
 int void_port_cutout_margin(void) { return (int)lroundf(port_value(PORT_CUTOUT, 0.0f, 2.0f)); }
@@ -418,16 +431,16 @@ static void port_ui_list_pump(void)
     if (!port_ui_item_storage || !port_storage) return;
     float item = MEMF(port_ui_item_storage), value = MEMF(port_storage + 4 * PORT_UI);
     int index = isfinite(item) && item >= 0.0f && item < (float)PORT_UI_ITEMS ? (int)item : -1;
-    if (index >= 0 && (!port_ui_list_synced || item != port_ui_item_seen)) {
+    /* On first sync the profile's raw scale wins over the seeded index, so
+     * old slider profiles retain their saved value, including fractional ones. */
+    if (index >= 0 && port_ui_list_synced && item != port_ui_item_seen) {
         if (value != port_ui_items[index]) {
             port_set_variable(port_names[PORT_UI], port_ui_items[index]);
             void_log("[port] interface scale item %d: %g", index, (double)port_ui_items[index]);
         }
     } else if (index < 0 || !port_ui_list_synced || value != port_ui_value_seen) {
         float scale = port_value(PORT_UI, 0.5f, 2.0f);
-        int nearest = 0;
-        for (int i = 1; i < PORT_UI_ITEMS; ++i)
-            if (fabsf(port_ui_items[i] - scale) < fabsf(port_ui_items[nearest] - scale)) nearest = i;
+        int nearest = port_ui_nearest(scale);
         if (item != (float)nearest) {
             port_set_variable("port_ui_scale_item", (float)nearest);
             void_log("[port] interface scale %g shown as item %d", (double)scale, nearest);

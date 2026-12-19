@@ -20,7 +20,7 @@ typedef struct h5r_lib_shader {
     uint64_t hash;                /* FNV-1a 64 of the bytecode up to its end token */
     uint32_t size;
     uint32_t variant_types;       /* ps_1_x: the sampler types (2 bits per register) it was translated for */
-    uint8_t pixel, major, minor, writes_fog, shadow_pcf;
+    uint8_t pixel, major, minor, writes_fog, shadow_pcf;  /* PCF: 0 none, 1 sampler 1, 2 sampler 0 */
     uint32_t glsl;                /* offset of the GLSL body in the text pool */
     uint32_t spv, spv_words;      /* SPIR-V in the word pool */
     uint8_t attr_count;           /* vertex inputs in location order: usage, usage index */
@@ -46,7 +46,8 @@ typedef struct h5r_lib_shader {
 typedef struct h5r_lib_builtin { const char *name; uint32_t gles, spv, spv_words; } h5r_lib_builtin;
 enum { H5R_BUILTIN_FF_VS, H5R_BUILTIN_FF_PS, H5R_BUILTIN_PRESENT_VS, H5R_BUILTIN_PRESENT_PS, H5R_BUILTIN_ROUTE_VS,
        H5R_BUILTIN_ROUTE_PS, H5R_BUILTIN_FILTER_VS, H5R_BUILTIN_FILTER_CUBIC, H5R_BUILTIN_FILTER_EASU,
-       H5R_BUILTIN_FILTER_RCAS, H5R_BUILTIN_FILTER_COPY, H5R_BUILTIN_DEPTH_COPY, H5R_BUILTIN_DEPTH_COPY_MS, H5R_BUILTIN_COUNT };
+       H5R_BUILTIN_FILTER_RCAS, H5R_BUILTIN_FILTER_COPY, H5R_BUILTIN_DEPTH_COPY, H5R_BUILTIN_DEPTH_COPY_MS,
+       H5R_BUILTIN_FILTER_SGSR, H5R_BUILTIN_COUNT };
 
 typedef struct h5r_lib {
     const h5r_lib_shader *shaders; uint32_t shader_count;

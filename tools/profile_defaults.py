@@ -34,6 +34,10 @@ def bootstrap_profiles(root=ROOT, edition="toe"):
                         b"bind show_console '`'" + newline + auto)
     if re.search(rb"(?m)^[ \t]*setvar[ \t]+ubi_tracking_tool_enabled[ \t]*=", result[paths[1]]):
         setvar(paths[1], "ubi_tracking_tool_enabled", "0")
+    # This is the factory profile copied by the engine for a NEW player, never
+    # autoexec (which runs for saved profiles too). Saved user*.cfg wins normally.
+    for name in ("sound_musicvolume", "sound_sfxvolume"):
+        setvar(paths[1], name, "1", optional=True)
     if edition == "toe":
         return result
     for name, value in {

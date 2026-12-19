@@ -307,6 +307,7 @@ int void_file_host_fd(uint32_t handle);
 /* -------------------------------------------------------------- time */
 uint64_t void_now_100ns(void);       /* FILETIME epoch */
 uint64_t void_monotonic_ns(void);
+void void_combat_ai_trace_init(void);
 uint32_t void_tick_ms(void);
 
 /* ------------------------------------------------------------ exceptions */

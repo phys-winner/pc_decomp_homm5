@@ -40,6 +40,7 @@ static void_regs registers;
 typedef void (*void_fn)(void);
 static void fixture_log(const char *format,...) {(void)format;}
 #define VLOG(...) fixture_log(__VA_ARGS__)
+#define void_log(...) fixture_log(__VA_ARGS__)
 static uint32_t camera_scratch;
 static unsigned dimensions_calls,position_calls,allocation_calls;
 static int fail_allocation,bad_dimensions,bad_return,nonfinite,terrain,bad_context_depth;
@@ -77,6 +78,10 @@ static void fixture_original_projection(void){
 static void_fn void_dispatch_find(uint32_t method){return method==0x7CD0C0?fixture_original_projection:NULL;}
 static void void_dispatch_add(uint32_t method,void_fn function){assert(method==0x7CD0C0&&function);}
 static uint64_t void_monotonic_ns(void) {return 0;}
+/* This fixture supplies no foreground stack dispatcher. */
+static uint32_t void_call_guest(uint32_t va,int n,const uint32_t *args,int pops){
+    (void)va;(void)n;(void)args;(void)pops;assert(0);return 0;
+}
 #include "actual.h"
 static const uint32_t screen=0x10000,info=0x20000,army=0x30000,combat=0x40000;
 static void setup(void){

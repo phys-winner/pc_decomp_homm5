@@ -821,6 +821,33 @@ def db_native_routes(text, edition, *, module, dispatch=False):
     return text
 
 
+# The options factory builds its widgets before publishing the screen. In battle its
+# last instruction sequence explicitly selects page zero. Use the same signed menu
+# sentinel as original category navigation, before any UI pump can see the screen.
+def battle_options_entry(text, edition):
+    init, push, done = {
+        "toe": (b"0075DB80", b"0075DC8F", b"0075DC97"),
+        "vanilla": (b"0070C7C0", b"0070C8CF", b"0070C8D7"),
+        "hof": (b"007084F0", b"007085C2", b"007085CA"),
+    }[edition]
+    entry = b"void sub_" + init + b"(void) {"
+    if entry not in text:
+        return text
+    start = text.index(entry)
+    end = text.index(b"\n}", start)
+    body = text[start:end]
+    argument = b"PUSH32(esp, ebx); /* 0x" + push + b": push ebx */"
+    join = b"\nL_" + done + b":"
+    if body.count(argument) != 1 or body.count(join) != 1:
+        raise ValueError(edition + ": battle options entry has changed")
+    body = body.replace(entry, entry + b"\n    uint32_t opened_frame = void_battle_options_frame();")
+    body = body.replace(argument, b"PUSH32(esp, UINT32_MAX); /* initial category menu */")
+    body = body.replace(join, b"\n    void_battle_options_converted(opened_frame);" + join)
+    declarations = (b"#include <stdint.h>\nextern uint32_t void_battle_options_frame(void);\n"
+                    b"extern void void_battle_options_converted(uint32_t);\n")
+    return declarations + text[:start] + body + text[end:]
+
+
 def override_source(source, local_xmm):
     """The file to compile for a generated source and its extra flags: a
     patched copy under build/ when a transform changes it: x87 precision
@@ -877,7 +904,7 @@ def transform_source(source, local_xmm):
     from native_routes import apply_native_routes, NATIVE_GROUPS
     module = source.parent.name[:-len("-x86")]
     text, _, _ = apply_native_routes(text, EDITION, module=module,
-                                     dispatch=source.name == "recomp_dispatch.c", groups=NATIVE_GROUPS)
+                                     dispatch=source.name == "recomp_dispatch.c", groups=(*NATIVE_GROUPS, "vorbis_mdct"))
     text = db_native_routes(text, EDITION, module=module, dispatch=source.name == "recomp_dispatch.c")
     # Delete common-DLL functions nothing can call, before dedup, so a dead body
     # is removed instead of wrapped. Live bodies stay byte-identical. The dead
@@ -905,6 +932,8 @@ def transform_source(source, local_xmm):
     text = db_path_scan_seam(text, EDITION, module=module)
     text = resource_poll_seam(text, EDITION, module=module)
     text = allocator_check_references(text, EDITION, module=module)
+    if module == "game" and source.name != "recomp_dispatch.c":
+        text = battle_options_entry(text, EDITION)
     return original, text
 
 
@@ -1296,8 +1325,10 @@ def main():
                 extra = extra + ["-I" + str(original.parent)]
         flags = host_flags + host_source_flags(original, EDITION) + extra + coverage_flags
         from native_routes import NATIVE_SOURCES, native_diagnostic_flags
-        if original.name in NATIVE_SOURCES or original.name == "db_native.c":
+        if original.name in NATIVE_SOURCES or original.name in ("db_native.c", "vorbis_native.c"):
             flags = native_diagnostic_flags(flags, GENERATED_FLAGS)
+        if original.name == "vorbis_native.c":
+            include_digest += sha_file(ROOT / "reference/vorbis/mdct_inverse.h")
         if args.rt_check and source.name.startswith("d3d9_"):
             flags += ["-DVOID_RT_CHECK"]
         fp = hashlib.sha256(json.dumps([sha_file(source), host_digest, include_digest, compiler_sha, flags]).encode()).hexdigest()

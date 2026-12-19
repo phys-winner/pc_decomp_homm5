@@ -43,8 +43,10 @@ static void *void_com_host(uint32_t guest){
 /* ACTUAL_COM_MACRO */
 void void_touch_render_pump(void);
 void void_touch_scale_pump(void);
+void void_touch_menu_pump(void);
 int void_touch_scale_unfitted(void){return 0;}
-int void_touch_combat_unfitted(void){return 0;}
+int void_touch_combat_unfitted(int held){return held;}
+void void_touch_battle_trace(int held){(void)held;}
 int void_touch_engine_ready(int kind){(void)kind;return 1;}
 void void_touch_engine_event(const void_touch_event *e){(void)e;++events;}
 void void_touch_ui_pump(void){++uis;}
@@ -58,6 +60,7 @@ static void assert_context(const void_regs *want){
 static void assert_callback(void){
     void_regs want=expected;assert(want.fp_top!=0);want.fp_top=0;assert_context(&want);
 }
+void void_touch_menu_pump(void){assert_callback();void_regs_load(&poison);}
 void void_port_settings_pump(void){
     assert_callback();assert(!device.in_scene);++settings;void_regs_load(&poison);
     unsigned before=settings;void_touch_render_frame_pump();void_touch_pump();assert(settings==before);

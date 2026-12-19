@@ -84,14 +84,14 @@ int main(void)
     for (int degree = 0; degree <= 720; degree += 2, ++frames) {
         double a = degree * 3.14159265358979323846 / 180;
         int n = region(a, 150.0 + 0.01 * degree, 120.0, points);
-        shadow_fit_input in = { points, (uint32_t)n, {light[0], light[1], light[2]}, 512, 0, 0x010D8810u };
+        shadow_fit_input in = { points, (uint32_t)n, {light[0], light[1], light[2]}, TEST_TEXELS, 0, 0x010D8810u };
         shadow_fit_output out;
         CHECK(shadow_fit_solve(&square, &in, &out), "solve at %d", degree);
         if (!degree) { CHECK(out.changed == 2, "first fit %d", out.changed); first_side = out.side; }
         else if (out.changed == 2) ++resized;
         if (out.changed == 1) ++moved;
         CHECK(out.side == first_side, "side %.4f at %d degrees after %.4f", out.side, degree, first_side);
-        double texel = out.side / 512;
+        double texel = out.side / TEST_TEXELS;
         CHECK(fabs(out.u0 / texel - floor(out.u0 / texel + 0.5)) < 1e-6, "corner u %.9f off the grid", out.u0);
         CHECK(fabs(out.v0 / texel - floor(out.v0 / texel + 0.5)) < 1e-6, "corner v %.9f off the grid", out.v0);
         double lo_u = 1e300, hi_u = -1e300, lo_v = 1e300, hi_v = -1e300;
@@ -125,7 +125,7 @@ int main(void)
         shadow_square s = {0};
         float p0[64 * 3], q0[64 * 3];
         int n = region(0.3, 150, 120, p0);
-        shadow_fit_input in = { p0, (uint32_t)n, {light[0], light[1], light[2]}, 512, 0, 1 };
+        shadow_fit_input in = { p0, (uint32_t)n, {light[0], light[1], light[2]}, TEST_TEXELS, 0, 1 };
         shadow_fit_output a, b;
         shadow_fit_solve(&s, &in, &a);
         int m = region(0.3, 190, 160, q0);
@@ -133,8 +133,8 @@ int main(void)
         shadow_fit_solve(&s, &in, &b);
         CHECK(b.changed == 1 && b.side == a.side, "move changed %d side %.3f/%.3f", b.changed, a.side, b.side);
         const float w[3] = {171.25f, 133.5f, 3.75f};
-        double ta = (a.row_u[0] * w[0] + a.row_u[1] * w[1] + a.row_u[2] * w[2] + a.row_u[3]) * 512;
-        double tb = (b.row_u[0] * w[0] + b.row_u[1] * w[1] + b.row_u[2] * w[2] + b.row_u[3]) * 512;
+        double ta = (a.row_u[0] * w[0] + a.row_u[1] * w[1] + a.row_u[2] * w[2] + a.row_u[3]) * TEST_TEXELS;
+        double tb = (b.row_u[0] * w[0] + b.row_u[1] * w[1] + b.row_u[2] * w[2] + b.row_u[3]) * TEST_TEXELS;
         CHECK(fabs((ta - tb) - floor(ta - tb + 0.5)) < 1e-6, "texel phase %.9f", ta - tb);
     }
 
@@ -144,7 +144,7 @@ int main(void)
         shadow_square s = {0};
         float p[64 * 3];
         int n = region(0, 0, 0, p);
-        shadow_fit_input in = { p, (uint32_t)n, {light[0], light[1], light[2]}, 512, 0, 1 };
+        shadow_fit_input in = { p, (uint32_t)n, {light[0], light[1], light[2]}, TEST_TEXELS, 0, 1 };
         shadow_fit_output out;
         shadow_fit_solve(&s, &in, &out);
         double side = out.side;
@@ -165,7 +165,7 @@ int main(void)
         shadow_fit_solve(&s, &in, &out);
         CHECK(out.changed == 2, "texels: changed %d", out.changed);
         float flat[3] = {1, 0, 0};
-        shadow_fit_input bad = { p, (uint32_t)n, {flat[0], flat[1], flat[2]}, 512, 0, 1 };
+        shadow_fit_input bad = { p, (uint32_t)n, {flat[0], flat[1], flat[2]}, TEST_TEXELS, 0, 1 };
         CHECK(!shadow_fit_solve(&s, &bad, &out), "a horizontal light along X has no U axis");
         p[0] = NAN;
         CHECK(!shadow_fit_solve(&s, &in, &out), "NaN point");
@@ -307,10 +307,16 @@ int main(void)
 
     pass_once(n);
     CHECK(MEM8(fit + 0x80) == 0 && getf(U0) == 0, "stock fit is the default");
+    float span[2];
+    CHECK(!void_shadow_fit_span(span), "an uninitialized fit has no texel estimate");
+    put_float(U0, -4); put_float(U1, 60); put_float(V0, 12); put_float(V1, 92);
+    CHECK(void_shadow_fit_span(span) && span[0] == 64 && span[1] == 80, "stock diagnostic span");
     probe_shadow_fix = 1;
     pass_once(n);
     CHECK(getf(U0) == (float)want.u0 && getf(U1) == (float)(want.u0 + want.side), "u bounds %.4f..%.4f", getf(U0), getf(U1));
     CHECK(getf(V0) == (float)want.v0 && getf(V1) == (float)(want.v0 + want.side), "v bounds %.4f..%.4f", getf(V0), getf(V1));
+    CHECK(void_shadow_fit_span(span) && fabs(span[0] - want.side) < 1e-4 &&
+          fabs(span[1] - want.side) < 1e-4, "stable diagnostic span");
     for (int k = 0; k < 4; ++k) {
         CHECK(getf(ROW_U + 4u * (uint32_t)k) == (float)want.row_u[k], "row u %d", k);
         CHECK(getf(ROW_V + 4u * (uint32_t)k) == (float)want.row_v[k], "row v %d", k);
@@ -397,6 +403,7 @@ int main(void)
     CHECK(MEM8(fit + 0x80) == 0x5A && getf(U0) == u0, "shadow-fit-original keeps the engine's result");
     probe_engine_fit = 0;
     MEM8(LINEAR) = 0;
+    CHECK(!void_shadow_fit_span(span), "warp has no single texel estimate");
     pass_once(n);
     CHECK(MEM8(fit + 0x80) == 0x5A && getf(U0) == u0, "warp mapping keeps the engine's result");
     MEM8(LINEAR) = 1;
@@ -415,7 +422,9 @@ int main(void)
 class ShadowFitTest(unittest.TestCase):
     def test_square_is_rotation_stable(self):
         header = (ROOT / "android/host/shadow_fit.h").read_text(encoding="utf-8")
-        compile_probe("shadow_fit", HARNESS, {"shadow_fit.h": header})
+        for texels in (512, 2048):
+            with self.subTest(texels=texels):
+                compile_probe(f"shadow_fit_{texels}", f"#define TEST_TEXELS {texels}\n" + HARNESS, {"shadow_fit.h": header})
 
     def test_seams_are_plain_calls_in_every_contract(self):
         for edition in SEAM_FUNCTIONS:

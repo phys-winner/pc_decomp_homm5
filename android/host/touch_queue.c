@@ -120,6 +120,9 @@ void void_touch_pump(void)
     void_touch_render_pump();
     void_regs_load(&saved);
     g_fp_top = 0;
+    void_touch_menu_pump();
+    void_regs_load(&saved);
+    g_fp_top = 0;
     void_touch_scale_pump();
     void_regs_load(&saved);
     g_fp_top = 0;
@@ -148,8 +151,8 @@ int void_touch_present_hold(void)
     void_regs_save(&saved);
     touch_pumping = 1;
     g_fp_top = 0;
-    int hold = void_touch_scale_unfitted();
-    hold |= void_touch_combat_unfitted();
+    int hold = void_touch_combat_unfitted(void_touch_scale_unfitted());
+    void_touch_battle_trace(hold);
     void_regs_load(&saved);
     touch_pumping = 0;
     return hold;
@@ -167,6 +170,9 @@ void void_touch_render_frame_pump(void)
     void_regs_load(&saved);
     g_fp_top = 0;
     void_touch_render_pump();
+    void_regs_load(&saved);
+    g_fp_top = 0;
+    if (!loading_present_depth) void_touch_menu_pump();
     void_regs_load(&saved);
     g_fp_top = 0;
     if (!loading_present_depth) void_touch_scale_pump();

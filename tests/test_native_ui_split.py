@@ -240,6 +240,9 @@ int main(void)
     d.ui_active = 0; world_filter = 2; filter_ok = 0; int before = blits; h5r_ui_promote(&d);
     assert(filters == 3 && blits == before + 1 && d.ui_active);   /* a filter that cannot run: bilinear */
 
+    d.ui_active = 0; world_filter = 3; filter_ok = 1; test_sharpness = 1.0f; h5r_ui_promote(&d);
+    assert(filters == 4 && last_mode == 3 && !last_tmp && d.ui_active);
+
     /* the scene as large as the window (render scale 100 %): no promotion */
     d.ui_active = 0; display_w = 1920; display_h = 864; h5r_ui_promote(&d);
     assert(!d.ui_active && h5r_present_image(&d) == &bb.img);

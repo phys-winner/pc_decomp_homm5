@@ -22,11 +22,12 @@ static uint32_t void_thread_id(void) { return current_thread; }
 static void_regs expected,poison;
 static void_touch_event received[1024];
 static unsigned received_count,ui_pumps,scale_pumps,settings_pumps;
-static char order[64];   /* pump order within one pass: p settings, r render, s scale, u UI, t text */
+static char order[64];   /* p settings, r render, m menu, s scale, u UI, t text */
 static void pumped(char which) { size_t n=strlen(order); assert(n+1<sizeof order); order[n]=which; order[n+1]=0; }
 static int gate_mode;
 int void_touch_scale_unfitted(void){return 0;}
-int void_touch_combat_unfitted(void){return 0;}
+int void_touch_combat_unfitted(int held){return held;}
+void void_touch_battle_trace(int held){(void)held;}
 static uint64_t touch_frame;
 static struct {int active,ui,retiring;uint64_t begin_frame,release_frame;} gesture;
 #include "engine_ready.h"
@@ -80,6 +81,10 @@ static void void_port_settings_pump_spy(void) {
     void_regs_load(&poison); void_touch_pump();
 }
 #define void_port_settings_pump void_port_settings_pump_spy
+void void_touch_menu_pump(void) {
+    assert(current_thread==7); assert_callback_context(); pumped('m');
+    void_regs_load(&poison); void_touch_pump();
+}
 static void void_touch_scale_pump_spy(void) {
     assert(current_thread==7); assert_callback_context(); ++scale_pumps; pumped('s');
     void_regs_load(&poison); void_touch_pump();
@@ -148,12 +153,12 @@ int main(void) {
     current_thread=7; main_hwnd=0; drain(); assert(!received_count && !ui_pumps);
     assert(!settings_pumps && !order[0]);
     main_hwnd=0x1234; drain(); assert(received_count==3 && ui_pumps==1 && scale_pumps==1 && settings_pumps==1);
-    assert(!strcmp(order,"prsut"));   /* option changes are applied before this pass's render/scale pumps */
+    assert(!strcmp(order,"prmsut"));   /* settings and menu resolve before this pass's layout */
     assert(received[0].kind==TOUCH_BEGIN && received[1].kind==TOUCH_TAP && received[2].kind==TOUCH_END);
     close_float(received[0].x,640); close_float(received[0].y,400);
     drain(); assert(received_count==3 && ui_pumps==2 && scale_pumps==2 && settings_pumps==2);
     /* The render-frame pump (Present without a message pump): settings, render, scale. */
-    order[0]=0; void_touch_render_frame_pump(); assert_context(); assert(!strcmp(order,"prs") && settings_pumps==3);
+    order[0]=0; void_touch_render_frame_pump(); assert_context(); assert(!strcmp(order,"prms") && settings_pumps==3);
     current_thread=42; void_touch_render_frame_pump(); current_thread=7; assert(settings_pumps==3);
     reset();
 

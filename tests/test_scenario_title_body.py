@@ -24,6 +24,8 @@ static unsigned drawing_layer,preparing_layer,canvas_epoch=1;
 static int scale_layer_live(const scale_layer *layer){(void)layer;return 1;}
 static int scale_prepare_layer(const scale_layer *layer){(void)layer;machine.flags^=123;return 1;}
 static uint32_t scale_modal_widget(uint32_t root){(void)root;return 0;}
+static void scale_cinematic_text(uint32_t w,unsigned d,unsigned *r){(void)w;(void)d;(void)r;assert(0);}
+static void scale_touch_tooltip(uint32_t root,float w,float h){(void)root;(void)w;(void)h;machine.flags^=789;}
 static void scale_resource_text(uint32_t w,unsigned d,unsigned *r,int inside){(void)w;(void)d;(void)r;(void)inside;machine.flags^=456;}
 '''
 

@@ -11,6 +11,7 @@ static unsigned char memory[0x20000];
 #define VLOG(...) ((void)0)
 static struct {uint32_t screen;int requested,percent;} fit;
 static struct {uint32_t screen;} viewport;
+static struct {uint32_t screen;int modal;} canvas_seen;
 static uint32_t viewport_scratch;
 static int void_vm_readable(uint32_t a,uint32_t n){return a>=0x100&&(uint64_t)a+n<=sizeof memory;}
 static int void_vm_writable(uint32_t a,uint32_t n){return void_vm_readable(a,n);}

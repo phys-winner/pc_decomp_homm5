@@ -1,8 +1,10 @@
 """Exercise the native camera bridge against the engine call/coordinate ABI."""
 from pathlib import Path
 import re
+import sys
 import unittest
 from test_static_tls import compile_probe
+from test_d3d_lifecycle import function
 
 ROOT = Path(__file__).resolve().parents[1]
 ROUTE_PACKET = re.search(r"enum \{ COMBAT_ROUTE_MAX_POINTS =[^;]+;",
@@ -22,9 +24,9 @@ static unsigned char memory[0x1100000];
 static uint32_t g_eax, g_ecx, g_esp=0x70000, g_edx, g_esi, g_edi;
 #define ARG(i) MEM32(g_esp+4+4*(i))
 typedef void (*void_fn)(void);
-typedef struct { unsigned unused; } void_regs;
-static void void_regs_save(void_regs *saved) {(void)saved;abort();}
-static void void_regs_load(const void_regs *saved) {(void)saved;abort();}
+typedef struct { uint32_t eax,ecx,esp,edx,esi,edi; } void_regs;
+static void void_regs_save(void_regs *s) {s->eax=g_eax;s->ecx=g_ecx;s->esp=g_esp;s->edx=g_edx;s->esi=g_esi;s->edi=g_edi;}
+static void void_regs_load(const void_regs *s) {g_eax=s->eax;g_ecx=s->ecx;g_esp=s->esp;g_edx=s->edx;g_esi=s->esi;g_edi=s->edi;}
 static int touch_mode=1, edge_calls, set_calls, unfollow_calls, convert_calls, ray_calls;
 static int bad_ray, failed_allocation, town_sets, perspective;
 static int town_initializations, town_busy, town_modal, town_init_failure, missing_init;
@@ -35,9 +37,10 @@ static void_fn registered;
 #define MEMF(a) (*(float *)GPTR(a))
 static int void_verbose;
 static uint64_t void_monotonic_ns(void) {return 1000000000ull;}
-static int camera_present_logs;
-static void fixture_log(const char *format,...) {if(strstr(format,"camera-present"))++camera_present_logs;}
+static int camera_present_logs, frame_keep_logs, clobber_stack_calls;
+static void fixture_log(const char *format,...) {if(strstr(format,"camera-present"))++camera_present_logs;if(strstr(format,"frame-keep"))++frame_keep_logs;}
 #define VLOG(...) fixture_log(__VA_ARGS__)
+#define void_log(...) fixture_log(__VA_ARGS__)
 /* port_settings.c: the options page's camera sensitivity. */
 static float option_sensitivity=1.0f;
 static float void_port_camera_sensitivity(void) {return option_sensitivity;}
@@ -97,8 +100,9 @@ static void project_world(const float *pose,const float *world,float *raw) {
 static uint32_t void_call_guest(uint32_t va,int n,const uint32_t *args,int pops) {
     if(va==0x8385A0) {assert(!n&&!args&&pops==1);return current_top?0x11000:0;}
     if(va==0xD119FC) {
-        assert(n==5&&args[0]==0x11024&&!args[1]&&args[2]==0xF272C0&&args[3]==0xF323A8&&!args[4]&&!pops);
-        return current_top;
+        assert(n==5&&(args[0]==0x11024||args[0]==0x11124)&&!args[1]&&args[2]==0xF272C0&&args[3]==0xF323A8&&!args[4]&&!pops);
+        if(clobber_stack_calls){g_eax=1;g_ecx=2;g_esp=3;g_edx=4;g_esi=5;g_edi=6;}
+        return args[0]==0x11124?0x10000:current_top;
     }
     assert(va==0x7D46B0&&!n&&!args&&pops==1&&g_esi==0x50720&&g_edi==0x506B0);
     put_float(g_edi+0x1C,fminf(get_float(g_esi+8),fmaxf(get_float(g_esi),get_float(g_edi+0x1C))));
@@ -430,6 +434,74 @@ int main(void) {
         assert(projected_fov>60&&projected_fov<61&&projected_rod==42&&projected_centre==.07f);
         assert(MEMF(0x20070)==42&&MEMF(0x20060)==.07f&&MEMF(0x20080)==50);
     }
+    /* A settings screen is a separate interface above the live combat owner.
+       Preserve the entire framing cache, projection and native pose at UI100/200,
+       including deployments and duels, and reject readable but detached owners. */
+    {
+        unsigned char previous[sizeof framing];memcpy(previous,&framing,sizeof framing);
+        unsigned char native[40];memcpy(native,GPTR(0x20070),40);
+        uint32_t previous_head=MEM32(0xFE719C);
+        MEM32(0xFE719C)=0x12000;MEM32(0x12000)=0x12020;
+        MEM32(0x12020)=0x12040;MEM32(0x12028)=0x11000;
+        MEM32(0x12040)=0x12000;MEM32(0x12048)=0x11100;
+        MEM32(0x11004)=0x11010;MEM32(0x11014)=0x20;
+        MEM32(0x11104)=0x11110;MEM32(0x11114)=0x20;
+        MEM32(0x13000)=0xE3DA1C;clobber_stack_calls=1;
+        for(int mode=0;mode<4;++mode){
+            memset(&framing,0,sizeof framing);combat_modal=0;current_top=0x10000;
+            float height=mode?384.0f:768.0f,hud=height*.65f;
+            MEMF(0xF74BE4)=height;MEMF(0x20074)=-.785f;MEMF(0x20080)=50;
+            MEM32(0x102E0)=mode>=2?0x1000:0x88;
+            void_touch_combat_frame(0x10000,height*2.222222f,height,hud,0,0);
+            /* A previously fitted deployment/duel must not refit under the modal. */
+            if(mode>=2){framing.fitted=framing.grid_fitted=1;framing.centre=-.23f;}
+            camera_projection();
+            if(mode==3){framing.duel=framing.duel_ready=1;framing.duel_turning=1;}
+            float lens_fov=projected_fov,lens_centre=projected_centre;
+            unsigned char snapshot[sizeof framing];memcpy(snapshot,&framing,sizeof framing);
+            unsigned char pose[40];memcpy(pose,GPTR(0x20070),40);
+            current_top=0x13000;MEMF(0xF74BE4)=mode?768.0f:500.0f;
+            for(int i=0;i<12;++i){
+                void_regs before,after;void_regs_save(&before);
+                void_touch_combat_frame(0,0,0,0,0,0);
+                camera_projection();
+                void_regs_save(&after);assert(!memcmp(&before,&after,sizeof before));
+                assert(combat_modal&&!void_touch_combat_unfitted(0));
+                assert(!memcmp(snapshot,&framing,sizeof framing));
+                assert(!memcmp(pose,GPTR(0x20070),40));
+                assert(projected_fov==lens_fov&&projected_centre==lens_centre);
+            }
+            void_touch_combat_frame(0x10000,999,768,600,0,0);
+            assert(!memcmp(snapshot,&framing,sizeof framing)); /* Background layout cannot replace its canvas. */
+            if(mode==3){framing.duel=framing.duel_ready=framing.duel_turning=0;}
+            current_top=0x10000;MEMF(0xF74BE4)=height;
+            void_touch_combat_frame(0x10000,height*2.222222f,height,hud,0,0);
+            camera_projection();assert(!combat_modal);
+            assert(projected_fov==lens_fov&&projected_centre==lens_centre);
+            assert(framing.camera==0x20000&&framing.height==height);
+            /* A child modal can retain the same screen/interface owner. */
+            MEMF(0xF74BE4)=500;void_touch_combat_frame(0,0,0,0,0,0);
+            camera_projection();assert(combat_modal&&projected_fov==lens_fov&&projected_centre==lens_centre);
+            MEMF(0xF74BE4)=height;
+            void_touch_combat_frame(0x10000,height*2.222222f,height,hud,0,0);
+            assert(!combat_modal);
+        }
+        assert(frame_keep_logs==8);
+        current_top=0x13000;void_touch_combat_frame(0,0,0,0,0,0);assert(combat_modal);
+        MEM32(0x12020)=0x12000;camera_projection();assert(!framing.camera&&!combat_modal);
+        MEM32(0x12020)=0x12040;current_top=0x10000;MEM32(0x102E0)=0x88;
+        void_touch_combat_frame(0x10000,853.3333f,384,250,0,0);
+        MEM32(0x100A4)=0x20100;current_top=0x13000;
+        void_touch_combat_frame(0,0,0,0,0,0);assert(!framing.camera&&!combat_modal);
+        MEM32(0x100A4)=0x20000;current_top=0x10000;
+        void_touch_combat_frame(0x10000,853.3333f,384,250,0,0);
+        MEM32(0x12020)=0x12020;current_top=0x13000;
+        void_touch_combat_frame(0,0,0,0,0,0);assert(!framing.camera&&!combat_modal);
+        memcpy(&framing,previous,sizeof framing);memcpy(GPTR(0x20070),native,40);
+        MEM32(0xFE719C)=previous_head;MEM32(0x102E0)=0;MEMF(0xF74BE4)=439;
+        current_top=0x10000;clobber_stack_calls=0;
+        puts("PASS modal battle framing: UI100/200, deployment/duel cache freeze, identical render/pick lens, close without refit, detached/replaced/cyclic owner rejection, register preservation and 8-log cap");
+    }
     MEMF(0x66000)=960;camera_projection();assert(projected_fov==50);
     MEM32(g_esp+8)=0;MEMF(0x20060)=0;MEMF(0x20070)=21;
     for(int i=0;i<48;++i){
@@ -479,7 +551,7 @@ int main(void) {
     MEM32(0x102E0)=0;
     MEMF(0x20070)=35; /* Native intermediate operator pose, outside the idle lens. */
     MEMF(0xF74BE4)=457.14f; /* The real deployment-to-battle HUD also resizes its canvas. */
-    void_touch_combat_unfitted();
+    void_touch_combat_unfitted(0);
     void_touch_combat_frame(0x10000,1016.07f,457.14f,280,300,390);
     /* More fit rounds in this SAME Present must not refill the slew budget. */
     void_touch_combat_frame(0x10000,1020,460,282,300,390);
@@ -492,7 +564,7 @@ int main(void) {
     assert(fabsf(framing.centre-old_fit)<=.02001f);
     assert(fabsf(framing.ratio-1)<=.02001f);
     for(int i=0;i<100;++i) {
-        void_touch_combat_unfitted();
+        void_touch_combat_unfitted(0);
         void_touch_combat_frame(0x10000,1016.07f,457.14f,280,300,390);
     }
     float target_ratio=fmaxf(1,(1-(457.14f-280)/768)*457.14f/280);
@@ -508,14 +580,14 @@ int main(void) {
        First live fitting must slew too, not jump by the entire HUD shift. */
     framing.camera=0;MEM32(0x102E0)=0;MEMF(0xF74BE4)=384;
     void_touch_combat_frame(0x10000,853.5f,384,384,0,0);
-    for(int i=0;i<4;++i)void_touch_combat_unfitted();
+    for(int i=0;i<4;++i)void_touch_combat_unfitted(0);
     assert(framing.presented&&framing.centre==0);
     MEM32(0x102E0)=0x1000;MEMF(0x20078)=-1.5707963f;
     void_touch_combat_frame(0x10000,853.5f,384,250,300,350);
     assert(framing.centre<0&&framing.centre>=-.02001f);
     for(int i=0;i<40;++i) {
         float previous=framing.centre;
-        void_touch_combat_unfitted();
+        void_touch_combat_unfitted(0);
         void_touch_combat_frame(0x10000,853.5f,384,250,300,350);
         camera_projection();assert(fabsf(framing.centre-previous)<=.02001f);
     }
@@ -526,11 +598,11 @@ int main(void) {
     camera_projection();camera_projection();
     assert(camera_diag.valid&&camera_present_logs==0);
     assert(camera_diag.applied_centre==projected_centre&&MEMF(0x20060)==0);
-    void_touch_combat_unfitted();
+    void_touch_combat_unfitted(0);
     assert(camera_present_logs==1&&!camera_diag.valid);
-    void_touch_combat_unfitted();assert(camera_present_logs==1);
-    camera_projection();void_touch_combat_unfitted();assert(camera_present_logs==2);
-    void_verbose=0;camera_projection();void_touch_combat_unfitted();assert(camera_present_logs==2);
+    void_touch_combat_unfitted(0);assert(camera_present_logs==1);
+    camera_projection();void_touch_combat_unfitted(0);assert(camera_present_logs==2);
+    void_verbose=0;camera_projection();void_touch_combat_unfitted(0);assert(camera_present_logs==2);
     MEM32(g_esp+4)=0;
     MEMF(0x20070)=42;
     MEM32(0x10000)=0xE230E4;MEMF(0xF74BE4)=439;
@@ -570,6 +642,65 @@ int main(void) {
 '''
 
 class TouchCameraTest(unittest.TestCase):
+    def test_slow_battle_turn_all_editions(self):
+        source = (ROOT / "android/host/main.c").read_text(encoding="utf-8")
+        turn = source[source.index("#define CAMERA_TURN_SECONDS"):source.index("static void camera_diag_init(")]
+        turn = turn.replace(function(turn, "static double camera_now_seconds("),
+                            "static double camera_now_seconds(void) { return fixture_time; }")
+        harness = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef void (*void_fn)(void);
+static uint32_t mem[0x4000], g_ecx;
+#define MEM32(p) mem[(p)/4]
+#define MEMF(p) (*(float*)&MEM32(p))
+static unsigned calls, steps;
+static int void_verbose, fixture_pending;
+static double fixture_time;
+static int void_touch_duel_entry_pending(uint32_t camera){assert(camera==0x3000);return fixture_pending;}
+static int void_vm_readable(uint32_t p,uint32_t n){return p>=0x100 && (uint64_t)p+n<=sizeof mem;}
+#define void_vm_writable void_vm_readable
+static void void_log(const char *fmt,...){if(strstr(fmt,"[turn-step]"))++steps;}
+#include "turn.h"
+static void native_update(void){
+    uint32_t cam=MEM32(g_ecx+0x114);++calls;
+    if(cam) MEMF(cam+0x78)+=.6f*(MEMF(g_ecx+0x120)-MEMF(cam+0x78));
+}
+int main(void){
+    const uint32_t op=0x1000,cam=0x3000;
+    original_camera_update=native_update;
+    MEM32(op+0x114)=cam;MEM32(cam)=EXPECTED_CAMERA;
+    MEMF(op+0x128)=MEMF(cam+0x80)=54;MEMF(op+0x130)=MEMF(cam+0x88)=500;
+    for(unsigned turn=0;turn<8;++turn){
+        float start=-1.570796327f;
+        MEMF(cam+0x78)=start;MEMF(op+0x120)=-start;fixture_pending=1;
+        for(unsigned n=0;n<12;++n){
+            fixture_time+=.630;g_ecx=op;camera_update_snap();assert(MEMF(cam+0x78)==start);
+        }
+        fixture_pending=0;
+        float prev=start;
+        for(unsigned n=0;n<8;++n){
+            fixture_time+=.630;g_ecx=0x5000;camera_update_snap();
+            if(n==3){MEMF(op+0x120)+=.0003f;MEMF(op+0x134)+=.06f;}
+            g_ecx=op;camera_update_snap();
+            float yaw=MEMF(cam+0x78);
+            assert(yaw>prev && yaw-prev<.64f && yaw==MEMF(cam+0x17c));prev=yaw;
+        }
+        assert(prev==MEMF(op+0x120));MEMF(op+0x134)=0;
+    }
+    assert(calls==8*(12+16) && steps<=24 && steps>0);
+    puts("PASS held entrance, slow visible turn, unrelated operator, endpoint jitter, mirrored exact yaw and log cap");
+    return 0;
+}
+'''
+        for edition, table in (("toe", "0xE44224"), ("vanilla", "0xE20D2C"), ("hof", "0xDF5C94")):
+            with self.subTest(edition=edition):
+                definitions = f'#define HOMM5_EDITION "{edition}"\n#define EXPECTED_CAMERA {table}\n'
+                compile_probe("battle-turn-" + edition, definitions + harness, {"turn.h": turn})
+
     def camera_source(self):
         source = (ROOT / "android/host/touch_camera.c").read_text(encoding="utf-8")
         for name in ("host.h", "input.h", "touch.h"):
@@ -579,6 +710,76 @@ class TouchCameraTest(unittest.TestCase):
     def test_camera_engine_contract(self):
         source = self.camera_source()
         compile_probe("touch_camera", HARNESS, {"touch_camera_impl.h": source})
+
+    def test_modal_owner_membership_all_editions(self):
+        sys.path.insert(0, str(ROOT / "tools"))
+        import port_patches
+
+        harness = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+static unsigned char memory[0x1100000];
+#define GPTR(a) (memory+(uint32_t)(a))
+#define MEM32(a) (*(uint32_t *)GPTR(a))
+static struct { uint32_t camera,screen,phase; } framing={0x20000,0x10000,0};
+typedef void (*void_fn)(void);
+typedef struct { uint32_t ecx,esp; } void_regs;
+static uint32_t ecx=123,esp=456,current_top=0x13000;
+static void void_regs_save(void_regs *s){s->ecx=ecx;s->esp=esp;}
+static void void_regs_load(const void_regs *s){ecx=s->ecx;esp=s->esp;}
+static int void_vm_readable(uint32_t a,uint32_t n){return a>=0x100&&(uint64_t)a+n<=sizeof memory;}
+static void dummy(void){}
+static void_fn void_dispatch_find(uint32_t a){return a==@TOP@||a==@CAST@?dummy:0;}
+static uint32_t void_call_guest(uint32_t a,int n,const uint32_t *args,int pops){
+ ecx=321;esp=654;
+ if(a==@TOP@){assert(n==0&&!args&&pops==1);return 0x11000;}
+ assert(a==@CAST@&&n==5&&!pops&&!args[1]&&!args[4]&&args[2]==@ISCREEN@&&args[3]==@SCREEN@);
+ assert(args[0]==0x11024||args[0]==0x11124);
+ return args[0]==0x11024?current_top:0x10000;
+}
+#include "modal_owner.h"
+int main(void){
+ MEM32(@LIST@)=0x12000;MEM32(0x12000)=0x12020;
+ MEM32(0x12020)=0x12040;MEM32(0x12028)=0x11000;
+ MEM32(0x12040)=0x12000;MEM32(0x12048)=0x11100;
+ MEM32(0x11004)=0x11010;MEM32(0x11014)=0x20;
+ MEM32(0x11104)=0x11110;MEM32(0x11114)=0x20;
+ MEM32(0x10000)=@BATTLE@;MEM32(0x20000)=@CAMERA@;
+ MEM32(0x10000+@LINK@)=0x20000;MEM32(0x13000)=@OPTIONS@;
+ uint32_t foreground=0;
+ assert(combat_frame_live(&foreground)&&foreground==0x13000&&ecx==123&&esp==456);
+ MEM32(0x13000)=0x1234; /* Other foreground modal screens use the same path. */
+ assert(combat_frame_live(&foreground)&&foreground==0x13000);
+ current_top=0x10000;assert(combat_frame_live(&foreground)&&foreground==0x10000);
+ current_top=0x13000;
+ MEM32(0x12020)=0x12000;assert(!combat_frame_live(&foreground));
+ MEM32(0x12020)=0x12020;assert(!combat_frame_live(&foreground));
+ MEM32(0x12020)=0x12040;MEM32(0x10000+@LINK@)=0x20100;
+ assert(!combat_frame_live(&foreground));MEM32(0x10000+@LINK@)=0x20000;
+ MEM32(0x10000)=0x1234;assert(!combat_frame_live(&foreground));MEM32(0x10000)=@BATTLE@;
+ MEM32(0x20000)=0x1234;assert(!combat_frame_live(&foreground));MEM32(0x20000)=@CAMERA@;
+ MEM32(@LIST@)=0xFFFFFFF0u;assert(!combat_frame_live(&foreground));
+ assert(ecx==123&&esp==456);
+ puts("PASS modal owner: edition camera offset, RTTI addresses, options/other modal, live stack, stale/cyclic/malformed stack and replacement rejection");
+ return 0;
+}
+'''
+        for edition in ("toe", "vanilla", "hof"):
+            with self.subTest(edition=edition):
+                path, _ = port_patches.adapt_host_source(
+                    ROOT / "android/host/touch_camera.c",
+                    ROOT / "build/tests" / ("modal-owner-" + edition), edition)
+                source = port_patches.legacy_ui_branch(path.read_bytes(), edition != "toe").decode()
+                helpers = function(source, "static uint32_t camera_interface_screen(") + "\n" + function(source, "static int combat_frame_live(")
+                addresses = port_patches.load_contract(edition)["addresses"] if edition != "toe" else {}
+                fixture = harness
+                for key, address in {"TOP": "008385A0", "CAST": "00D119FC", "ISCREEN": "00F272C0",
+                                     "SCREEN": "00F323A8", "LIST": "00FE719C", "BATTLE": "00E1DA84",
+                                     "CAMERA": "00E44224", "OPTIONS": "00E3DA1C"}.items():
+                    fixture = fixture.replace("@" + key + "@", "0x" + addresses.get(address, address) + "u")
+                fixture = fixture.replace("@LINK@", "0xA4" if edition == "toe" else "0x9C")
+                compile_probe("modal-owner-" + edition, fixture, {"modal_owner.h": helpers})
 
     def test_battle_framing_rejects_forced_zoom_and_shift(self):
         source = self.camera_source()

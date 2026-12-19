@@ -17,6 +17,17 @@ static struct {
     int physical_w, physical_h, failed;
 } render_attempt;
 
+/* Sample the same completed Present count as the renderer, including after device recreation. */
+uint32_t void_battle_options_frame(void)
+{
+    return g_d3d_device ? g_d3d_device->frame : 0;
+}
+
+void void_battle_options_converted(uint32_t opened_frame)
+{
+    void_log("[menu] battle options: opened frame=%u converted frame=%u", opened_frame, void_battle_options_frame());
+}
+
 static uint32_t render_read32(uint32_t address)
 {
     return void_vm_readable(address, 4) ? MEM32(address) : 0;

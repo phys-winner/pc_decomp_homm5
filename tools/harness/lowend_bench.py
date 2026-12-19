@@ -43,7 +43,7 @@ PRESETS = {
     'max': dict(gfx_quality=1, gfx_fsaa=4, gfx_texture_mip=0, gfx_16bit_textures=0,
                 gfx_noshadows=0, gfx_dynamic_lights=1, gfx_particles=1,
                 gfx_water_reflection=1, gfx_true_water_reflection=1,
-                gfx_anisotropic_filter=8, gfx_depth_tex_resolution=1024),
+                gfx_anisotropic_filter=8, gfx_depth_tex_resolution=2048),
 }
 # ToE 3.1 bindings from the existing harness/min-runtime-vars investigation.
 BINDINGS = [
@@ -190,7 +190,8 @@ def main():
             answer = look('settings', 'Is the Settings screen visible? Answer yes/no first. '
                           'Give Доп. графика tab center as TARGET=(x,y). Screenshot only.')
             target(answer)
-            expected_filter = 'Билинейный' if overrides.get('port_world_filter', 2) == 0 else 'FSR 1'
+            mode = int(max(0, min(3, overrides.get('port_world_filter', 2))) + 0.5)
+            expected_filter = ('Билинейный', 'Бикубический', 'FSR 1', 'SGSR 1')[mode]
             answer = look('graphics-verify', 'Is Фильтр игры currently showing ' + expected_filter +
                           '? Answer yes/no first, read the selected text. '
                           'Give Эффекты section/tab center as TARGET=(x,y). Screenshot only.')

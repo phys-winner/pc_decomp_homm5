@@ -535,9 +535,10 @@ static deflate_stream *deflate_find(uint32_t guest)
 
 static void deflate_forget(deflate_stream *s, int result)
 {
-    void_log("[deflate-native] stream %u %s: level %d bits %d, %llu -> %llu bytes in %d calls, %.2f ms, end %d",
-             s->serial, s->is_native ? "native" : "original", s->level, s->bits, (unsigned long long)s->in,
-             (unsigned long long)s->out, s->calls, (double)s->ns / 1e6, result);
+    if (s->calls || result || void_verbose)
+        void_log("[deflate-native] stream %u %s: level %d bits %d, %llu -> %llu bytes in %d calls, %.2f ms, end %d",
+                 s->serial, s->is_native ? "native" : "original", s->level, s->bits, (unsigned long long)s->in,
+                 (unsigned long long)s->out, s->calls, (double)s->ns / 1e6, result);
     deflate_stream **link = &deflates;
     while (*link != s) link = &(*link)->next;
     *link = s->next;

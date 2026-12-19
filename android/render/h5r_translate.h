@@ -24,7 +24,7 @@ typedef struct h5r_translation {
     int samplers[16][2], sampler_count;       /* register, type (0 2D, 1 cube, 2 3D) */
     unsigned ps_colors, ps_tex, ps_fog;       /* varyings a pixel half reads */
     int writes_fog;
-    int shadow_pcf;                           /* the terrain shadow receiver got its PCF lookup */
+    int shadow_pcf;                           /* alpha PCF: 0 none, 1 sampler 1, 2 sampler 0 */
     unsigned input_mask;                      /* vertex input locations */
     char *glsl;                               /* the body, without #version */
 } h5r_translation;

@@ -69,9 +69,10 @@ void h5r_frame_presented(h5r_device *d, const char *backend, double swap_ms, dou
     uint64_t now = void_monotonic_ns(), cpu = (uint64_t)cpu_now.tv_sec * 1000000000ull + (uint64_t)cpu_now.tv_nsec;
     uint64_t wait = void_lock_wait_ns();
     /* a new device (the game recreates it when its video settings change) starts the statistics anew */
-    static const h5r_device *last;
     static uint64_t mem_at;
-    if (last != d) { last = d; start = 0; mem_line(d, "device"); mem_at = now; }
+    /* Present increments the zero-initialized counter before calling us. A new device can
+     * occupy the exact same address as the one that owned the previous window. */
+    if (d->frame == 1) { start = 0; mem_line(d, "device"); mem_at = now; }
     else if (now - mem_at >= 30000000000ull) { mem_line(d, "30 s"); mem_at = now; }
     uint32_t frames = d->frame - frame_start;
     if (start && now - start < 5000000000ull && frames < 600) return;
@@ -82,7 +83,8 @@ void h5r_frame_presented(h5r_device *d, const char *backend, double swap_ms, dou
                  "%.0f draws (%.0f streamed), %.0f primitives, %.1f KiB uploads (%.1f textures, %.1f streamed); "
                  "%.1f passes, %.1f loads, %.2f ms query wait, %.2f ms GPU; pool %.1f KiB, %.0f spans, %.2f discards, %u mismatches; "
                  "queries %.1f event polls, %.1f occlusion polls, %.2f poll flushes, %.2f event flushes; "
-                 "%.1f KiB pool indices, %.1f KiB sparse vertices, %.1f KiB sparse indices, %.1f KiB direct UP",
+                 "%.1f KiB pool indices, %.1f KiB sparse vertices, %.1f KiB sparse indices, %.1f KiB direct UP; "
+                 "pool %.1f measured, %.1f compacted, %.1f -> %.1f vertices/measured draw",
                  d->frame, backend, frames * 1e9 / (double)(now - start), (double)(now - start) / 1e6 / frames,
                  (double)(cpu - cpu_start) / 1e6 / frames, (double)(wait - wait_start) / 1e6 / frames, swap_sum / frames,
                  (double)draws / frames, (double)streamed / frames, (double)prims / frames,
@@ -100,7 +102,10 @@ void h5r_frame_presented(h5r_device *d, const char *backend, double swap_ms, dou
                  (double)(d->upload_pool_indices - pool_indices_start) / 1024.0 / frames,
                  (double)(d->upload_sparse_vertices - sparse_vertices_start) / 1024.0 / frames,
                  (double)(d->upload_sparse_indices - sparse_indices_start) / 1024.0 / frames,
-                 (double)(d->upload_direct_up - direct_up_start) / 1024.0 / frames);
+                 (double)(d->upload_direct_up - direct_up_start) / 1024.0 / frames,
+                 (double)d->pool_range_draws / frames, (double)d->pool_compact_draws / frames,
+                 d->pool_range_draws ? (double)d->pool_input_vertices / d->pool_range_draws : 0.0,
+                 d->pool_range_draws ? (double)d->pool_output_vertices / d->pool_range_draws : 0.0);
     if (start && frames && sub_on)
         void_log("[h5r] submit %u: per frame %.1f replies, %.2f ms reply wait, %.2f ms present wait, %.2f ms worker",
                  d->frame, (double)(sub_replies - sub_replies0) / frames,
@@ -119,5 +124,7 @@ void h5r_frame_presented(h5r_device *d, const char *backend, double swap_ms, dou
     gpu_start = d->gpu_ns;
     pool_start = d->upload_pool; spans_start = d->pool_spans; discards_start = d->pool_discards;
     mismatch_start = d->pool_mismatch;
+    d->pool_range_draws = d->pool_compact_draws = 0;
+    d->pool_input_vertices = d->pool_output_vertices = 0;
     swap_sum = 0; draws = prims = streamed = passes = loads = 0;
 }

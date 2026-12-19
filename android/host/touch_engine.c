@@ -265,6 +265,16 @@ static void port_menu_pump(void)
 }
 #endif
 
+/* BeginScene runs before widgets draw, including frames without a message pump.
+ * Resolve battle options' stock-page -> categories transition before that draw.
+ * Keep port_menu_pump intact: legacy contracts adapt its member offsets. */
+void void_touch_menu_pump(void)
+{
+#ifdef VOID_ANDROID_APP
+    port_menu_pump();
+#endif
+}
+
 static int same_screen(void)
 {
     uint32_t screen = current_screen();
@@ -1109,6 +1119,34 @@ static int book_swipe(float x, float y)
                                         : (across ? (dx < 0 ? 0x0067E2E0u : 0x0067E320u) : 0x0067E2A0u), unused = 0;
     if (!void_dispatch_find(action)) return 0;
     void_call_guest_this(action, gesture.screen, 1, &unused);
+    /* 6855E0 (1.6 63F320, 2.1 6442E0) skips the selected bookmark's
+       transform while the page animates. Apply its stationary transform to
+       the new mesh now; leave the page animation and selected school intact.
+       These fields precede closing by the same distances in all editions:
+       school 19C/194/190, tabs 1D0/1C8/1C4, mesh 1E4/1DC/1D8. */
+    if (along && gesture.book == 1 && same_screen() && !MEM8(gesture.screen + closing) &&
+        read32(gesture.screen + closing - 0x29)) {
+        uint32_t school = read32(gesture.screen + closing - 0x51);
+        uint32_t begin = read32(gesture.screen + closing - 0x1D);
+        uint32_t end = read32(gesture.screen + closing - 0x19);
+        uint32_t mesh = read32(gesture.screen + closing - 9), method = object_method(mesh, 0x80);
+        if (school < 7 && begin && end >= begin && end - begin <= 7 * 4 &&
+            (end - begin) % 4 == 0 && school < (end - begin) / 4 &&
+            void_vm_readable(begin, end - begin) && method) {
+            uint32_t state = void_galloc(48);
+            if (state && void_vm_writable(state, 48)) {
+                /* One native 32-byte key: time, identity quaternion, translation. */
+                const uint32_t key[] = {0, 0, 0, 0, 0x3F800000u, 0xBE8A3D71u, 0, 0x3F0CCCCDu};
+                MEM32(state) = 0;
+                MEM32(state + 4) = state + 16;
+                MEM32(state + 8) = MEM32(state + 12) = state + 48;
+                memcpy(GPTR(state + 16), key, sizeof key);
+                const uint32_t args[] = {MEM32(begin + school * 4), state, state + 4};
+                void_call_guest_this(method, mesh, 3, args);
+            }
+            if (state) void_gfree(state);
+        }
+    }
     VLOG("[touch] book-swipe screen=%08X book=%d %s", gesture.screen, gesture.book,
          across ? (dx < 0 ? "next page" : "previous page") : dy < 0 ? "bookmark up" : "bookmark down");
     return 1;

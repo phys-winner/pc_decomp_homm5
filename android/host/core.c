@@ -184,7 +184,11 @@ static void table_grow(void)
  * and over, and the table (megabytes) misses the data cache on nearly every
  * probe. Only the thread holding the machine resolves, so plain stores do. */
 #define RESOLVE_CACHE_BITS 12
-static struct { uint32_t va; void_fn fn; } resolve_cache[1u << RESOLVE_CACHE_BITS];
+/* Zero marks an empty entry. Counted entries carry a separate bit so even
+ * repeated thunk calls go through resolve_slow and increment their counter.
+ * The encoded va uses the existing padding before fn on AArch64. */
+static inline uint64_t resolve_key(uint32_t va) { return (uint64_t)va + 1u; }
+static struct { uint64_t va; void_fn fn; } resolve_cache[1u << RESOLVE_CACHE_BITS];
 static inline uint32_t resolve_slot(uint32_t va) { return (va * 0x9E3779B1u) >> (32 - RESOLVE_CACHE_BITS); }
 
 void void_dispatch_add(uint32_t va, void_fn fn)
@@ -432,14 +436,16 @@ static __attribute__((noinline)) recomp_func_t resolve_slow(uint32_t va)
             ++thunk_calls[(va - GUEST_THUNK_BASE) >> 4];
     }
     uint32_t slot = resolve_slot(va);
-    if (__builtin_expect(resolve_cache[slot].va == va && va, 1)) return (recomp_func_t)resolve_cache[slot].fn;
+    uint64_t key = resolve_key(va);
+    if (!__builtin_expect(count_thunks == 0, 1)) key |= UINT64_C(1) << 63;
+    if (__builtin_expect(resolve_cache[slot].va == key, 1)) return (recomp_func_t)resolve_cache[slot].fn;
     void_fn fn = void_dispatch_find(va);
     if (__builtin_expect(fn == (void_fn)recomp_pruned_dispatch, 0))
         void_lift_trap(va, "pruned guest address dispatched");
     if (__builtin_expect(fn != NULL, 1)) {
         if (__builtin_expect(trace_n != 0, 0)) fn = trace_wrap(va, fn);
         resolve_cache[slot].fn = fn;
-        resolve_cache[slot].va = va;
+        resolve_cache[slot].va = key;
         return (recomp_func_t)fn;
     }
     if (va == RECOMP_RETADDR) void_lift_trap(va, "return-address marker used as a call target");
@@ -452,11 +458,9 @@ static __attribute__((noinline)) recomp_func_t resolve_slow(uint32_t va)
 /* Keep the common cache hit free of the diagnostic/miss path's saved registers. */
 recomp_func_t void_resolve(uint32_t va)
 {
-    if (__builtin_expect(count_thunks == 0, 1)) {
-        uint32_t slot = resolve_slot(va);
-        if (__builtin_expect(va && resolve_cache[slot].va == va, 1))
-            return (recomp_func_t)resolve_cache[slot].fn;
-    }
+    uint32_t slot = resolve_slot(va);
+    if (__builtin_expect(resolve_cache[slot].va == resolve_key(va), 1))
+        return (recomp_func_t)resolve_cache[slot].fn;
     return resolve_slow(va);
 }
 

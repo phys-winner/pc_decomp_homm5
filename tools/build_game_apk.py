@@ -69,6 +69,7 @@ LICENSE_FILES = {
     "astcenc.txt": "reference/astcenc/LICENSE.txt",
     "etcpak.txt": "reference/etcpak/LICENSE.txt",
     "xz-embedded.txt": "reference/xz-embedded/COPYING",
+    "sgsr.txt": "reference/sgsr/LICENSE",
     "fidelityfx-fsr.txt": "licenses/fidelityfx-fsr.txt",
     "innoextract.txt": "licenses/innoextract.txt",
     "boost.txt": "licenses/boost.txt",

@@ -96,6 +96,25 @@ int main(void){
                 pixels = self.render(angle, (self.out / f"{kind}.frag").read_bytes(), [64, 128, 192, 0] * 4)
                 self.assertTrue(all(all(abs(a - b) <= 1 for a, b in zip(p, (64, 128, 192, 255))) for p in pixels))
 
+    def test_sgsr_reconstructs_edges_and_preserves_flat_color(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "tools"))
+        from build_shaderlib import filter_sources
+        angle = Angle()
+        prefix = b"#version 310 es\n"
+        shader = prefix + filter_sources()["filter_sgsr.frag"][1].encode()
+        flat = self.render(angle, shader, [64, 128, 192, 0] * 4)
+        self.assertEqual(set(flat), {(64, 128, 192, 255)})
+        pixels = [60, 60, 60, 0] * 3 + [192, 192, 192, 0]
+        bilinear = self.render(angle, prefix + b"precision highp float; uniform highp sampler2D image;"
+                               b"uniform vec2 target; out vec4 color;"
+                               b"void main(){color=vec4(texture(image,gl_FragCoord.xy/target).rgb,1);}", pixels)
+        enhanced = self.render(angle, shader, pixels)
+        self.assertNotEqual(bilinear, enhanced)
+        for base, result in zip(bilinear, enhanced):
+            self.assertLessEqual(abs(base[0] - result[0]), 24)
+            self.assertEqual(result, (result[0], result[0], result[0], 255))
+
     def test_ui_filters_preserve_alpha_without_blue_halos(self):
         angle = Angle()
         shader = (self.out / "ui.frag").read_bytes()

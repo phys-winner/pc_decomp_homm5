@@ -112,6 +112,24 @@ int main(void) {
 '''
 
 
+def placement(game, edition, members, name):
+    def read(path):
+        return ET.fromstring(members[path] if path in members else
+                             port_ui.source_resource(game, path, edition)[0])
+    node = read(name)
+    shared = read(str(Path(name).parent).replace("\\", "/") + "/" +
+                  node.find("Shared").get("href").split("#")[0])
+    values = {}
+    for field in ("Position", "Size", "LowerMargin", "UpperMargin", "HorAllign", "VerAllign"):
+        own = node.find("Placement/" + field)
+        values[field] = (own if own.findtext("Second") == "true" else
+                         shared.find("Placement/" + field)).find("First")
+    modes = {"EPA_LOW_END": 0, "ERA_CENTER": 1, "EPA_HIGH_END": 2, "EPA_MARGIN": 3}
+    return [modes[values["HorAllign"].text], modes[values["VerAllign"].text]] + [
+        float(values[field].findtext(axis)) for field in
+        ("Position", "Size", "LowerMargin", "UpperMargin") for axis in ("x", "y")]
+
+
 class CutsceneHorplus(unittest.TestCase):
     def test_final_edition_archives_keep_dialogue_anchors_after_generic_migration(self):
         try:
@@ -145,7 +163,8 @@ class CutsceneHorplus(unittest.TestCase):
                             for margin in ("LowerMargin", "UpperMargin"):
                                 self.assertEqual(node.findtext(f"Placement/{margin}/First/x"), "0")
                                 self.assertEqual(node.findtext(f"Placement/{margin}/Second"), "true")
-                            self.assertEqual(node.findtext("Placement/Size/First/y"), original.findtext("Placement/Size/First/y"))
+                            self.assertEqual(node.findtext("Placement/Size/First/y"),
+                                             "352" if panel == "DialoguePanel" else original.findtext("Placement/Size/First/y"))
                             if panel == "DialoguePanel":
                                 self.assertEqual(node.findtext("Placement/VerAllign/First"), "EPA_HIGH_END")
                                 self.assertEqual(node.findtext("Placement/VerAllign/Second"), "true")
@@ -204,7 +223,13 @@ class CutsceneHorplus(unittest.TestCase):
             original = ET.fromstring(port_ui.source_resource(game, name)[0])
             self.assertEqual(node.tag, original.tag)
             for path in ("Placement/Size/First/x", "Placement/Size/First/y"):
-                self.assertEqual(node.findtext(path), original.findtext(path), name)
+                label = name.split("/")[-1].split(".")[0]
+                if (label in ("DialoguePanel", "HeroName", "HeroText")
+                        and node.tag in ("WindowSimple", "WindowTextView") and path.endswith("/y")):
+                    self.assertEqual(node.findtext(path), {"DialoguePanel": "352", "HeroName": "48", "HeroText": "126"}[label], name)
+                    self.assertEqual(node.findtext("Placement/Size/Second"), "true", name)
+                else:
+                    self.assertEqual(node.findtext(path), original.findtext(path), name)
         for name in ("DialogueScreen", "CutsceneScreen"):
             node = ET.fromstring(members[f"UI/{name}.(WindowScreen).xdb"])
             self.assertEqual(node.findtext("HorAlign"), "ALIGN_SCREEN")
@@ -228,30 +253,13 @@ class CutsceneHorplus(unittest.TestCase):
             self.skipTest("Original game resources unavailable")
         members = port_ui.cutscene_horplus(game)
 
-        def placement(name, patched):
-            def read(path):
-                return ET.fromstring(members[path] if patched and path in members else
-                                     port_ui.source_resource(game, path)[0])
-            node = read(name)
-            shared = read(str(Path(name).parent).replace("\\", "/") + "/" +
-                          node.find("Shared").get("href").split("#")[0])
-            values = {}
-            for field in ("Position", "Size", "LowerMargin", "UpperMargin", "HorAllign", "VerAllign"):
-                own = node.find("Placement/" + field)
-                values[field] = (own if own.findtext("Second") == "true" else
-                                 shared.find("Placement/" + field)).find("First")
-            modes = {"EPA_LOW_END": 0, "ERA_CENTER": 1, "EPA_HIGH_END": 2, "EPA_MARGIN": 3}
-            return [modes[values["HorAllign"].text], modes[values["VerAllign"].text]] + [
-                float(values[field].findtext(axis)) for field in
-                ("Position", "Size", "LowerMargin", "UpperMargin") for axis in ("x", "y")]
-
         names = [("DialogueTop", "WindowSimple"), ("DialoguePanel", "WindowSimple"),
                  ("SkipScene", "WindowMSButton"), ("HeroName", "WindowTextView"),
                  ("HeroText", "WindowTextView"), ("HeroFace", "WindowSimple")]
         rows = []
         for name, kind in names:
             path = f"UI/DialogueScreen/{name}.({kind}).xdb"
-            old, new = placement(path, False), placement(path, True)
+            old, new = placement(game, "toe", {}, path), placement(game, "toe", members, path)
             rows.append("{{" + ",".join(map(str, old)) + "},{" + ",".join(map(str, new)) + "}}")
         source = (ROOT / "android/host/touch_scale.c").read_text(encoding="utf-8")
         helpers = "\n".join(function(source, name) for name in
@@ -270,7 +278,13 @@ int main(void) {
   float before=scale_native_position((uint32_t)old[axis],0,span,(float)old[2+axis],(float)old[6+axis],(float)old[4+axis]);
   float size=scale_size((uint32_t)now[axis],span,(float)now[4+axis],(float)now[6+axis],(float)now[8+axis]);
   float after=scale_native_position((uint32_t)now[axis],0,span,(float)now[2+axis],(float)now[6+axis],size);
-  assert(fabs(before-after)<.01f);
+  /* The taller parchment and its fixed rows share the bottom screen anchor. */
+  if(axis==1 && i==1){assert(size==352 && after==768-size);continue;}
+  if(axis==1 && (i==3 || i==4)){
+   assert(size==(i==3?48:126));
+   assert(fabsf(after-(768-size+(i==3?-146:-16)))<.01f);
+   assert(after>=568 && after+size<=752);
+  }else assert(fabs(before-after)<.01f);
  }
  const float scales[]={50,100,200};
  for(unsigned k=0;k<3;++k){

@@ -60,6 +60,7 @@ static int void_vm_readable(uint32_t va, uint32_t size) {
     return va >= 0x100 && (uint64_t)va + size <= sizeof guest_memory;
 }
 static int void_vm_writable(uint32_t va, uint32_t size) { return void_vm_readable(va, size); }
+static int void_verbose;
 static void void_log(const char *fmt, ...) { (void)fmt; }
 static void void_zlib_writer_init(void) {}
 /* The deflate side of zlib_native.c (zlib_deflate_native.c, native_mode.h) is tested by

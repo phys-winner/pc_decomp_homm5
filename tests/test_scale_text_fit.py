@@ -241,7 +241,7 @@ int main(void){
  /* Prove the next whole percent cannot fit in the reserved reading area. */
  float room=MEMF(0x12068)-8-(MEMF(0x13068)+MEMF(0x230A8)+8),sz[2];
  int next=(int)lroundf(fitted_font*100)+1;
- assert(loading_text_build(0x14000,0x24000,next));assert(scale_text_extent(0x14000,sz));assert(sz[1]>room);
+ assert(scale_build_text(0x14000,0x24000,next,MEMF(0x240A4)));assert(scale_text_extent(0x14000,sz));assert(sz[1]>room);
  /* Changed/short text restores native font, long substitutions re-fit. */
  units=80;MEM32(0x14700)=2;loading_fit_text(0x10000,canvas);fitted();near(last_font,1);
  units=2300;MEM32(0x14700)=3;loading_fit_text(0x10000,canvas);fitted();assert(last_font<1);
@@ -370,7 +370,7 @@ class ScaleTextFitTest(unittest.TestCase):
                     'static int scale_named(', 'static int scale_has_text(',
                     'static uint32_t scale_text_child(', 'static int scale_text_extent(',
                     'static int scale_text_refresh(', 'static void scale_scenario_title(uint32_t root)\n',
-                    'static int loading_text_build(', 'static void loading_fit_text('))
+                    'static int scale_build_text(', 'static void loading_fit_text('))
                 probe = PROBE
                 if edition != 'toe':
                     code += '\ntypedef struct { uint32_t placement; float native, written; } loading_shift;\n'

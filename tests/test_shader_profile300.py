@@ -22,7 +22,10 @@ int main(void) {
 
     def test_translator_retains_gather_and_literal_qualifiers(self):
         source=(ROOT / "android/render/h5r_translate.c").read_text()
-        self.assertIn("textureGather(ps_s1, uv, 3).wzxy",source)
+        self.assertIn("vpShadowCoverage(highp sampler2D atlas, vec2 uv",source)
+        self.assertIn("textureGather(atlas, uv, 3).wzxy",source)
+        self.assertIn("vpShadowCoverage(ps_s1,",source)
+        self.assertIn("vpShadowCoverage(ps_s0,",source)
         self.assertNotIn("h5r_profile_glsl",source)
         self.assertNotIn("vpShadowAddress",source)
         backend=(ROOT / "android/render/h5r_gles.c").read_text()

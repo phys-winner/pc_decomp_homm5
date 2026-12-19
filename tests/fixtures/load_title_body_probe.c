@@ -70,6 +70,8 @@ static int scale_layer_live(const scale_layer *l){return live&&l->screen!=0;}
 static uint32_t scale_modal_widget(uint32_t root){(void)root;return modal_widget;}
 static void scale_resource_text(uint32_t w,unsigned d,unsigned *r,int inside){(void)w;(void)d;(void)r;(void)inside;clobber();}
 static void scale_scenario_title(uint32_t w){(void)w;assert(0);}
+static void scale_cinematic_text(uint32_t w,unsigned d,unsigned *r){(void)w;(void)d;(void)r;assert(0);}
+static void scale_touch_tooltip(uint32_t root,float w,float h){(void)root;(void)w;(void)h;clobber();}
 static void ordinary_fit(void);
 static int scale_relayout_layer(const scale_layer *l){(void)l;++reanchors;ordinary_fit();return live;}
 static void scale_cutout_insets(uint32_t s,float w,float h,float out[4]){(void)s;(void)w;(void)h;memset(out,0,16);}

@@ -33,6 +33,8 @@ static uint32_t g_esp;
 static int scale_percent=200;
 typedef struct {uint32_t root,type;unsigned prepared_epoch;int ready;struct{uint32_t window;}modal;} scale_layer;
 static void scale_scenario_title(uint32_t w){(void)w;assert(0);}
+static void scale_touch_tooltip(uint32_t root,float w,float h){(void)root;(void)w;(void)h;assert(0);}
+static void scale_cinematic_text(uint32_t w,unsigned depth,unsigned *remaining){(void)w;(void)depth;(void)remaining;assert(0);}
 static int scale_draw_live(const scale_layer*l,uint32_t w){(void)l;(void)w;return 1;}
 static int scale_layer_live(const scale_layer*l){(void)l;return 1;}
 static int scale_prepare_layer(const scale_layer*l){(void)l;return 1;}

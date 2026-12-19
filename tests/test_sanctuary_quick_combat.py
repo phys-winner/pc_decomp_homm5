@@ -145,7 +145,9 @@ class SanctuaryQuickCombatTest(unittest.TestCase):
                 leaf_file, leaf, eligibility_file, eligibility, flag, holder, hero, sanctuary, player, slot, global_quick = spec
                 path, _ = adapt_host_source(ROOT / "android/host/main.c", tmp, edition)
                 source = legacy_ui_branch(path.read_bytes(), False).decode() if edition == "toe" else path.read_text()
-                native = source[source.index("static void_fn original_hero_quick_combat;"):source.index("static void enumerate_test_callback(")]
+                native = "static void_fn original_hero_quick_combat;\n" + "\n".join(
+                    function(source, name) for name in ("static int sanctuary_ref_live(",
+                    "static void hero_quick_combat(", "static void sanctuary_quick_combat_init("))
                 original = function((ROOT / leaf_file).read_text(), "void sub_" + leaf + "(")
                 original += "\n" + function((ROOT / eligibility_file).read_text(), "void sub_" + eligibility + "(")
                 if edition == "toe":

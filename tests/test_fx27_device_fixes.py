@@ -79,6 +79,8 @@ static unsigned drawing_layer,preparing_layer,canvas_epoch=1;
 static int scale_layer_live(const scale_layer *layer){(void)layer;return 1;}
 static int scale_prepare_layer(scale_layer *layer){(void)layer;machine.flags^=123;return 1;}
 static uint32_t scale_modal_widget(uint32_t root){(void)root;return 0;}
+static void scale_cinematic_text(uint32_t w,unsigned d,unsigned *r){(void)w;(void)d;(void)r;assert(0);}
+static void scale_touch_tooltip(uint32_t root,float w,float h){(void)root;(void)w;(void)h;machine.flags^=789;}
 static void scale_resource_text(uint32_t w,unsigned d,unsigned *r,int inside){(void)w;(void)d;(void)r;(void)inside;machine.flags^=456;}
 '''
         main = r'''
@@ -156,7 +158,7 @@ int main(void){
     /* A second native initialization changes the endpoint on the same army. */
     pose[6]=501;memcpy(GPTR(hand+0x118),pose,sizeof pose);
     capture_projection(camera,1);assert(framing.duel_pose[6]==501);
-    assert(void_touch_combat_unfitted());
+    assert(void_touch_combat_unfitted(0));
     memcpy(GPTR(camera+0x70),pose,sizeof pose);capture_projection(camera,1);''', 1)
                 compile_probe('fx27-destination-' + edition, harness, {'actual.h': source}, extra_flags=('/O2',))
 
@@ -167,23 +169,23 @@ int main(void){
         with self.assertRaisesRegex(AssertionError, 'framing.duel'):
             compile_probe('fx27-owner-negative', harness, {'actual.h': wrong}, extra_flags=('/O2',))
 
-    def test_entry_timeout_survives_canvas_resize_all_editions(self):
+    def test_slow_unfitted_entry_survives_canvas_resize_all_editions(self):
         for edition in ('toe', 'vanilla', 'hof'):
             with self.subTest(edition=edition):
                 harness, source = self.camera_fixture(edition)
                 harness = harness.replace('static uint64_t void_monotonic_ns(void) {return 0;}',
                     'static uint64_t fixture_now; static uint64_t void_monotonic_ns(void) {return fixture_now;}')
-                before, after = harness.split('for(int i=0;i<8;i++)assert(void_touch_combat_unfitted());', 1)
+                before, after = harness.split('for(int i=0;i<8;i++)assert(void_touch_combat_unfitted(0));', 1)
                 harness = before + '''
     (void)hud;
-    fixture_now=1000000000ull;assert(void_touch_combat_unfitted());
+    fixture_now=1000000000ull;assert(void_touch_combat_unfitted(0));
     for(int i=0;i<4;i++){
       fixture_now+=1000000000ull;
       void_touch_combat_frame(screen,height*2.22265625f,height-1-i,height-1-i,0,0);
-      assert(void_touch_combat_unfitted());
+      assert(void_touch_combat_unfitted(0));
     }
-    fixture_now=6000000000ull;assert(!void_touch_combat_unfitted());
-    assert(framing.presented);
+    fixture_now=6000000000ull;assert(void_touch_combat_unfitted(0));
+    assert(!framing.presented);
     ''' + 'duel_pose_projection=0;' + after.split('duel_pose_projection=0;', 1)[1]
                 compile_probe('fx27-timeout-' + edition, harness, {'actual.h': source}, extra_flags=('/O2',))
 

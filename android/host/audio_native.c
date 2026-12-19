@@ -191,7 +191,8 @@ static _Atomic uint32_t pokes;               /* the urgency thread's pokes in th
  * its first FIFO frame became; the producer turns these into ages with the
  * stream's presentation timestamp. */
 #define AGE_RING 256u
-#define AGE_BINS 256u                        /* 1 ms each, the last one open */
+#define AGE_MAX_US 2000000
+#define AGE_BINS (AGE_MAX_US / 1000u + 1u)   /* every accepted age has a 1 ms upper bound */
 static int64_t fifo_made_ns[FIFO_FRAMES / BLOCK];
 static struct { int64_t frame, made; } age_ring[AGE_RING];
 static _Atomic uint32_t age_head;            /* written by the callback */
@@ -636,12 +637,12 @@ static void age_drain(int64_t position, int64_t at)
         if (!made || !out_rate) continue;
         int64_t heard = at + (frame - position) * 1000000000LL / (int64_t)out_rate;
         int64_t us = (heard - made) / 1000;
-        if (us <= 0 || us > 2000000) continue;
+        if (us <= 0 || us > AGE_MAX_US) continue;
         age_sum_ms += (double)us / 1000.0;
         ++age_count;
         if ((uint32_t)us > age_max_us) age_max_us = (uint32_t)us;
         uint32_t bin = (uint32_t)(us / 1000);
-        ++age_hist[bin < AGE_BINS - 1u ? bin : AGE_BINS - 1u];
+        ++age_hist[bin];
     }
 }
 

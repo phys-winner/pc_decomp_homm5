@@ -129,8 +129,8 @@ scale changes and leaving and resuming the game were checked on both native rend
 a LAN game between a native Vulkan host and a native OpenGL ES client on a Mali-G51 phone.
 With a render scale below 100% the native renderers draw the interface at the screen's
 resolution over the smaller scene, which they enlarge with the game filter (bilinear,
-bicubic, or FSR 1 EASU plus the FSR sharpness); the game's anti-aliasing option draws the
-picture with 2x or 4x multisampling; the interface filter (nearest, bilinear, bicubic or
+bicubic, FSR 1 EASU with adjustable RCAS, or single-pass SGSR 1). The game's anti-aliasing
+option draws the picture with 2x or 4x multisampling. The interface filter (nearest, bilinear, bicubic or
 FSR 1 EASU) applies to the interface's textures, and the smooth battle-entry blur replaces
 the blocky zoom into a battle, as on the OpenGL ES renderer.
 
@@ -144,10 +144,8 @@ slower than the translation layer at 100% (11.5 against 17.8 FPS): the layer run
 on a render thread of its own, the native renderer on the game's thread; native Vulkan is
 as fast as the layer there (15.8 FPS).
 
-OpenGL ES spatial filters independently reconstruct the
-scene (bilinear, bicubic, or FSR 1 EASU plus adjustable RCAS) and UI textures
-(nearest, bilinear, bicubic, or FSR 1 EASU). UI filtering preserves alpha at
-transparent edges. Both native renderers support these filters.
+OpenGL ES and Vulkan apply the scene filter before drawing the UI at display resolution.
+UI filtering preserves alpha at transparent edges.
 
 In developer shell builds, the older GLES bridge records commands for a dedicated render thread, which owns the EGL
 context and publishes completed GPU query results without blocking the game thread.
@@ -569,7 +567,7 @@ in all three editions; each edition keeps its own profile settings:
   Tailscale/VPN**, the console switch) and page **Управление** (camera sensitivity,
   cursor offsets, touch cursor, troop-split tips and zones, battle confirmation,
   special-attack hints, route and attack direction).
-- **Доп. графика**: page **Изображение** (render scale, frame rate, OpenGL ES scene
+- **Доп. графика**: page **Изображение** (render scale, frame rate, scene
   filter, FSR sharpness, interface filter) and page **Эффекты**:
   - **Подробные модели на карте** is off by default in all three editions.
     With it enabled, creatures and heroes on the adventure map use their full models and

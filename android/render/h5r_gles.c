@@ -356,7 +356,7 @@ typedef struct gl_state {
     int display_w, display_h, display_ok;
     int gles_minor;
     int simulate_black;
-    int stream_fast;             /* ToE Mali-G51 r18; userdata/gles-stream-legacy disables */
+    int stream_fast;             /* ToE Mali-G51 r18 opts in with userdata/gles-stream-fast */
     h5r_gl_black_guard black_guard;
     int has_aniso, has_astc, has_s3tc;
     float max_aniso;
@@ -409,9 +409,9 @@ typedef struct gl_state {
     GLuint route_program;
     int route_failed;
     /* the scene filters of the interface over a smaller scene: bicubic, EASU, RCAS */
-    GLuint filter_program[3], filter_sampler;
-    GLint filter_loc[3][3];       /* image, target, sharp */
-    int filter_failed[3];
+    GLuint filter_program[4], filter_sampler;
+    GLint filter_loc[4][3];       /* image, target, sharp */
+    int filter_failed[4];
 } gl_state;
 
 static gl_state G;
@@ -448,6 +448,34 @@ int h5r_gles_compact_pool;
 int h5r_gles_adreno;
 /* Set with the data-dir file direct-ib (measured apart from the flush skip). Adreno only. */
 int h5r_gles_direct_ib;
+
+static int gles_pool_marker(const char *name)
+{
+    char path[1024];
+    const char *dir = void_data_dir();
+    int len = dir ? snprintf(path, sizeof path, "%s/%s", dir, name) : -1;
+    return len > 0 && (size_t)len < sizeof path && access(path, F_OK) == 0;
+}
+
+static int gles_compact_pool(const char *vendor, const char *renderer, const char *version)
+{
+    G.stream_fast = 0;
+    if (!vendor || strcmp(vendor, "ARM") || !renderer ||
+        (strncmp(renderer, "Mali-", 5) && strncmp(renderer, "Immortalis-", 11))) return 0;
+    if (gles_pool_marker("gles-pool-resident")) return 0;    /* same-build A/B */
+#ifndef HOMM5_LEGACY_UI
+    /* Gen36 o2's three interleaved ToE pairs favored the resident path by 1.5-7.5%.
+       Vanilla and HoF already gather on the G51 r18 driver. */
+    if (!strncmp(renderer, "Mali-G51", 8) && (!renderer[8] || renderer[8] == ' ') &&
+        version && strstr(version, "v1.r18p0")) {
+        G.stream_fast = gles_pool_marker("gles-stream-fast");
+        return G.stream_fast;
+    }
+#endif
+    /* ARM's driver can allocate vertex jobs across holes in the pool's index range.
+       stream_dynamic measures each eligible draw and keeps dense draws resident. */
+    return 1;
+}
 
 extern int void_android_display_size(int *w, int *h) __attribute__((weak));
 
@@ -922,34 +950,8 @@ static int gl_init(h5r_device *d)
     const char *version = (const char *)glGetString(GL_VERSION);
     LOGGL("%s / %s / %s", vendor, renderer, version);
     h5pc_init();
-#ifndef HOMM5_LEGACY_UI
-    /* Driver experiment remains ToE-only. */
-    /* Opt-in only: 3x interleaved repeats on Mali-G51 r18 (relay gen36 o2) measured the
-       legacy path 1.5-7.5% faster, so the compact path needs userdata/gles-stream-fast. */
-    G.stream_fast = 0;
-    if (vendor && renderer && version && !strcmp(vendor, "ARM") &&
-        strstr(renderer, "Mali-G51") && strstr(version, "v1.r18p0")) {
-        char path[1024];
-        const char *dir = void_data_dir();
-        int len = dir ? snprintf(path, sizeof path, "%s/gles-stream-fast", dir) : -1;
-        if (len > 0 && (size_t)len < sizeof path && access(path, F_OK) == 0) G.stream_fast = 1;
-    }
-#endif
-    LOGGL("stream path: %s", G.stream_fast ? "Mali compact pool + tight range draws + fenced uploads" : "legacy");
-    /* This driver allocates large draw-time mappings for sparse indices into the guest geometry pool. */
-    h5r_gles_compact_pool = vendor && renderer && version && !strcmp(vendor, "ARM") &&
-        strstr(renderer, "Mali-G76") && strstr(version, "v1.r26p0");
-    if (G.stream_fast) h5r_gles_compact_pool = 1;
-#ifdef HOMM5_LEGACY_UI
-    /* The r18 Mali-G51 driver also expands sparse pool draws at draw time.
-     * Vanilla uses roughly 338 such draws/frame; copy only referenced vertices
-     * as the old GLES layer did, rather than letting the driver map the span.
-     * Keep the existing ToE driver policy unchanged. */
-    if (vendor && renderer && version && !strcmp(vendor, "ARM") &&
-        strstr(renderer, "Mali-G51") && strstr(version, "v1.r18p0"))
-        h5r_gles_compact_pool = 1;
-#endif
-    if (h5r_gles_compact_pool) LOGGL("compacting sparse draws from the geometry pool");
+    h5r_gles_compact_pool = gles_compact_pool(vendor, renderer, version);
+    LOGGL("indexed pool policy: %s", h5r_gles_compact_pool ? "validated ranges, sparse gather" : "resident");
     /* Auto needs a context to identify the GPU before handing it back inline. */
     h5r_gles_adreno = renderer && strstr(renderer, "Adreno") != NULL;
     /* The isolated flush-skip trial was slower; keep the GPU kick, on the worker. */
@@ -2356,11 +2358,11 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
         for (int part = 0; part < parts; ++part) {
             if (part) { h5r_port_block_part(draw, part, &port); upload_block(3, &port, sizeof port); }
             const void *at = (const void *)(offset + (uintptr_t)part * per * isize);
-            /* Range is in index space, before base_vertex. Compact uploads reset
-             * min_index and num_vertices in stream_dynamic; pool indices retain
-             * the original D3D9 range. Unknown/overflowing ranges keep the old call. */
+            /* GL takes raw indices, before base_vertex. The verified pool range is
+             * [lo, hi] on resident draws and [0, unique - 1] after a gather. */
             uint64_t end = (uint64_t)draw->min_index + draw->num_vertices;
-            if (G.stream_fast && draw->up_vertices && draw->num_vertices && end <= (uint64_t)UINT32_MAX + 1u) {
+            if ((draw->pool_index_span || (G.stream_fast && draw->up_vertices)) &&
+                (!base || G.gles_minor >= 2) && draw->num_vertices && end <= (uint64_t)UINT32_MAX + 1u) {
                 if (base) AUDIT_GL(draw, "glDrawRangeElementsBaseVertex", (GLsizei)per,
                     glDrawRangeElementsBaseVertex(prim, draw->min_index, (GLuint)(end - 1u), (GLsizei)per, type, at, base));
                 else AUDIT_GL(draw, "glDrawRangeElements", (GLsizei)per,
@@ -2559,6 +2561,7 @@ static void route_present(int32_t x, int32_t y, int32_t w, int32_t h, EGLint sw,
         upload_block(0, b, sizeof *b);
         AUDIT_GL(draw, "glDrawArrays", (GLsizei)(6u * (unsigned)b->target[3]), glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(6u * (unsigned)b->target[3])));
     }
+    if (void_verbose) h5r_route_drawn();
     G.raster_valid = 0;
     gl_check("combat route");
 }
@@ -2802,7 +2805,7 @@ static void gl_backbuffer(h5r_device *d)
 static GLuint filter_program(int kind)
 {
     if (G.filter_program[kind] || G.filter_failed[kind]) return G.filter_program[kind];
-    static const int ps[3] = { H5R_BUILTIN_FILTER_CUBIC, H5R_BUILTIN_FILTER_EASU, H5R_BUILTIN_FILTER_RCAS };
+    static const int ps[] = { H5R_BUILTIN_FILTER_CUBIC, H5R_BUILTIN_FILTER_EASU, H5R_BUILTIN_FILTER_RCAS, H5R_BUILTIN_FILTER_SGSR };
     const h5r_lib_builtin *bv = h5r_shader_library.builtins ? &h5r_shader_library.builtins[H5R_BUILTIN_FILTER_VS] : NULL;
     const h5r_lib_builtin *bf = h5r_shader_library.builtins ? &h5r_shader_library.builtins[ps[kind]] : NULL;
     GLuint prog = 0;
@@ -2859,8 +2862,8 @@ static int gl_filter(h5r_device *d, h5r_image *src, h5r_image *dst, h5r_image *t
     h5r_image_flush_uploads(dst);
     if (tmp) h5r_image_flush_uploads(tmp);
     gl_tex *s = (gl_tex *)src->backend, *t = (gl_tex *)dst->backend, *m = tmp ? (gl_tex *)tmp->backend : NULL;
-    if (!s || !t || s->depth || t->depth || s->compressed || (mode != 1 && mode != 2)) return 0;
-    int kind = mode == 1 ? 0 : 1;
+    if (!s || !t || s->depth || t->depth || s->compressed || mode < 1 || mode > 3) return 0;
+    int kind = mode == 3 ? 3 : mode - 1;
     if (!filter_program(kind)) return 0;
     int rcas = kind == 1 && m && filter_program(2);
     int ok = filter_pass(d, s, rcas ? tmp : dst, kind, con);

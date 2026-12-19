@@ -80,6 +80,10 @@
 !/patches/
 !/reference/
 /reference/*
+!/reference/sgsr/
+/reference/sgsr/*
+!/reference/sgsr/LICENSE
+!/reference/sgsr/sgsr1.frag
 !/reference/pcrecomp/
 /reference/pcrecomp/*
 !/reference/pcrecomp/LICENSE
@@ -106,6 +110,9 @@
 !/reference/mojoshader/spirv/
 !/reference/dlmalloc/
 !/reference/astcenc/
+!/reference/vorbis/
+!/reference/vorbis/COPYING
+!/reference/vorbis/mdct_inverse.h
 !/reference/etcpak/
 !/reference/zlib/
 !/reference/xz-embedded/

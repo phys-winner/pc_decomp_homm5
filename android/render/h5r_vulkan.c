@@ -2833,6 +2833,7 @@ static void route_present(VkCommandBuffer cb, const h5r_route_block *blocks, uns
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, V.route_layout, 0, 1, &set, 1, &at);
         vkCmdDraw(cb, 6u * (uint32_t)blocks[i].target[3], 1, 0, 0);
     }
+    if (void_verbose) h5r_route_drawn();
 }
 
 static int present_corners(uint32_t sw, uint32_t sh, float pos[8])
@@ -3224,7 +3225,7 @@ static VkPipeline filter_pipeline(int kind, VkFormat format)
     for (int i = 0; i < V.filter_count; ++i)
         if (V.filters[i].kind == kind && V.filters[i].format == format) return V.filters[i].pipe;
     if (!filter_layout_init()) return VK_NULL_HANDLE;
-    static const int ps[3] = { H5R_BUILTIN_FILTER_CUBIC, H5R_BUILTIN_FILTER_EASU, H5R_BUILTIN_FILTER_RCAS };
+    static const int ps[] = { H5R_BUILTIN_FILTER_CUBIC, H5R_BUILTIN_FILTER_EASU, H5R_BUILTIN_FILTER_RCAS, H5R_BUILTIN_FILTER_SGSR };
     VkPipeline pipe = present_pipeline(H5R_BUILTIN_FILTER_VS, ps[kind], V.filter_layout, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 0,
         compat_pass(format, VK_FORMAT_UNDEFINED, 1, 0), 1);
     if (!pipe) LOGVK("scene filter pipeline %d (format %d) failed: the scene is scaled bilinearly", kind, (int)format);
@@ -3425,10 +3426,10 @@ static int vk_depth_copy(h5r_device *d, const h5r_target *src, const uint32_t *s
 static int vk_filter(h5r_device *d, h5r_image *src, h5r_image *dst, h5r_image *tmp, int mode, float con)
 {
     (void)d;
-    if (!V.ready || (mode != 1 && mode != 2)) return 0;
+    if (!V.ready || mode < 1 || mode > 3) return 0;
     vk_tex *s = (vk_tex *)src->backend, *m = tmp ? (vk_tex *)tmp->backend : NULL;
     if (!s || !s->image || s->depth || s->compressed) return 0;
-    int kind = mode == 1 ? 0 : 1;
+    int kind = mode == 3 ? 3 : mode - 1;
     if (kind == 1 && m && !filter_pipeline(2, m->format)) m = NULL;
     if (!filter_pass(s, m ? tmp : dst, kind, con)) return 0;
     if (m && !filter_pass(m, dst, 2, con)) return 0;

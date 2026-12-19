@@ -42,4 +42,5 @@ void main() {
         a *= 1.0 - smoothstep(style.z - 0.75, style.z, abs(uv.y - 0.5) * 2.0 * style.z);
         color = vec4(tint.rgb, tint.a * a);
     }
+    color.a *= target.z;
 }

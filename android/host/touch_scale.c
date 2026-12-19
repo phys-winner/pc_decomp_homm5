@@ -105,13 +105,19 @@ static scale_layer layers[64];
 static unsigned layer_frame, layer_draw_order;
 static unsigned canvas_epoch = 1;
 /* Observed identity is committed even if fitting fails or takes the modal path. */
-static struct { uint32_t screen, root, modal; int requested; } canvas_seen;
+static struct { uint32_t screen, root, modal; int requested, cinematic_logged; } canvas_seen;
 static unsigned preparing_layer;
 
 static void scale_observe_canvas(uint32_t screen, uint32_t root, uint32_t modal, int requested)
 {
     if (canvas_seen.screen == screen && canvas_seen.root == root &&
         canvas_seen.modal == modal && canvas_seen.requested == requested) return;
+    static unsigned logs;
+    if (logs < 128) {
+        ++logs;
+        VLOG("[frame-layer] screen=%08X root=%08X modal=%08X request=%d", screen, root, modal, requested);
+    }
+    if (canvas_seen.screen != screen || canvas_seen.root != root) canvas_seen.cinematic_logged = 0;
     canvas_seen.screen = screen; canvas_seen.root = root;
     canvas_seen.modal = modal; canvas_seen.requested = requested;
     ++canvas_epoch;
@@ -183,11 +189,57 @@ static void scale_scenario_title(uint32_t root);
 static void scale_load_title(uint32_t root, float width, float height);
 static int scale_relayout_layer(const scale_layer *layer);
 static int scale_prepare_layer(const scale_layer *layer);
+static void scale_cinematic_text(uint32_t window, unsigned depth, unsigned *remaining);
 
 static int scale_draw_live(const scale_layer *layer, uint32_t window)
 {
     return scale_layer_live(layer) && (window == layer->root - 0xF8 ||
            (window == layer->modal.widget && scale_modal_widget(layer->root) == window));
+}
+
+/* Native tooltip placement (885CB0 / 9BABD0 / BE5160) tries above, left,
+   then right: changing the provider's short/expanded window can change sides.
+   Touch uses the same side of the source's native anchor for either window.
+   CWindowScreen's tracker is root+8 in all editions; +30 is the cached
+   source anchor (centre, half size, exclusion), not the finger position. */
+static void scale_touch_tooltip(uint32_t root, float width, float height)
+{
+    if (!void_touch_active_mode() || !root || !void_vm_readable(root + 8, 0x44) ||
+        !isfinite(width) || !isfinite(height) || width <= 0 || height <= 0) return;
+    uint32_t shown = scale_read32(root + 8), source = scale_read32(root + 12);
+    if (!shown || !source) return;
+    int32_t anchor[4]; memcpy(anchor, GPTR(root + 0x38), sizeof anchor);
+    if (anchor[0] == INT32_MIN || anchor[1] == INT32_MIN || anchor[2] < 0 || anchor[3] < 0 ||
+        fabsf((float)anchor[0]) > width * 4 || fabsf((float)anchor[1]) > height * 4) return;
+    uint32_t table = scale_read32(shown), get = scale_read32(table + 0x4C), set = scale_read32(table + 0x54);
+    if (!get || !set || !void_dispatch_find(get) || !void_dispatch_find(set)) return;
+    if (!viewport_scratch) viewport_scratch = void_galloc(16);
+    if (!viewport_scratch || !void_vm_writable(viewport_scratch, 16)) return;
+    uint32_t result = void_call_guest_this(get, shown, 1, &viewport_scratch);
+    if (!void_vm_readable(result, 16) || scale_read32(root + 8) != shown || scale_read32(root + 12) != source) return;
+    int32_t rect[4]; memcpy(rect, GPTR(result), sizeof rect);
+    double w = (double)rect[2] - rect[0], h = (double)rect[3] - rect[1];
+    if (w <= 0 || h <= 0 || w > width || h > height) return;
+    float left = safe_root == root ? safe_active[0] : 0, top = safe_root == root ? safe_active[1] : 0;
+    float right = width - (safe_root == root ? safe_active[2] : 0);
+    float bottom = height - (safe_root == root ? safe_active[3] : 0);
+    /* Pick the side from the source, independently of the tooltip's size.
+       Retain the native side alignment: source edge, vertically centred. */
+    double x = anchor[0] <= (left + right) * .5f ? (double)anchor[0] + anchor[2]
+                                                : (double)anchor[0] - anchor[2] - w;
+    double y = (double)anchor[1] - h * .5;
+    x = fmax(left, fmin(x, right - w)); y = fmax(top, fmin(y, bottom - h));
+    int32_t moved[4] = {(int32_t)x, (int32_t)y, (int32_t)(x + w), (int32_t)(y + h)};
+    if (memcmp(rect, moved, sizeof rect)) {
+        memcpy(GPTR(viewport_scratch), moved, sizeof moved);
+        const uint32_t args[] = {viewport_scratch, 3}; /* native SetRect, including children */
+        void_call_guest_this(set, shown, 2, args);
+    }
+    /* The tracker compares this rectangle next update; avoid a native
+       reposition/re-layout every frame after we have moved the window. */
+    if (scale_read32(root + 8) == shown && scale_read32(root + 12) == source &&
+        void_vm_writable(root + 0x28, 16))
+        for (unsigned i = 0; i < 4; ++i) MEMF(root + 0x28 + i * 4) = (float)moved[i];
 }
 
 static void scale_draw_in_canvas(void_fn draw, float width, float height, uint32_t window,
@@ -219,6 +271,13 @@ static void scale_draw_in_canvas(void_fn draw, float width, float height, uint32
     }
     if (owner && owner->type == 0x00E3E5C4u && scale_draw_live(owner, window))
         scale_scenario_title(window);
+    if (owner && (owner->type == 0x00E3261Cu || owner->type == 0x00E3DD4Cu ||
+                  owner->type == 0x00E3D1ECu) && scale_draw_live(owner, window)) {
+        unsigned remaining = 4096;
+        scale_cinematic_text(window, 0, &remaining);
+    }
+    if (owner && window == owner->root - 0xF8 && scale_draw_live(owner, window))
+        scale_touch_tooltip(owner->root, width, height);
     --preparing_layer;
     void_regs_load(&saved);
     /* Guest layout/refresh callbacks may remove the root. Never draw that object. */
@@ -1159,13 +1218,20 @@ static float scale_town_lanes(uint32_t root, float width, int anchor)
     return need;
 }
 
+/* A covered HUD may be laid out, but supplies no new battle measurements. */
+static void scale_battle_frame(uint32_t screen, float width, float height, float hud, float top, float bottom)
+{
+    if (canvas_seen.screen == screen && !canvas_seen.modal)
+        void_touch_combat_frame(screen, width, height, hud, top, bottom);
+}
+
 /* UI100 keeps native geometry but still supplies the real battle HUD height. */
 static void scale_measure_native_combat(uint32_t screen, uint32_t root, float width, float height)
 {
     scale_pass pass = {.view_w = width, .view_h = height, .remaining = 4096,
                        .hud_top = height, .map_bottom = height};
     scale_anchor(root, 0, &pass);
-    void_touch_combat_frame(screen, width, height, pass.hud_top, pass.stack_top, pass.stack_bottom);
+    scale_battle_frame(screen, width, height, pass.hud_top, pass.stack_top, pass.stack_bottom);
 }
 
 /* Anchors (or only measures) the shown elements of a screen root (a CWindowScreen).
@@ -1191,7 +1257,7 @@ static int scale_fits(uint32_t root, int anchor, float width, float height, floa
         pass.need_w = fmaxf(pass.need_w, pass.combat_left + pass.combat_right);
     /* The enlarged HUD is compensated as soon as it is measured, before stack labels appear. */
     if (anchor && enlarged && scale_read32(viewport.screen) == 0x00E1DA84u)
-        void_touch_combat_frame(viewport.screen, width, height, pass.hud_top, pass.stack_top, pass.stack_bottom);
+        scale_battle_frame(viewport.screen, width, height, pass.hud_top, pass.stack_top, pass.stack_bottom);
     if (anchor && !enlarged && scale_read32(viewport.screen) == 0x00E230E4u)
         void_touch_adventure_frame(viewport.screen, height, 0, height);
     if (anchor && enlarged && scale_read32(viewport.screen) == 0x00E230E4u)
@@ -1870,15 +1936,18 @@ static uint32_t scale_text_child(uint32_t parent, const char *name, float width,
 
 static int scale_text_extent(uint32_t window, float size[2])
 {
-    if (scale_read32(scale_read32(window) + 4) != 0x00B95AC0u) return 0;
-    uint32_t cml = scale_read32(window + 0x118);
+    uint32_t refresh = scale_read32(scale_read32(window) + 4);
+    if (refresh != 0x00B95AC0u &&
+        (refresh != 0x00ABE980u || !scale_named(scale_placement(window), "SubtitlesArea"))) return 0;
+    uint32_t field = window + (refresh == 0x00B95AC0u ? 0x118 : 0x104);
+    uint32_t cml = scale_read32(field);
     uint32_t measure = scale_read32(scale_read32(cml) + 0x34);
     float sx = MEMF(0x00F74BE0u) / MEMF(0x00F74BF0u);
     float sy = MEMF(0x00F74BE4u) / MEMF(0x00F74BF4u);
     if (!cml || !measure || !void_dispatch_find(measure) ||
         !isfinite(sx) || !isfinite(sy) || sx <= 0 || sy <= 0) return 0;
     uint32_t extent = void_call_guest_this(measure, cml, 0, NULL);
-    if (scale_read32(window + 0x118) != cml || !void_vm_readable(extent, 8)) return 0;
+    if (scale_read32(field) != cml || !void_vm_readable(extent, 8)) return 0;
     int32_t w = (int32_t)MEM32(extent), h = (int32_t)MEM32(extent + 4);
     if (w < 0 || h <= 0 || w > 1048576 || h > 1048576) return 0;
     size[0] = (float)w * sx; size[1] = (float)h * sy;
@@ -2121,12 +2190,11 @@ static void scale_scenario_title(uint32_t root)
     MEMF(title + 0x64) = x; MEMF(title + 0x68) = y;
 }
 
-/* Build only this CML on a larger virtual canvas to obtain smaller fonts.
-   Compensate its wrap width so the physical reading width stays unchanged.
+/* Build only this CML at the requested font scale and reading width.
    +84/+88 are fade values, NOT font scale (CML slot +20 writes SFadeValue).
    Suppress the stock auto-height callback during this private measurement;
    preserve the live placement, position and canvas, including on failure. */
-static int loading_text_build(uint32_t window, uint32_t placement, int percent)
+static int scale_build_text(uint32_t window, uint32_t placement, int percent, float reading_width)
 {
     uint32_t format = scale_read32(window + 0x100);
     if (!format || !void_vm_writable(format + 0xF8, 1) ||
@@ -2137,7 +2205,7 @@ static int loading_text_build(uint32_t window, uint32_t placement, int percent)
     uint8_t resize = MEM8(format + 0xF8);
     float ratio = (float)percent / 100.0f;
     MEMF(0x00F74BE0u) = width / ratio; MEMF(0x00F74BE4u) = height / ratio;
-    MEMF(placement + 0xA4) = wrap / ratio;
+    MEMF(placement + 0xA4) = reading_width / ratio;
     MEM8(format + 0xF8) = 0;
     int ok = scale_text_refresh(window, placement);
     MEMF(0x00F74BE0u) = width; MEMF(0x00F74BE4u) = height;
@@ -2145,11 +2213,102 @@ static int loading_text_build(uint32_t window, uint32_t placement, int percent)
     MEMF(placement + 0xA4) = wrap; MEMF(placement + 0xA8) = tall;
     if (!ok) return 0;
     MEMF(window + 0x64) = x; MEMF(window + 0x68) = y;
-    /* This deliberately smaller CML belongs to the actual loading canvas.
-       Its draw-time cache check must not rebuild it at the ordinary font size. */
+    /* Its draw-time cache check uses the restored scene canvas. */
     MEMF(window + 0x11C) = MEMF(0x00F74BF0u) / width;
     MEMF(window + 0x120) = MEMF(0x00F74BF4u) / height;
     return 1;
+}
+
+static int cinematic_static_build(uint32_t window, uint32_t placement, int percent, uint32_t pixels)
+{
+    uint32_t payload = scale_read32(window + 0x104);
+    uint32_t wrap_method = scale_read32(scale_read32(payload) + 0x38);
+    float width = MEMF(0x00F74BE0u), height = MEMF(0x00F74BE4u);
+    if (!payload || !void_dispatch_find(wrap_method) || !void_dispatch_find(0x00ABE980u)) return 0;
+    MEMF(0x00F74BE0u) = width * 100 / percent;
+    MEMF(0x00F74BE4u) = height * 100 / percent;
+    void_call_guest_this(0x00ABE980u, window, 0, NULL);
+    MEMF(0x00F74BE0u) = width; MEMF(0x00F74BE4u) = height;
+    if (scale_placement(window) != placement || scale_read32(window + 0x104) != payload) return 0;
+    void_call_guest_this(wrap_method, payload, 1, &pixels);
+    return scale_placement(window) == placement;
+}
+
+/* Keep the stock physical wrap and screen position. A long translation may
+   need a smaller font even on the taller panel. Measure on the restored canvas
+   after wrapping; every retry decreases the scale, including at a font-size plateau. */
+static void cinematic_fit_text(uint32_t window, uint32_t placement, int percent)
+{
+    uint32_t refresh = scale_read32(scale_read32(window) + 4);
+    if (refresh == 0x00B95AC0u) {
+        if (!void_vm_readable(window + 0x100, 0x28) ||
+            !scale_has_text(MEM32(window + 0x10C), MEM32(window + 0x110))) return;
+    } else if (refresh != 0x00ABE980u || !void_vm_readable(window + 0x104, 0x1C)) return;
+    float w = MEMF(placement + 0xA4), h = MEMF(placement + 0xA8);
+    if (!isfinite(w) || !isfinite(h) || w <= 0 || h <= 0) return;
+    /* The TextView builder rounds its wrap to the nearest physical pixel.
+       Supply whole pixels inside the box even at fractional render scales. */
+    float sx = MEMF(0x00F74BF0u) / MEMF(0x00F74BE0u);
+    float pixels = floorf(w * sx);
+    if (!isfinite(pixels) || pixels < 1 || pixels >= 32768) return;
+    for (;;) {
+        int built = refresh == 0x00B95AC0u ? scale_build_text(window, placement, percent, pixels / sx)
+                                            : cinematic_static_build(window, placement, percent, (uint32_t)pixels);
+        float size[2];
+        if (!built || !scale_text_extent(window, size) ||
+            (size[0] <= w && size[1] <= h) || percent == 1) return;
+        /* Wrapped height includes both line count and line height. */
+        float factor = fminf(.9f, sqrtf(h / size[1]));
+        if (size[0] > w) factor = fminf(factor, w / size[0]);
+        percent = (int)fmaxf(1, floorf(percent * factor));
+    }
+}
+
+/* One ordinary log record for the foreground scene, also during its silent
+   opening. Read the actual fixed label and background windows after layout. */
+static void cinematic_log_layout(uint32_t root, int percent)
+{
+    float body[4], name[4], panel[4];
+    if (scale_rect(scale_text_child(root, "HeroText", 0, 0), body) &&
+        scale_rect(scale_text_child(root, "HeroName", 0, 0), name) &&
+        scale_rect(scale_text_child(root, "PortDialoguePanel", 0, 0), panel)) {
+        void_log("[cine] text scale=%.2f body=%.0f,%.0f,%.0f,%.0f name=%.0f,%.0f,%.0f,%.0f panel=%.0f,%.0f,%.0f,%.0f",
+                 percent / 100.0, body[0], body[1], body[2] - body[0], body[3] - body[1],
+                 name[0], name[1], name[2] - name[0], name[3] - name[1],
+                 panel[0], panel[1], panel[2] - panel[0], panel[3] - panel[1]);
+    } else if (scale_rect(scale_text_child(root, "SubtitlesArea", 0, 0), body)) {
+        void_log("[cine] text scale=%.2f subtitles=%.0f,%.0f,%.0f,%.0f",
+                 percent / 100.0, body[0], body[1], body[2] - body[0], body[3] - body[1]);
+    } else if (scale_read32(canvas_seen.screen) == 0x00E3D1ECu) {
+        void_log("[cine] video canvas=%.0fx%.0f", MEMF(0x00F74BE0u), MEMF(0x00F74BE4u));
+    } else return;
+    canvas_seen.cinematic_logged = 1;
+}
+
+/* Cinematic viewports stay at UI100. Rebuild on draw because scripts can
+   replace the text between pumps, including within the same allocation. */
+static void scale_cinematic_text(uint32_t window, unsigned depth, unsigned *remaining)
+{
+    if (depth == 64 || !*remaining || !void_vm_readable(window, 0xAC)) return;
+    --*remaining;
+    uint32_t placement = scale_placement(window);
+    if (!placement || !MEM8(placement + 0x70)) return;
+    int percent = scale_percent < 150 ? 150 : scale_percent;
+    if (!depth && !canvas_seen.cinematic_logged && canvas_seen.root == window + 0xF8)
+        cinematic_log_layout(window, percent);
+    if (scale_named(placement, "HeroText") || scale_named(placement, "HeroName") ||
+        scale_named(placement, "SubtitlesArea")) {
+        cinematic_fit_text(window, placement, percent);
+        return;
+    }
+    for (unsigned i = 0; *remaining; ++i) {
+        uint32_t begin = scale_read32(window + 0xA4), end = scale_read32(window + 0xA8);
+        if (!begin || end < begin || (end - begin) % 4 || end - begin > 16384 ||
+            i >= (end - begin) / 4 || !void_vm_readable(begin, end - begin)) break;
+        uint32_t child = MEM32(begin + 4 * i);
+        if (child != window && !scale_pending_removal(window, child))
+            scale_cinematic_text(child, depth + 1, remaining);
+    }
 }
 
 /* MapDesc contains the title and the substituted mission description, with
@@ -2180,7 +2339,8 @@ static void loading_fit_text(uint32_t root, float height)
         state.x == MEMF(desc + 0x64) && state.y == MEMF(desc + 0x68) &&
         state.w == size[0] && state.h == size[1]) return;
     float native_y = MEMF(desc + 0x68);
-    if (!loading_text_build(desc, p, 100) || !scale_text_extent(desc, size)) return;
+    float reading_width = MEMF(p + 0xA4);
+    if (!scale_build_text(desc, p, 100, reading_width) || !scale_text_extent(desc, size)) return;
     /* Restore the native bar margin; keep an eight-unit reading gap. Only use
        the artwork as a lower limit when the native text already starts below it. */
     float bottom = fminf(height, MEMF(bar + 0x68)) - 8.0f;
@@ -2197,12 +2357,12 @@ static void loading_fit_text(uint32_t root, float height)
         int low = 1, high = 99;
         while (low <= high) {
             int mid = (low + high) / 2;
-            if (!loading_text_build(desc, p, mid) || !scale_text_extent(desc, size)) return;
+            if (!scale_build_text(desc, p, mid, reading_width) || !scale_text_extent(desc, size)) return;
             if (size[1] <= room) { percent = mid; low = mid + 1; }
             else high = mid - 1;
         }
         if (percent == 100) percent = 1;
-        if (!loading_text_build(desc, p, percent) || !scale_text_extent(desc, size)) return;
+        if (!scale_build_text(desc, p, percent, reading_width) || !scale_text_extent(desc, size)) return;
     }
     float y = fmaxf(0, fminf(native_y, bottom - size[1]));
     if (MEMF(desc + 0x68) != y) {
@@ -2326,13 +2486,16 @@ static int scale_pump(uint32_t screen)
     if (scale_read32(screen) == 0x00E34674u) requested = loading_percent(requested, base_w, base_h);
     scale_layer *layer = scale_layer_current(screen);
     int restore_layer = requested > 100 && layer && layer->width > 0 && fit.screen != screen;
-    scale_observe_canvas(screen, layer ? layer->root : 0,
-                         layer ? scale_modal_widget(layer->root) : 0, requested);
+    uint32_t observed_root = layer ? layer->root : (screen ? scale_root(screen, 0) : 0);
+    uint32_t modal = observed_root ? scale_modal_widget(observed_root) : 0;
+    scale_observe_canvas(screen, observed_root, modal, requested);
     if (layer) layer->ready = 0;
-    if (scale_fit_modal(layer, requested, base_w, base_h)) return scale_layer_fitted(layer, 0);
-    if (layer) layer->modal.window = 0;
-    if (scale_read32(screen) != 0x00E1DA84u && scale_read32(screen) != 0x00E230E4u)
+    /* A modal layout can call guest code after it has switched the canvas. */
+    if (scale_read32(screen) != 0x00E1DA84u || modal)
         void_touch_combat_frame(0, 0, 0, 0, 0, 0);
+    if (scale_fit_modal(layer, requested, base_w, base_h))
+        return scale_layer_fitted(layer, 0);
+    if (layer) layer->modal.window = 0;
     if (requested <= 100 || fit.screen != screen || fit.requested != requested) {
         fit.screen = screen;
         fit.requested = requested;
@@ -2433,7 +2596,7 @@ static int scale_pump(uint32_t screen)
             }
         }
         /* Arm the battle lens before labels or deployment widgets are visible, at every UI scale. */
-        if (scale_read32(screen) == 0x00E1DA84u)
+        if (scale_read32(screen) == 0x00E1DA84u && !modal)
             void_touch_combat_frame(screen, wanted_w, wanted_h, wanted_h, 0, 0);
         if (requested <= 100) {
             if (scale_read32(screen) == 0x00E1DA84u) {

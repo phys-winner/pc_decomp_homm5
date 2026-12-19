@@ -161,6 +161,7 @@ struct h5r_texture {                  /* IDirect3DTexture9 / CubeTexture9 / Volu
     uint32_t lod, autogen_filter;
     int mips_dirty;
     int native_logged;
+    int shadow_logged;                /* first PCF receiver after atlas creation */
     struct h5r_pending_upload *uploads; /* owned dirty rows, inline Mali GLES only */
     h5r_texture *upload_next;          /* linked only while uploads is nonempty */
     /* port_battle_blur (h5r_blur.c): the backing of a transition target (back-buffer size, mips) and its
@@ -198,6 +199,9 @@ typedef struct h5r_decl {             /* IDirect3DVertexDeclaration9 */
     const h5r_lib_shader *input_shader;
     uint8_t input_element[16];       /* element index plus one, zero for an unbound location */
     int input_valid;
+    int decode_vulkan;               /* -1 after the input mapping changes */
+    uint8_t decode_modes[16];
+    uint64_t decode_key;
 } h5r_decl;
 
 typedef struct h5r_shader {           /* IDirect3DVertexShader9 / PixelShader9 */
@@ -253,6 +257,7 @@ typedef struct h5r_draw {
     uint32_t count;                   /* vertices or indices */
     int32_t base_vertex;
     uint32_t min_index, num_vertices;
+    uint32_t pool_index_span;         /* original hi - lo + 1 when the tracked pool's indices were measured */
     const h5r_lib_shader *vs, *ps;    /* NULL: fixed function for that stage */
     h5r_ff_key ff;                    /* valid for the fixed-function stages */
     int alpha_func;                   /* 0 none, else D3DCMP_* applied in the pixel stage */
@@ -312,8 +317,7 @@ typedef struct h5r_backend {
         int linear);
     void (*fill)(h5r_device *d, const h5r_target *dst, const uint32_t *rect, uint32_t color);
     /* The whole of `src` into the whole of `dst` through a scene filter of the Direct3D 9 layer
-       (d3d9_filter.c): 1 bicubic, 2 FSR1 EASU, and RCAS of constant `con` through `tmp` (same size and
-       format as dst) when `tmp` is given. 0 when it cannot (the caller blits). */
+       (d3d9_filter.c): 1 bicubic, 2 FSR1 EASU with optional RCAS through `tmp`, 3 single-pass SGSR 1. 0 when it cannot (the caller blits). */
     int (*filter)(h5r_device *d, h5r_image *src, h5r_image *dst, h5r_image *tmp, int mode, float con);
     void (*present)(h5r_device *d);
     void *(*query_create)(h5r_device *d, uint32_t type);
@@ -389,6 +393,9 @@ struct h5r_device {
     uint64_t upload_pool_indices, upload_sparse_vertices, upload_sparse_indices, upload_direct_up;
     uint64_t upload_pool;                     /* the user-geometry pool's dirty pages (h5r_pool.c) */
     uint32_t pool_spans, pool_discards, pool_mismatch;
+    /* Indexed pool draws measured during this frame-report window. */
+    uint32_t pool_range_draws, pool_compact_draws;
+    uint64_t pool_input_vertices, pool_output_vertices;
 };
 
 extern h5r_device *h5r_dev;
@@ -555,15 +562,17 @@ void h5r_port_block_part(const h5r_draw *draw, int part, h5r_port_block *p);
 typedef struct h5r_route_block {
     float corners[128][4];            /* xy: 4 corners an item, in pixels of the fitted image */
     float metrics[32][4];
-    float target[4];                  /* w, h of the fitted image; [3]: the batch's items */
+    float target[4];                  /* fitted width, height, fade opacity, item count */
     float style[4], tint[4];
     float xform[2][4];                /* fitted-image pixels -> the window's clip space */
 } h5r_route_block;
-enum { H5R_ROUTE_BATCH = 32, H5R_ROUTE_BLOCKS = 24 };
+/* Two overlapping routes: four footprint quads, eight batches per direction and one arrow batch each. */
+enum { H5R_ROUTE_BATCH = 32, H5R_ROUTE_BLOCKS = 2 * (4 + 2 * 8 + 1) };
 /* The game thread's overlay packet (android_main.c void_android_combat_overlay); count 0: none. */
 void h5r_combat_route(const float *route, unsigned count);
 /* The route's batches for a fitted image of w x h window pixels; 0 when there is nothing to draw. */
 unsigned h5r_route_blocks(float w, float h, h5r_route_block *blocks, unsigned cap);
+void h5r_route_drawn(void);
 /* The gamma ramp as the present's table (h5r_device.c SetGammaRamp). */
 void h5r_gamma_table(h5r_device *d);
 

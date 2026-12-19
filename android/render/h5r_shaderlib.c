@@ -37,7 +37,7 @@
 #else
 #define LIB_FILE "h5r_shaderlib.bin"
 #endif
-#define LIB_FORMAT 4u
+#define LIB_FORMAT 5u
 
 enum { S_SHADERS, S_MAPS, S_TEXT, S_SPV, S_BUILTINS, S_COUNT };
 static const uint32_t record_size[S_COUNT] = { 120, 6, 1, 4, 16 };

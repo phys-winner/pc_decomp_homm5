@@ -14,6 +14,38 @@ EXTRA = {
     'hof': ('00DF9A24', '00DF63A4', 0x3A4),
 }
 
+DEADLINE = r'''
+static void duel_deadline_probe(float height){
+    assert(!framing.duel_wait&&!void_verbose);
+    unsigned logs=deadline_logs;
+    assert(void_touch_combat_unfitted(1)&&!framing.duel_wait);
+    combat_modal=1;
+    assert(!void_touch_combat_unfitted(0)&&!framing.duel_wait);
+    combat_modal=0;
+    uint64_t start=fixture_now;
+    assert(void_touch_combat_unfitted(0)&&framing.duel_wait==start);
+    fixture_now=start+5000000000ull;
+    assert(void_touch_combat_unfitted(0)&&!framing.presented&&deadline_logs==logs);
+    float resized=height*.9f;
+    void_touch_combat_frame(screen,resized*2.22265625f,resized,resized,0,0);
+    assert(framing.duel_wait==start);
+    fixture_now=start+9999999999ull;
+    assert(void_touch_combat_unfitted(0)&&!framing.presented&&deadline_logs==logs);
+    fixture_now=start+10000000001ull;
+    assert(!void_touch_combat_unfitted(0)&&framing.presented&&framing.held==3);
+    assert(deadline_logs==logs+1);
+    for(int i=0;i<4;i++)assert(!void_touch_combat_unfitted(0));
+    assert(deadline_logs==logs+1);
+    /* A new duel at the same addresses gets its own deadline. */
+    framing.camera=0;
+    void_touch_combat_frame(screen,height*2.22265625f,height,height,0,0);
+    assert(framing.duel&&!framing.presented&&!framing.duel_wait);
+    assert(void_touch_combat_unfitted(0)&&framing.duel_wait==fixture_now);
+    assert(deadline_logs==logs+1);
+    puts("PASS duel 10 s deadline: resize continuity, one unconditional log, duel reset");
+}
+'''
+
 DUEL = r'''
 static void duel_probe(float height,float hud){
     setup();memset(&framing,0,sizeof framing);original_projection=NULL;
@@ -32,25 +64,31 @@ static void duel_probe(float height,float hud){
        Neither scale nor an arbitrary present count may release that picture. */
     void_touch_combat_frame(screen,height*2.22265625f,height,height,0,0);
     assert(framing.duel&&!framing.presented);
-    for(int i=0;i<8;i++)assert(void_touch_combat_unfitted());
+    for(int i=0;i<8;i++)assert(void_touch_combat_unfitted(0));
     uint32_t checked_hand=0;
     MEM32(0xA4010)=combat+4;assert(!duel_camera_info(screen,&checked_hand));
     MEM32(0xA3010)=0xA3010;assert(!duel_camera_info(screen,&checked_hand)); /* Bounded malformed list. */
     MEM32(0xA3010)=0xA3000;MEM32(iface+0x10)=0xA4000;MEM32(0xA4010)=combat;
     MEM32(screen+0x2E0)=0x1000;
     void_touch_combat_frame(screen,height*2.22265625f,height,height,0,0);
-    capture_projection(camera,1);assert(!framing.duel_ready&&void_touch_combat_unfitted());
+    capture_projection(camera,1);assert(!framing.duel_ready&&void_touch_combat_unfitted(0));
     void_touch_combat_frame(screen,height*2.22265625f,height,hud,0,0);
     capture_projection(camera,1);
     float native_bottom=(534.62016f/614.4f+.1f)*height;
     float first=2*(hud-height*.015f-native_bottom)/height;
     assert(fabsf(framing.centre-first)<.00001f&&framing.duel_ready);
-    assert(void_touch_combat_unfitted()); /* Target was fitted, native pose is still close-up. */
+    assert(void_touch_combat_unfitted(0)); /* Target was fitted, native pose is still close-up. */
     memcpy(GPTR(camera+0x70),pose,sizeof pose);capture_projection(camera,1);
-    assert(!void_touch_combat_unfitted()&&framing.presented);
+    MEMF(camera+0x78)=0; /* Mid-turn with fitted non-yaw geometry. */
+    capture_projection(camera,1);
+    assert(void_touch_combat_unfitted(1)&&!framing.presented);
+    assert(void_touch_combat_unfitted(0)); /* The UI veto consumed that frame. */
+    capture_projection(camera,1);
+    assert(!void_touch_combat_unfitted(0)&&framing.presented);
     assert(fabsf(native_bottom+framing.centre*height/2-(hud-height*.015f))<.001f);
     assert(framing.ratio==1); /* PC native scale, no forced dolly/FOV. */
     /* New army with the SAME rectangle: endpoint, not yaw-sign, selects a side. */
+    MEMF(camera+0x78)=-halfpi;
     const uint32_t second=0xA2000;
     MEM32(second)=0xE17BCC;MEM32(second+8)=combat;MEM32(info+0x24)=second;
     pose[2]=halfpi;memcpy(GPTR(hand+0x118),pose,sizeof pose);
@@ -59,19 +97,20 @@ static void duel_probe(float height,float hud){
     float target=2*(hud-height*.015f-(534.62016f/614.4f-.1f)*height)/height;
     target=fminf(0,target);
     assert(fabsf(framing.duel_target-target)<.00001f&&fabsf(framing.centre-first)<.00001f);
-    assert(!void_touch_combat_unfitted()); /* Side changes never suppress native motion. */
+    assert(!void_touch_combat_unfitted(0)); /* Side changes never suppress native motion. */
     for(int i=1;i<=16;i++){
-        float progress=i/16.0f;MEMF(camera+0x78)=-halfpi+2*halfpi*progress;
-        if(i==16)MEMF(camera+0x78)-=.00006f; /* Native angular deadzone, no exact equality. */
+        float progress=i/16.0f;
+        MEMF(camera+0x78)=-halfpi+(height==384?-2:2)*halfpi*progress;
+        if(i==16)MEMF(camera+0x78)-=.0003f; /* Small live destination change. */
         void_touch_combat_frame(screen,height*2.22265625f,height,hud,0,0);
         capture_projection(camera,1);
         assert(fabsf(framing.centre-(first+progress*(target-first)))<.00001f);
-        assert(!void_touch_combat_unfitted());
+        assert(!void_touch_combat_unfitted(0));
     }
     assert(!framing.duel_turning&&fabsf(framing.centre-target)<.00001f);
     for(int i=0;i<32;i++){
         capture_projection(camera,1);assert(fabsf(framing.centre-target)<.00001f);
-        assert(!void_touch_combat_unfitted());
+        assert(!void_touch_combat_unfitted(0));
     }
     /* Manual camera destination and current pose can change without grid refit. */
     unsigned calls=position_calls;
@@ -88,15 +127,25 @@ static void duel_probe(float height,float hud){
 }
 int main(void){
     zone_regressions();duel_probe(768,640);duel_probe(614.4f,437);duel_probe(384,250);
-    puts("PASS duel UI100/125/200: entry waits beyond 3 presents for native endpoint and real HUD; side correction follows native 180-degree turn with zero settling tail; original camera/RET8 state, manual controls and normal battle preserved");
+    puts("PASS duel UI100/125/200: fresh fitted mid-turn entry, UI veto, side handoff, manual controls and normal battle");
     return 0;
 }
 '''
 
 
 class DuelCameraTests(unittest.TestCase):
-    def fixture(self, edition):
+    def fixture(self, edition, deadline=False):
         harness, source = DeploymentZoneTests.fixture(self, edition)
+        harness = harness.replace('static uint64_t void_monotonic_ns(void) {return 0;}',
+            'static uint64_t fixture_now=1000000000ull;\n'
+            'static uint64_t void_monotonic_ns(void) {return fixture_now;}')
+        harness = harness.replace('static void fixture_log(const char *format,...) {(void)format;}',
+            'static unsigned deadline_logs;\n'
+            'static void fixture_log(const char *format,...){\n'
+            '    if(!strcmp(format,"[touch] duel entry framing not ready after 10 s; presenting"))++deadline_logs;\n'
+            '}')
+        harness = harness.replace('#define VLOG(...) fixture_log(__VA_ARGS__)',
+            '#define VLOG(...) do{if(void_verbose)fixture_log(__VA_ARGS__);}while(0)')
         # The fixture camera is independent of the production endpoint selection.
         harness = harness.replace('static float fixture_projection_matrix[16];',
             'static float fixture_projection_matrix[16];\nstatic int duel_pose_projection;')
@@ -113,11 +162,23 @@ class DuelCameraTests(unittest.TestCase):
         mapping['00FE719C'] = load_contract(edition)['addresses'].get('00FE719C','00FE719C')
         field_map = dict(zip((0x488, 0x2A0, 0xA4, 0x2E0), fields))
         field_map.update({0x3B8: hand_offset})
+        extra = DUEL
+        if deadline:
+            extra = DEADLINE + extra.replace(
+                'for(int i=0;i<8;i++)assert(void_touch_combat_unfitted(0));',
+                'duel_deadline_probe(height);\n'
+                '    for(int i=0;i<8;i++)assert(void_touch_combat_unfitted(0));')
         extra = re.sub(r'(screen\s*\+\s*)0x([0-9A-Fa-f]+)',
-            lambda m: m[1]+hex(field_map.get(int(m[2],16),int(m[2],16))), DUEL)
+            lambda m: m[1]+hex(field_map.get(int(m[2],16),int(m[2],16))), extra)
         extra = re.sub(r'0x([0-9A-Fa-f]+)',
             lambda m: '0x'+mapping.get(f'{int(m[1],16):08X}',m[1]), extra)
         return harness+extra, source
+
+    def test_deadline_and_hud_resize_all_editions(self):
+        for edition in EXTRA:
+            with self.subTest(edition=edition):
+                harness, source = self.fixture(edition, deadline=True)
+                compile_probe('duel-camera-deadline-'+edition,harness,{'actual.h':source},extra_flags=('/O2',))
 
     def test_all_editions_entry_destination_turn_and_native_scale(self):
         for edition in EXTRA:

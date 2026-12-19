@@ -127,14 +127,14 @@ int main(void) {
 #define H5R_LOG(...) ((void)0)
 #define GPTR(ptr) (ptr)
 typedef struct { uint32_t size, usage, format, locks; int span_tracked; const void *shadow; } h5r_buffer;
-typedef struct { int count; struct { uint32_t stream; } el[2]; } h5r_decl;
+typedef struct { int count; struct { uint32_t stream, offset, type; } el[2]; } h5r_decl;
 typedef struct {
     const int *be;
     struct { h5r_decl *decl; h5r_buffer *streams[16], *indices;
         uint32_t stream_stride[16], stream_offset[16], stream_freq[16]; } st;
 } h5r_device;
 typedef struct {
-    int indexed; uint32_t start, count, min_index, num_vertices; int32_t base_vertex;
+    int indexed; uint32_t start, count, min_index, num_vertices, pool_index_span; int32_t base_vertex;
     const void *up_vertices, *up_indices;
     const uint32_t *up_vertex_order;
     uint32_t up_stride, up_vertex_bytes, up_index_bytes;
@@ -157,6 +157,7 @@ int main(void) {
     const h5r_draw original = { .indexed = 1, .start = 1, .count = 6, .min_index = 10, .num_vertices = 391, .base_vertex = -6 };
     h5r_draw draw = original;
     assert(stream_dynamic(&d, &draw));
+    assert(draw.pool_index_span == 391);
     assert(draw.num_vertices == 3 && draw.up_vertex_bytes == 12 && draw.up_index_bytes == 12);
     assert(!draw.start && !draw.base_vertex && !draw.min_index && !draw.up_index32);
     const uint32_t *source = draw.up_vertices;
@@ -169,19 +170,68 @@ int main(void) {
     draw = original; d.be = NULL;
     assert(!stream_dynamic(&d, &draw));
     assert(stream_pool_indices(&d, &draw) && draw.up_indices == indices + 1 && draw.base_vertex == -6);
-    /* Mali-G51 legacy GLES: compact pool draws preserve the same primitive order
-     * and signed base/stream offset as the already tested Vulkan path. */
+    assert(!draw.pool_index_span);
+    /* A guest-declared range can cover the entire VB. Measure the indices. */
     h5r_gles_compact_pool = 1;
     draw = original;
+    draw.min_index = 0; draw.num_vertices = 500;
     assert(stream_dynamic(&d, &draw) == 2);
+    assert(draw.pool_index_span == 391 && !draw.min_index && !draw.start && !draw.base_vertex);
     assert(draw.num_vertices == 3 && draw.up_vertex_bytes == 12 && draw.up_index_bytes == 12);
     assert(!memcmp(draw.up_indices, expected, sizeof expected));
     source = draw.up_vertices; remapped = draw.up_indices;
     for (unsigned k = 0; k < 6; ++k)
         assert(source[draw.up_vertex_order[remapped[k]]] == vertices[indices[1 + k] - 5]);
+
+    uint32_t dense[] = {UINT32_MAX, 400, 402, 401, 400, 402, 401};
+    ib.shadow = dense; ib.format = 102; ib.size = sizeof dense;
+    draw = original; draw.min_index = 0; draw.num_vertices = 500;
+    assert(!stream_dynamic(&d, &draw));
+    assert(!draw.up_vertices && draw.pool_index_span == 3 && draw.min_index == 400 && draw.num_vertices == 3);
+    assert(draw.start == 1 && draw.base_vertex == -6);
+    assert(stream_pool_indices(&d, &draw));
+    assert(draw.up_indices == dense + 1 && draw.up_index32 && draw.up_index_bytes == 24 && !draw.start);
+    assert(draw.min_index == 400 && draw.num_vertices == 3 && draw.base_vertex == -6);
+
+    /* A negative base can put a high unsigned raw index inside this small VB. */
+    uint32_t high[7] = {0};
+    for (unsigned k = 1; k < 7; ++k) high[k] = 0x80000010u + k % 3;
+    ib.shadow = high;
+    draw = original; draw.base_vertex = INT32_MIN;
+    assert(!stream_dynamic(&d, &draw) && draw.pool_index_span == 3);
+    assert(draw.min_index == 0x80000010u && draw.num_vertices == 3 && draw.base_vertex == INT32_MIN);
+    assert(!sparse_span(76, 6) && sparse_span(77, 6));
+
+    /* Same 32-bit ring region after a rewrite: measure again. */
+    ib.shadow = dense; dense[2] = 15;
+    draw = original;
+    assert(stream_dynamic(&d, &draw) == 2 && draw.pool_index_span == 388 && draw.num_vertices == 4);
+    assert(!draw.up_index32);
+    source = draw.up_vertices; remapped = draw.up_indices;
+    for (unsigned k = 0; k < draw.count; ++k)
+        assert(source[draw.up_vertex_order[remapped[k]]] == vertices[dense[1 + k] - 5]);
+    dense[2] = 5000; draw = original;
+    assert(!stream_dynamic(&d, &draw) && !draw.pool_index_span && draw.min_index == original.min_index);
+    dense[2] = 402; ib.locks = 1;
+    assert(!stream_dynamic(&d, &draw) && !draw.pool_index_span);
+    ib.locks = 0; vb.locks = 1;
+    assert(!stream_dynamic(&d, &draw) && !draw.pool_index_span);
+    vb.locks = 0; d.st.stream_freq[0] = 0x40000002u;
+    assert(!stream_dynamic(&d, &draw) && !draw.pool_index_span);
+    d.st.stream_freq[0] = 0; decl.el[0].offset = 1;
+    assert(!stream_dynamic(&d, &draw) && !draw.pool_index_span);
+    decl.el[0].offset = 0; ib.size -= 1;
+    assert(!stream_dynamic(&d, &draw) && !draw.pool_index_span);
+    ib.shadow = indices; ib.format = 0; ib.size = sizeof indices;
     h5r_gles_compact_pool = 0;
     draw = original; d.be = &h5r_vulkan_backend;
-    decl.count = 2; decl.el[1].stream = 1;
+    /* Wide guest range, dense real indices on Vulkan: retain the resident
+     * route and the guest packet, while counting the measured span. */
+    ib.shadow = dense; ib.format = 102; ib.size = sizeof dense;
+    assert(!stream_dynamic(&d, &draw) && draw.pool_index_span == 3);
+    assert(draw.min_index == original.min_index && draw.num_vertices == original.num_vertices);
+    ib.shadow = indices; ib.format = 0; ib.size = sizeof indices;
+    draw = original; decl.count = 2; decl.el[1].stream = 1;
     assert(!stream_dynamic(&d, &draw));
     decl.count = 1;
     draw.base_vertex = -11;

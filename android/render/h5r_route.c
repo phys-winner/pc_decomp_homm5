@@ -12,25 +12,124 @@
  * writes it (void_android_combat_overlay) and presents on the same thread. */
 #include "h5r_internal.h"
 #include <math.h>
+#include <stdio.h>
 
-typedef struct { unsigned count; float points[COMBAT_ROUTE_FLOATS]; } route_snapshot;
-static route_snapshot route_game;
+typedef struct {
+    unsigned count;
+    float points[COMBAT_ROUTE_FLOATS];
+    uint64_t fade_started;
+    float fade_from;
+    int visible;
+    int tracing;
+    unsigned draws;
+    float samples[16], pending_alpha;
+} route_snapshot;
+static route_snapshot snapshots[2];
+static route_snapshot *current = &snapshots[0], *previous = &snapshots[1];
 
-void h5r_combat_route(const float *route, unsigned count)
+static void fade_log_end(route_snapshot *s, uint64_t now, const char *reason)
 {
-    route_game.count = 0;
-    if (!route || count < 23 || count > COMBAT_ROUTE_FLOATS) return;
-    for (unsigned i = 0; i < count; ++i) if (!isfinite(route[i])) return;
+    if (!s->tracing) return;
+    char values[112] = "none";
+    unsigned cap = sizeof s->samples / sizeof s->samples[0];
+    size_t used = 0;
+    for (unsigned i = 0; i < s->draws && i < cap; ++i) {
+        const char *sep = i == 0 ? "" : i == cap - 1 && s->draws > cap ? ",...," : ",";
+        used += (size_t)snprintf(values + used, sizeof values - used, "%s%.2f", sep, s->samples[i]);
+    }
+    void_log("[route] fade %s alphas=%s ms=%llu draws=%u end=%s", s->visible ? "in" : "out",
+             values, (unsigned long long)((now - s->fade_started) / 1000000), s->draws, reason);
+    s->tracing = 0;
+}
+
+/* Both backends call this only after issuing their draw commands. A rejected
+ * projection, missing pipeline or failed acquire contributes no alpha. */
+void h5r_route_drawn(void)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        route_snapshot *s = &snapshots[i];
+        if (!s->tracing || s->pending_alpha < 0) continue;
+        unsigned last = sizeof s->samples / sizeof s->samples[0] - 1;
+        s->samples[s->draws < last ? s->draws : last] = s->pending_alpha;
+        ++s->draws;
+        if (s->visible && s->pending_alpha == 1) fade_log_end(s, void_perf_now_ns(), "full");
+        s->pending_alpha = -1;
+    }
+}
+
+/* Linear progress reverses continuously if the next gesture starts during a fade. */
+static float route_progress(const route_snapshot *s, uint64_t now)
+{
+    float elapsed = (float)(now - s->fade_started) / 200000000.0f;
+    return s->visible ? fminf(1, s->fade_from + elapsed) : fmaxf(0, s->fade_from - elapsed);
+}
+
+static void route_visibility(route_snapshot *s, int visible, uint64_t now)
+{
+    if (visible == s->visible) return;
+    fade_log_end(s, now, "reversed");
+    s->fade_from = route_progress(s, now);
+    s->fade_started = now;
+    s->visible = visible;
+    s->tracing = void_verbose && s->count;
+    s->draws = 0;
+    s->pending_alpha = -1;
+}
+
+static int valid_route(const float *route, unsigned count)
+{
+    if (!route || count < 23 || count > COMBAT_ROUTE_FLOATS) return 0;
+    for (unsigned i = 0; i < count; ++i) if (!isfinite(route[i])) return 0;
     if ((route[0] != 0 && route[0] != 1 && route[0] != 2) ||
         route[1] < 0 || route[1] > COMBAT_ROUTE_MAX_POINTS ||
         (route[2] != 0 && route[2] != 1 && route[2] != 4) ||
-        route[3] < 0 || route[3] > COMBAT_ROUTE_MAX_TARGETS) return;
+        route[3] < 0 || route[3] > COMBAT_ROUTE_MAX_TARGETS) return 0;
     unsigned points = (unsigned)route[1], quads = (unsigned)route[2], arrows = (unsigned)route[3];
-    if ((float)points != route[1] || (float)arrows != route[3] ||
-        (!!points != (route[0] != 0)) || (!points && quads) || (!points && !arrows) ||
-        count != 20 + 3 * (points + 4 * quads + (arrows ? arrows + 1 : 0))) return;
-    memcpy(route_game.points, route, count * sizeof(float));
-    route_game.count = count;
+    return (float)points == route[1] && (float)arrows == route[3] &&
+        (!!points == (route[0] != 0)) && (points || !quads) && (points || arrows) &&
+        count == 20 + 3 * (points + 4 * quads + (arrows ? arrows + 1 : 0));
+}
+
+static int same_route(const route_snapshot *s, const float *route, unsigned count)
+{
+    /* Camera updates change the matrix at [4..19], even for an identical path. */
+    return s->count == count && !memcmp(s->points, route, 4 * sizeof(float)) &&
+        !memcmp(s->points + 20, route + 20, (count - 20) * sizeof(float));
+}
+
+void h5r_combat_route(const float *route, unsigned count)
+{
+    uint64_t now = void_perf_now_ns();
+    if (!count) {
+        route_visibility(current, 0, now);
+        return;
+    }
+    if (!valid_route(route, count)) {
+        fade_log_end(current, now, "invalid");
+        fade_log_end(previous, now, "invalid");
+        current->count = previous->count = 0;
+        return;
+    }
+    if (!same_route(current, route, count)) {
+        int returning = same_route(previous, route, count);
+        /* In a rapid drag keep the brighter departing path, or reverse a return to the last cell. */
+        if (returning || !previous->count || (current->count && route_progress(current, now) >= route_progress(previous, now))) {
+            route_snapshot *swap = previous;
+            previous = current;
+            current = swap;
+        }
+        route_visibility(previous, 0, now);
+        if (!returning) {
+            fade_log_end(current, now, "replaced");
+            current->fade_from = 0;
+            current->fade_started = now;
+            current->visible = 0;
+        }
+    }
+    memcpy(current->points, route, count * sizeof(float));
+    current->count = count;
+    if (previous->count) memcpy(previous->points + 4, route + 4, 16 * sizeof(float));
+    route_visibility(current, 1, now);
 }
 
 static int route_project(const route_snapshot *route, float xy[][2])
@@ -107,11 +206,16 @@ static void out_item(route_out *o, const float corners[8], float m0, float m1)
     b->target[3] = (float)(item + 1);
 }
 
-unsigned h5r_route_blocks(float width, float height, h5r_route_block *blocks, unsigned cap)
+static unsigned route_blocks(route_snapshot *route, uint64_t now, float width, float height, h5r_route_block *blocks, unsigned cap)
 {
-    const route_snapshot *route = &route_game;
     static float projected[COMBAT_ROUTE_WORLD_POINTS][2];
-    if (!route->count || width <= 0 || height <= 0 || !route_project(route, projected)) return 0;
+    if (!route->count || !cap) return 0;
+    float progress = route_progress(route, now);
+    if (!route->visible && progress == 0) {
+        fade_log_end(route, now, "hidden");
+        route->count = 0;
+    }
+    if (progress == 0 || !route_project(route, projected)) return 0;
     route_out o = { blocks, cap, 0, NULL, width, height, { 0 }, { 0 } };
     float scale = fminf(4, fmaxf(.75f, height / 360)), half_width = 1.05f * scale + .5f;
     const float *p = route->points;
@@ -135,7 +239,7 @@ unsigned h5r_route_blocks(float width, float height, h5r_route_block *blocks, un
         points[count][0] = px; points[count++][1] = py;
     }
     if (count > 1) route_miters(points, count, miters);
-    float phase = (float)(void_perf_now_ns() % 750000000ull) / 750000000.0f * 15 * scale;
+    float phase = (float)(now % 750000000ull) / 750000000.0f * 15 * scale;
     unsigned lines = p[0] == 2 ? 2 : 1;
     for (unsigned i = 0; i < lines && count > 1; ++i) {
         float offset = lines == 2 ? 3 * scale : 0, direction = i ? -1.0f : 1.0f, travelled = 0;
@@ -177,7 +281,19 @@ unsigned h5r_route_blocks(float width, float height, h5r_route_block *blocks, un
         }
         out_item(&o, corners, length - 2 * gap, half);
     }
+    float opacity = progress * progress * (3 - 2 * progress);
+    for (unsigned i = 0; i < o.used; ++i) blocks[i].target[2] = opacity;
+    if (o.used && route->tracing) route->pending_alpha = blocks[0].target[2];
     return o.used;
+}
+
+unsigned h5r_route_blocks(float width, float height, h5r_route_block *blocks, unsigned cap)
+{
+    current->pending_alpha = previous->pending_alpha = -1;
+    if ((!current->count && !previous->count) || width <= 0 || height <= 0) return 0;
+    uint64_t now = void_perf_now_ns();
+    unsigned n = route_blocks(previous, now, width, height, blocks, cap);
+    return n + route_blocks(current, now, width, height, blocks + n, cap - n);
 }
 
 /* The old layer's run_set_gamma: 16-bit ramp entries to 8 bits, the identity within one step. */

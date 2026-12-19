@@ -131,6 +131,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
        (onGameExit): another edition, or null for the launcher itself. */
     private volatile boolean switchRequested;
     private volatile String pendingSwitch;
+    private volatile boolean exitOnlyRequested;
     /* The launcher's record of this start (folders, options, first frame, exit); null without the
        launcher's assets in the APK. */
     private Launch launch;
@@ -493,8 +494,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         File cache = new File(getCacheDir(), Games.cache(gameEdition()));
         cache.mkdirs();
         /* The saved scales seed the game's port variables before it registers them. */
-        combatOverlay.setUiScale(savedFloat("ui_scale", 1));
-        nativeUiScale(savedFloat("ui_scale", 1));
+        combatOverlay.setUiScale(savedFloat("ui_scale", 2));
+        nativeUiScale(savedFloat("ui_scale", 2));
         // All editions default to full resolution. Old saved values have no user/auto provenance;
         // preserve them and offer the Turnip correction using the effective native profile value.
         nativeRenderScale(savedFloat("render_scale", 1.0f));
@@ -728,6 +729,13 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private static void onGameExit() {
         GameActivity activity = currentActivity.get();
         if (activity != null) {
+            // The engine has already saved and will exit this process normally.
+            if (activity.exitOnlyRequested) {
+                // Both activities share the launcher's task and affinity, across processes.
+                // Finish them synchronously before native exit terminates this thread.
+                activity.finishAffinity();
+                return;
+            }
             String next = activity.switchRequested ? activity.pendingSwitch : null;
             if (activity.launch != null) activity.launch.exiting(0, next);
             else Launch.openLauncher(activity, next != null ? next : activity.gameEdition(), next != null);
@@ -760,13 +768,14 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if (isFinishing() || isDestroyed() || gameSwitchDialog != null || switchRequested) return;
         releaseAll();
         java.util.List<String> installed = readyGames();
+        installed.remove(gameEdition());
         String[] titles = new String[installed.size()];
-        for (int i = 0; i < titles.length; ++i) titles[i] = Games.title(installed.get(i))
-                + (installed.get(i).equals(gameEdition()) ? text(T_CURRENT_GAME) : "");
+        for (int i = 0; i < titles.length; ++i) titles[i] = Games.title(installed.get(i));
         gameSwitchDialog = new android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
                 .setTitle(text(T_SWITCH_GAME))
                 .setItems(titles, (dialog, which) -> switchToGame(installed.get(which)))
                 .setNeutralButton(text(T_OPEN_LAUNCHER), (dialog, which) -> switchToGame(null))
+                .setPositiveButton(russianWords() ? "Выход" : "Exit", (dialog, which) -> exitGame())
                 .setNegativeButton(text(T_CANCEL), null)
                 .create();
         gameSwitchDialog.setOnDismissListener(dialog -> {
@@ -775,6 +784,14 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             touch.requestFocus();
         });
         gameSwitchDialog.show();
+    }
+
+    private void exitGame() {
+        if (switchRequested) return;
+        exitOnlyRequested = true;
+        pendingSwitch = null;
+        switchRequested = true;
+        nativeRequestGameSwitch();
     }
 
     /** edition: another edition to start, or null for the launcher itself. */

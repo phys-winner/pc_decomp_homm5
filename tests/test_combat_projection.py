@@ -70,6 +70,7 @@ static void void_lift_trap(uint32_t p,const char *s){(void)p;fprintf(stderr,"%s"
 static int void_verbose;
 static void fixture_log(const char *format,...) {(void)format;}
 #define VLOG(...) fixture_log(__VA_ARGS__)
+#define void_log fixture_log
 static uint64_t void_monotonic_ns(void) {return 0;}
 #include "camera_impl.h"
 static void capture(float w,float h,float fov,float rod,float centre,int patched,float matrix[16]){

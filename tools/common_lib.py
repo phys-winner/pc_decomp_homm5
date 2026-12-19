@@ -48,7 +48,7 @@ PREFIX = "h5x_"
 # void_lift_trap from the *_funcs.h headers). Unused names cost nothing; a missing one stops
 # the library link check.
 RUNTIME_IMPORTS = (
-    "g_eax", "g_ecx", "g_edx", "g_esp", "g_ebx", "g_esi", "g_edi", "g_ebp", "g_mm",
+    "vorbis_mdct_route", "g_eax", "g_ecx", "g_edx", "g_esp", "g_ebx", "g_esi", "g_edi", "g_ebp", "g_mm",
     "g_st_win", "g_st_i64_win", "g_fp_sp", "g_fp_top", "g_fpu_cw",
     "g_flag_k", "g_flag_a", "g_flag_b", "g_flag_cf", "void_fpu_cmp",
     "g_seg_cs", "g_seg_ds", "g_seg_es", "g_seg_fs", "g_seg_gs", "g_seg_ss",
@@ -367,6 +367,7 @@ def imports_header(overrides, yields):
              "#ifndef H5_COMMON_IMPORTS_H", "#define H5_COMMON_IMPORTS_H"]
     for name in RUNTIME_IMPORTS + tuple(overrides):
         lines.append(f"#define {name} {PREFIX}{name}")
+    lines.append("extern __attribute__((visibility(\"default\"))) void vorbis_mdct_route(void);")
     for module in yields:
         lines.append(f"extern const uint32_t {yield_symbol(module)};   /* RECOMP_YIELD_EVERY of {module} */")
     lines.append("#endif")

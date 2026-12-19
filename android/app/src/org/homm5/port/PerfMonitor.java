@@ -250,10 +250,9 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
         float hz = display.getRefreshRate();
         if (Math.abs(hz - displayHz) < .05f) return;
         float old = displayHz;
-        displayHz = hz;
+        resetVsync(hz);
         if (diag) line("event", String.format(Locale.ROOT, "kind=display from=%.1f to=%.1f mode=%d", old, hz,
             display.getMode() != null ? display.getMode().getModeId() : -1));
-        if (!mismatch) send(hz);
         if (diag) displayLine("change");
     }
 
@@ -263,14 +262,23 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
         nativeDisplayRate(hz);
     }
 
+    /* A measured override belongs to one display, vote and uninterrupted sampling window. */
+    private void resetVsync(float hz) {
+        lastVsync = statsStart = 0;
+        intervalCount = agreements = disagreements = 0;
+        if (mismatch && diag) nativeState(STATE_MISMATCH, 0);
+        mismatch = false;
+        displayHz = hz;
+        send(hz);
+    }
+
     /** The surface's display (multi-display devices) and the mode/vote GameActivity requested. */
     void requested(Display display, int mode, float vote) {
-        if (display != null && display.getDisplayId() != displayId) {
-            displayId = display.getDisplayId();
-            displayHz = display.getRefreshRate();
-            if (!mismatch) send(displayHz);
-        }
         boolean changed = mode != requestedMode || vote != requestedVote;
+        if (display != null && (display.getDisplayId() != displayId || changed)) {
+            displayId = display.getDisplayId();
+            resetVsync(display.getRefreshRate());
+        }
         requestedMode = mode;
         requestedVote = vote;
         if (diag && (changed || !displayLineDone)) displayLine(displayLineDone ? "request" : "start");
@@ -321,11 +329,9 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
     void resume() {
         if (diag) { nativeState(STATE_LIFECYCLE, 2); line("event", "kind=resume"); }
         Display display = displays != null ? displays.getDisplay(displayId) : null;
-        if (display != null) { displayHz = display.getRefreshRate(); if (!mismatch) send(displayHz); }
         if (!choreographing) {
             choreographing = true;
-            lastVsync = statsStart = 0;
-            intervalCount = 0;
+            resetVsync(display != null ? display.getRefreshRate() : displayHz);
             Choreographer.getInstance().postFrameCallback(this);
         }
     }

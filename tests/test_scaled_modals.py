@@ -23,7 +23,7 @@ class ScaledModalsTest(unittest.TestCase):
                     "static int scale_centred_on_full(", "static float scale_anchor_shift(", "static int scale_rect(", "static int scale_is_root(",
                     "static float scale_size(", "static int scale_covers(", "static int scale_named(",
                     "static int scale_element(", "static void scale_place(", "static int scale_safe_screen(",
-                    "static int scale_safe_owner(", "static void scale_place_safe(", "static void scale_measure_layout(", "static void scale_anchor(", "static float scale_town_lanes(", "static int scale_fits(")
+                    "static int scale_safe_owner(", "static void scale_place_safe(", "static void scale_measure_layout(", "static void scale_anchor(", "static float scale_town_lanes(", "static void scale_battle_frame(", "static int scale_fits(")
                 column = text.index("static struct { uint32_t window, placement, root; float extra; } load_column[64];")
                 column_end = text.index("static struct {\n    uint32_t screen, root, type;", column)
                 code = (text[column:column_end] + "static uint32_t safe_root; static float safe_active[4]; static int safe_mode = 1;\n" + types +

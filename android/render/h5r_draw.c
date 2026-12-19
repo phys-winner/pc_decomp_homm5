@@ -251,12 +251,12 @@ void h5r_ui_promote(h5r_device *d)
         return;
     int fresh = !d->ui_img.backend || d->ui_img.width != (uint32_t)w || d->ui_img.height != (uint32_t)h;
     if (!ui_image(d, &d->ui_img, (uint32_t)w, (uint32_t)h, bb->d3dfmt, D3DUSAGE_RENDERTARGET)) return;
-    /* The player's world filter and sharpness (port_world_filter: 0 bilinear, 1 bicubic, 2 FSR1;
+    /* The player's world filter and sharpness (port_world_filter: 0 bilinear, 1 bicubic, 2 FSR1, 3 SGSR 1;
        port_sharpness 0 leaves RCAS out), as d3d_filter_blit of the old layer. */
     int mode = void_port_filter(0);
     float sharpness = void_port_sharpness();
     int filtered = 0;
-    if (mode >= 1 && mode <= 2 && d->be->filter) {
+    if (mode >= 1 && mode <= 3 && d->be->filter) {
         h5r_image *tmp = NULL;
         if (mode == 2 && sharpness > 0 && ui_image(d, &d->ui_tmp, (uint32_t)w, (uint32_t)h, bb->d3dfmt, D3DUSAGE_RENDERTARGET))
             tmp = &d->ui_tmp;
@@ -451,6 +451,7 @@ const d3d_vertex_element *h5r_input_element(h5r_device *d, const h5r_lib_shader 
         }
         decl->input_shader = vs;
         decl->input_valid = 1;
+        decl->decode_vulkan = -1;
     }
     uint8_t index = decl->input_element[loc];
     return index ? &decl->el[index - 1] : NULL;
@@ -458,11 +459,21 @@ const d3d_vertex_element *h5r_input_element(h5r_device *d, const h5r_lib_shader 
 
 uint64_t h5r_decode_modes(h5r_device *d, const h5r_lib_shader *vs, int vulkan, uint8_t modes[16])
 {
+    h5r_decl *decl = (h5r_decl *)d->st.decl;
+    if (decl && decl->input_valid && decl->input_shader == vs && decl->decode_vulkan == vulkan) {
+        memcpy(modes, decl->decode_modes, sizeof decl->decode_modes);
+        return decl->decode_key;
+    }
     uint64_t key = 0;
     for (uint32_t loc = 0; loc < 16; ++loc) {
         const d3d_vertex_element *e = h5r_input_element(d, vs, loc);
         modes[loc] = e ? h5r_decode_mode(e->type, vulkan) : 0;
         key |= (uint64_t)modes[loc] << (3 * loc);
+    }
+    if (decl) {
+        decl->decode_vulkan = vulkan;
+        memcpy(decl->decode_modes, modes, sizeof decl->decode_modes);
+        decl->decode_key = key;
     }
     return key;
 }
@@ -517,6 +528,29 @@ void h5r_port_block_part(const h5r_draw *draw, int part, h5r_port_block *p)
 }
 
 /* ------------------------------------------------------------- tracing */
+extern int void_shadow_fit_span(float span[2]);
+
+/* Device creation precedes the camera fit. At the first receiver draw of a
+ * newly allocated atlas both the negotiated sampler and projection exist. */
+static void log_shadow_atlas(h5r_device *d, const h5r_lib_shader *ps)
+{
+    unsigned stage = ps->shadow_pcf == 2 ? 0 : 1;
+    h5r_texture *t = (h5r_texture *)d->st.textures[stage];
+    if (!t || t->shadow_logged || !t->has_gpu || !t->img.render_target || t->format != 21 ||
+        t->img.width <= 1 || t->img.height <= 1) return;
+    t->shadow_logged = 1;
+    float span[2];
+    char texel[64] = "unavailable";
+    if (void_shadow_fit_span(span))
+        snprintf(texel, sizeof texel, "%.5gx%.5g", span[0] / t->img.width, span[1] / t->img.height);
+    uint32_t scratch[14];
+    const uint32_t *ss = h5r_stage_states(d, stage, scratch);
+    H5R_LOG("shadow atlas %ux%u RGBA8 alpha-compare=bilinear-PCF2x2 rgb-mag/min=%s/%s "
+            "D3D-mag/min/mip=%u/%u/%u levels=%u world-units/texel=%s ps=%s s%u",
+            t->img.width, t->img.height, ss[5] == 1 ? "nearest" : "linear", ss[6] == 1 ? "nearest" : "linear",
+            ss[5], ss[6], ss[7], t->img.levels, texel, ps->name, stage);
+}
+
 /* debug.homm5.trace=N (a new N each time): the draws of the next frame. */
 static uint32_t trace_seen_frame = 0xFFFFFFFFu;
 static char trace_last[92];
@@ -575,7 +609,7 @@ static void flush_streams(h5r_device *d, const h5r_draw *draw)
     if (!decl) return;
     uint32_t first, count;
     if (draw->indexed) {
-        first = (uint32_t)((int32_t)draw->min_index + draw->base_vertex);
+        first = (uint32_t)((int64_t)draw->min_index + draw->base_vertex);
         count = draw->num_vertices;
         h5r_buffer *ib = (h5r_buffer *)d->st.indices;
         if (ib && !draw->up_indices && ib->dirty_lo < ib->dirty_hi) {
@@ -773,11 +807,19 @@ static int stream_dynamic(h5r_device *d, h5r_draw *draw)
     if (!decl || !draw->count || (!vb && !draw->up_vertices)) return 0;
     if (draw->up_vertices) vb = NULL;
     if (vb && vb->locks) { stream_reject("the vertex buffer is locked", vb, vb->locks); return 0; }
-    for (int i = 0; i < decl->count; ++i)
+    uint32_t stride = vb ? d->st.stream_stride[0] : draw->up_stride;
+    for (int i = 0; i < decl->count; ++i) {
         if (decl->el[i].stream != 0) { stream_reject("a second stream", vb, decl->el[i].stream); return 0; }
+        if (compact_pool) {
+            /* Gathering copies one stride per vertex. A declaration crossing that
+             * record boundary must continue to fetch from the resident buffer. */
+            static const uint8_t widths[] = {4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 8};
+            uint32_t type = decl->el[i].type;
+            if (type >= sizeof widths || decl->el[i].offset + (uint32_t)widths[type] > stride) return 0;
+        }
+    }
     uint32_t freq = d->st.stream_freq[0];
     if ((freq & 0xC0000000u) || (freq & 0x3FFFFFFFu) > 1u) { stream_reject("instancing", vb, freq); return 0; }
-    uint32_t stride = vb ? d->st.stream_stride[0] : draw->up_stride;
     uint32_t offset = vb ? d->st.stream_offset[0] : 0;
     if (!stride) return 0;
     if (!draw->indexed) {
@@ -815,6 +857,13 @@ static int stream_dynamic(h5r_device *d, h5r_draw *draw)
         return 0;
     }
     uint32_t span = hi - lo + 1u;
+    if (vb && vb->span_tracked) draw->pool_index_span = span;
+    if (compact_pool) {
+        /* Valid even if scratch/ring capacity later forces a resident draw.
+         * The sparse path replaces the submitted range after renumbering. */
+        draw->min_index = lo;
+        draw->num_vertices = span;
+    }
     int sparse = sparse_span(span, draw->count);
     if (sparse_only && !sparse) return 0;
     uint8_t *grown = (uint8_t *)grow(stream_indices, &stream_index_cap, draw->count * 4u);
@@ -932,6 +981,12 @@ void h5r_draw_primitive(h5r_device *d, uint32_t type, uint32_t start, uint32_t p
     int pool_indices = pool_first && vb->backend && !vb->locks && stream_pool_indices(d, &draw);
     int streamed = pool_indices ? 1 : stream_dynamic(d, &draw);
     if (!streamed && pooled && !pool_first) pool_indices = streamed = stream_pool_indices(d, &draw);
+    if (draw.pool_index_span) {
+        ++d->pool_range_draws;
+        d->pool_compact_draws += streamed == 2;
+        d->pool_input_vertices += draw.pool_index_span;
+        d->pool_output_vertices += streamed == 2 ? draw.num_vertices : draw.pool_index_span;
+    }
     if (streamed) {
         ++d->frame_streamed;
         d->upload_bytes += draw.up_vertex_bytes + draw.up_index_bytes;
@@ -952,6 +1007,7 @@ void h5r_draw_primitive(h5r_device *d, uint32_t type, uint32_t start, uint32_t p
         h5r_pool_check(d, &check);
     }
     if (h5r_trace_frame) trace_draw(d, &draw);
+    if (draw.ps && draw.ps->shadow_pcf) log_shadow_atlas(d, draw.ps);
     d->be->draw(d, &draw);
     h5r_xt_drawn(d);
     h5r_xt_draw_done(d);

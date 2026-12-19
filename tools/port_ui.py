@@ -38,9 +38,10 @@ OPTIONS = (
     ("port_ui_scale", "port_ui_scale", "port_render_scale",
      "Масштаб интерфейса",
        "Размер текста, кнопок и панелей. 100% — исходный размер. Большие окна автоматически "
-       "уменьшаются до размера экрана. Катсцены, ролики и загрузочные экраны используют исходный масштаб; после них "
-       "настройка восстанавливается.",
-     "50%", "200%", (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0), 2),
+       "уменьшаются до размера экрана. Значение — запрошенный масштаб. В катсценах текст увеличивается "
+       "до 150% или до выбранного масштаба, если он выше. Длинные реплики уменьшаются, чтобы поместиться в окне. "
+       "Загрузочный экран подбирает масштаб по размеру текста и иллюстрации.",
+     "50%", "200%", (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0), 6),
     ("port_cutout_margin", "port_cutout_margin", "port_ui_scale",
      "Отступ от выреза",
      "Отступ интерфейса от края экрана с вырезом камеры. «Экраны описаний» — только экран героя и обмена, "
@@ -124,8 +125,8 @@ OPTIONS = (
      "Выкл.", "Вкл.", (0.0, 1.0), 1),
     ("port_world_filter", "port_world_filter", "port_render_scale",
      "Фильтр игры",
-     "OpenGL ES: фильтр трёхмерной картинки при уменьшенном масштабе рендера. FSR 1 использует EASU и RCAS.",
-     "Билинейный", "FSR 1", (0.0, 1.0, 2.0), 2),
+     "Фильтр трёхмерной картинки при уменьшенном масштабе рендера. SGSR 1 масштабирует изображение и повышает резкость за один проход.",
+     "Билинейный", "SGSR 1", (0.0, 1.0, 2.0, 3.0), 2),
     ("port_ui_filter", "port_ui_filter", "port_ui_scale",
      "Фильтр интерфейса",
      "OpenGL ES: фильтрация текстур интерфейса — чёткие пиксели, билинейная, бикубическая или FSR 1. Работает независимо от фильтра игры.",
@@ -261,6 +262,11 @@ def option_xml(option, indent="\t\t\t\t\t\t\t", kind="scroller"):
 
 
 def patch_uiconsts(data, edition="toe"):
+    # Very High gets twice the linear shadow resolution of High. The engine reads the
+    # five quality settings by index. Preserve the rest of the original resource byte for byte.
+    atlas = (rb"(<GlobalVarName>gfx_depth_tex_resolution</GlobalVarName>\s*<Values>"
+             rb"(?:\s*<Item>\d+</Item>){4}\s*<Item>)1024(</Item>\s*</Values>)")
+    data = re.sub(atlas, rb"\g<1>2048\2", data, count=1)
     edition_options = options(edition)
     for option in edition_options:
         if f"<ID>{option[0]}</ID>".encode() in data:
@@ -343,7 +349,7 @@ def texts(edition="toe"):
             elif kind(identifier, edition) == "check":
                 label = "Вкл." if value else "Выкл."
             elif identifier == "port_world_filter":
-                label = ("Билинейный", "Бикубический", "FSR 1 (EASU + RCAS)")[index]
+                label = ("Билинейный", "Бикубический", "FSR 1 (EASU + RCAS)", "SGSR 1")[index]
             elif identifier == "port_ui_filter":
                 label = ("Чёткие пиксели", "Билинейный", "Бикубический", "FSR 1 (EASU)")[index]
             elif identifier == "port_cutout_margin":
@@ -635,6 +641,10 @@ def gamepad_button(game_dir, edition="toe"):
     original, _ = source_resource(game_dir, quit_path, edition)
     button = ET.fromstring(original)
     button.find("Placement/Position/First/y").text = "252"
+    # The existing Android chooser queues the engine's original save-and-exit
+    # path after selection; cancelling leaves the game running.
+    button.find("ButtonStates/Item/CommandsOnEnterState/Commands/Item").set(
+        "href", "/UI/PortSwitchGame.(UISDirectRunReaction).xdb#xpointer(/UISDirectRunReaction)")
     members[quit_path] = ET.tostring(button, encoding="utf-8", xml_declaration=True)
     return members
 
@@ -648,6 +658,27 @@ def inactive_chat_background(game_dir, edition="toe"):
         raise ValueError("The native chat activator's idle background is missing")
     background.set("href", "")
     return {name: ET.tostring(window, encoding="utf-8", xml_declaration=True)}
+
+
+def save_load_highlights(game_dir, edition="toe"):
+    """Give the save-list buttons the same hover foreground as Game Options Accept."""
+    members = {}
+    for relative in ("Delete", "LoadSpecific/Load", "SaveSpecific/Save"):
+        name = f"UI/SaveLoad/{relative}.(WindowMSButtonShared).xdb"
+        window = ET.fromstring(source_resource(game_dir, name, edition)[0])
+        for state in window.findall("VisualStates/Item"):
+            normal = state.find("Normal/Background")
+            hover = state.find("MouseOver/Background")
+            foreground = state.find("MouseOver/Foreground")
+            if normal is None or hover is None or state.find("Pushed/Background") is None:
+                raise ValueError(edition + ": missing save/load button background: " + name)
+            if foreground is None:
+                raise ValueError(edition + ": incomplete save/load hover: " + name)
+            if hover.get("href") == normal.get("href") and not foreground.get("href"):
+                foreground.set("href", "/UI/Common/DlgButtons/Button_122_34_Highlight."
+                                       "(BackgroundSimpleTexture).xdb#xpointer(/BackgroundSimpleTexture)")
+        members[name] = ET.tostring(window, encoding="utf-8", xml_declaration=True)
+    return members
 
 
 def recruitment_input(game_dir, edition="toe"):
@@ -685,12 +716,11 @@ def cutscene_horplus(game_dir, edition="toe"):
             placement.find(name + "/First/x").text = str(value)
             placement.find(name + "/Second").text = "true"
 
-    def bottom(window, height):
+    def bottom(window, gap):
         placement = window.find("Placement")
         placement.find("VerAllign/First").text = "EPA_HIGH_END"
         placement.find("VerAllign/Second").text = "true"
-        y = placement.find("Position/First/y")
-        y.text = str(int(y.text) + height - 768)
+        placement.find("Position/First/y").text = str(-gap)
         placement.find("Position/Second").text = "true"
 
     for screen, shared in (("DialogueScreen", "DialogueScreen"),
@@ -722,7 +752,12 @@ def cutscene_horplus(game_dir, edition="toe"):
         window = resource(name)
         horizontal(window)
         if panel == "DialoguePanel":
-            bottom(window, height)
+            bottom(window, 0)
+            # Only rows 110..255 of the 256-high DDS are fully opaque. Stretch
+            # the paper along with its window to leave room for both fixed rows.
+            window.find("Name").text = "PortDialoguePanel"
+            window.find("Placement/Size/First/y").text = "352"
+            window.find("Placement/Size/Second").text = "true"
         put(name, window)
         name = f"UI/DialogueScreen/{panel}.(WindowSimpleShared).xdb"
         window = resource(name)
@@ -740,17 +775,24 @@ def cutscene_horplus(game_dir, edition="toe"):
     window.find("Placement/HorAllign/First").text = "EPA_HIGH_END"
     window.find("Placement/HorAllign/Second").text = "true"
     window.find("Placement/Position/First/x").text = "-36"
-    bottom(window, 49)
+    bottom(window, 16)
     put(name, window)
-    for label, height in (("HeroName", 31), ("HeroText", 84)):
+    # On a 768-high canvas the solid paper starts at ceil(416 + 352*110/256)
+    # = 568. The name occupies [574, 622), the dialogue [626, 752).
+    for label, row_height, bottom_gap in (("HeroName", 48, 146), ("HeroText", 126, 16)):
         name = f"UI/DialogueScreen/{label}.(WindowTextView).xdb"
         window = resource(name)
         horizontal(window, 51, 188)
-        bottom(window, height)
+        bottom(window, bottom_gap)
+        window.find("Placement/Size/First/y").text = str(row_height)
+        window.find("Placement/Size/Second").text = "true"
+        # Native SetText otherwise collapses the high-end-anchored row to the
+        # stock font height before the draw pass builds the larger glyphs.
+        window.find("ResizeOnTextSet").text = "false"
         put(name, window)
     name = "UI/DialogueScreen/HeroFace.(WindowSimple).xdb"
     window = resource(name)
-    bottom(window, 128)
+    bottom(window, 14)
     put(name, window)
     name = "UI/CutsceneScreen/SubtitlesArea.(WindowStaticText).xdb"
     window = resource(name)
@@ -1129,6 +1171,7 @@ def build_port_ui_override(root=ROOT, game_dir=None, edition="toe"):
     members.update(inactive_chat_background(game_dir, edition))
     members.update(scenario_selection(game_dir, edition))
     members.update(recruitment_input(game_dir, edition))
+    members.update(save_load_highlights(game_dir, edition))
     entry_dates = {}
     members.update(daily_income(game_dir, edition, members, entry_dates))
     # Earlier transforms (including legacy widescreen migration) must not shadow

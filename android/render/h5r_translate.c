@@ -146,42 +146,68 @@ static char *fix_pixel_precision(const char *src)
     return out;
 }
 
-/* The verified terrain shadow receiver (research/shadow-precision.md): depth
- * in the alpha of an RGBA8 atlas, compared once and selected with CND, so the
- * bilinear sample of the depths made a hard staircase. Four texel centres are
- * compared with the same reference, bias and formula, and the coverage is
- * interpolated (one textureGather of the alpha channel). Same text as
- * d3d9_shader.c:fix_color_shadow. */
+/* The colour atlas holds height in alpha. Match the actual height, bias and
+ * colour selection in the game's receivers. PS 1.4 terrain swizzles t2.w into
+ * r2.z, then reuses r2 for colour. The DiffuseTex/Shadow/fBias family passes
+ * height through v1.w and its PS 1.4 variant swaps the two sampler registers.
+ * The CMP variants choose the first colour at equality (0.5 - score >= 0). */
 static char *fix_color_shadow(const char *src, int *applied)
 {
-    const char *compare = "\tps_r0.xyz = ((ps_r0.w > 0.5) ? ps_r0.xyz : ps_r1.xyz);";
-    if (!strstr(src, "uniform sampler2D ps_s1;") ||
-        !strstr(src, "ps_r0.w = clamp((ps_t1.w + -ps_t2.z) * 4.0, 0.0, 1.0);") ||
-        !strstr(src, "ps_r0.w = ps_c4.w + ps_r0.w;") || !strstr(src, compare)) return xstrdup(src);
+    static const struct {
+        int sampler;
+        const char *height, *bias, *context, *select, *filtered;
+    } receivers[] = {
+        { 1, "ps_r0.w = clamp((ps_t1.w + -ps_t2.z) * 4.0, 0.0, 1.0);", "ps_r0.w = ps_c4.w + ps_r0.w;",
+          "ps_t1 = texture2D(ps_s1, ps_t1.xy);",
+          "((ps_r0.w > 0.5) ? ps_r0.xyz : ps_r1.xyz)",
+          "mix(ps_r1.xyz, ps_r0.xyz, vpShadowCoverage(ps_s1, io_5_1.xy, ps_t2.z, ps_c4.w))" },
+        { 1, "ps_r5.w = clamp((ps_r1.w + -ps_r2.z) * 4.0, 0.0, 1.0);", "ps_r5.w = ps_c4.w + ps_r5.w;",
+          "ps_r0.xyz = mix(ps_r5.xyz, ps_r2.xyz, ps_r2.www);",  /* this variant consumes r5 */
+          "((ps_r5.w > 0.5) ? ps_r5.xyz : ps_r2.xyz)",
+          "mix(ps_r2.xyz, ps_r5.xyz, vpShadowCoverage(ps_s1, ps_t1.xy, ps_t2.w, ps_c4.w))" },
+        { 1, "ps_r5.w = clamp((ps_r1.w + -ps_r2.z) * 4.0, 0.0, 1.0);", "ps_r5.w = ps_c6.w + ps_r5.w;",
+          "ps_r2.xyz = vec4(ps_t2.xyw, 0.0).xyz;",
+          "((ps_r5.w > 0.5) ? ps_r2.xyz : ps_r5.xyz)",
+          "mix(ps_r5.xyz, ps_r2.xyz, vpShadowCoverage(ps_s1, ps_t1.xy, ps_t2.w, ps_c6.w))" },
+        { 1, "ps_r1.w = clamp((ps_t1.w + -ps_v1.w) * 4.0, 0.0, 1.0);", "ps_r1.w = ps_r1.w + ps_c4.w;",
+          "ps_r0.w = (ps_t1.w * ps_c1.w) + ps_c0.w;",
+          "((ps_r0.w > 0.5) ? ps_t1.xyz : ps_r1.xyz)",
+          "mix(ps_r1.xyz, ps_t1.xyz, vpShadowCoverage(ps_s1, io_5_1.xy, ps_v1.w, ps_c4.w))" },
+        { 0, "ps_r0.w = clamp((ps_r0.w + -ps_v1.w) * 4.0, 0.0, 1.0);", "ps_r0.w = ps_r0.w + ps_c4.w;",
+          "ps_r0 = texture2D(ps_s0, ps_t1.xy);",
+          "((ps_r0.w >= 0.0) ? ps_r3.xyz : ps_r2.xyz)",
+          "mix(ps_r3.xyz, ps_r2.xyz, vpShadowCoverage(ps_s0, ps_t1.xy, ps_v1.w, ps_c4.w))" },
+        { 1, "ps_r1.w = ps_r1.w + -ps_v1.w;", "ps_r1.w = ps_r1.w + ps_c4.w;",
+          "const vec4 ps_c0 = vec4(4.0, 0.5, 0.0, 0.0);",
+          "((ps_r1.w >= 0.0) ? ps_r0.xyz : ps_r1.xyz)",
+          "mix(ps_r0.xyz, ps_r1.xyz, vpShadowCoverage(ps_s1, ps_t1.xy, ps_v1.w, ps_c4.w))" },
+    };
     const char *helper =
-        "float vpShadowCoverage(vec2 uv, float reference, float bias) {\n"
-        " ivec2 extent = textureSize(ps_s1, 0);\n"
+        "float vpShadowCoverage(highp sampler2D atlas, vec2 uv, float reference, float bias) {\n"
+        " ivec2 extent = textureSize(atlas, 0);\n"
         /* Disabled shadows use a constant 1x1 texture. The unused transform may contain NaNs;
          * fract(uv) would turn even four identical comparison results into a black NaN polygon. */
         " if (all(equal(extent, ivec2(1)))) {\n"
-        "  float depth = texelFetch(ps_s1, ivec2(0), 0).a;\n"
+        "  float depth = texelFetch(atlas, ivec2(0), 0).a;\n"
         "  return bias + clamp((depth - reference) * 4.0, 0.0, 1.0) > 0.5 ? 1.0 : 0.0;\n }\n"
-        " vec2 size = vec2(textureSize(ps_s1, 0)), p = uv * size - 0.5;\n"
+        " vec2 p = uv * vec2(extent) - 0.5;\n"
         " vec2 f = fract(p);\n"
-        " vec4 depths = textureGather(ps_s1, uv, 3).wzxy;\n"
+        " vec4 depths = textureGather(atlas, uv, 3).wzxy;\n"
         " vec4 lit = vec4(greaterThan(vec4(bias) + clamp((depths - reference) * 4.0, 0.0, 1.0), vec4(0.5)));\n"
         " return mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y);\n}\n";
-    char *with_helper = insert_before(src, "void main()", helper);
-    const char *at = strstr(with_helper, compare);
-    const char *filtered = "\tps_r0.xyz = mix(ps_r1.xyz, ps_r0.xyz, vpShadowCoverage(io_5_1.xy, ps_t2.z, ps_c4.w));";
-    size_t head = (size_t)(at - with_helper);
-    char *out = (char *)malloc(strlen(with_helper) + strlen(filtered) + 1);
-    memcpy(out, with_helper, head);
-    strcpy(out + head, filtered);
-    strcpy(out + head + strlen(filtered), at + strlen(compare));
-    free(with_helper);
-    *applied = 1;
-    return out;
+
+    for (size_t i = 0; i < sizeof receivers / sizeof receivers[0]; ++i) {
+        int sampler = receivers[i].sampler;
+        if (!strstr(src, sampler ? "uniform sampler2D ps_s1;" : "uniform sampler2D ps_s0;") ||
+            !strstr(src, receivers[i].height) || !strstr(src, receivers[i].bias) ||
+            !strstr(src, receivers[i].context) || !strstr(src, receivers[i].select)) continue;
+        char *with_helper = insert_before(src, "void main()", helper);
+        char *out = replace_all(with_helper, receivers[i].select, receivers[i].filtered);
+        free(with_helper);
+        *applied = sampler ? 1 : 2;
+        return out;
+    }
+    return xstrdup(src);
 }
 
 /* vs_1_x writes the address register with mov as a float-to-int assignment

@@ -72,7 +72,7 @@ public class PortSettingsCheck {
     public static void main(String[] args) {
         PortSettingsCheck check=new PortSettingsCheck();
         /* First start: nothing saved, the defaults seed the game's variables. */
-        check.startSeeds();assert nativeUi==1&&nativeRender==1&&nativeCamera==1;
+        check.startSeeds();assert nativeUi==2&&nativeRender==1&&nativeCamera==1;
         /* No live Activity: the native notification is dropped. */
         onPortSetting(0,1.5f);assert check.preferences.applies==0;
         currentActivity=new WeakReference<>(check);
@@ -261,7 +261,8 @@ int main(void) {
     void_port_set_refresh_rates(invalid,4);
     assert(!strcmp(port_text_defaults[0], "20;30;60"));
     void_port_set_refresh_rates(modes, 7);
-    for (int i = 0; i < 3; ++i) assert(port_defaults[i] == 1.0f);
+    assert(port_defaults[0] == 2.0f);
+    for (int i = 1; i < 3; ++i) assert(port_defaults[i] == 1.0f);
     assert(port_defaults[3] == 60.0f && void_port_fps_limit() == 60.0f);
     /* Java's saved values seed the defaults; invalid seeds are ignored. */
     void_port_set_default(0, 1.25f); void_port_set_default(1, 0.6f); void_port_set_default(2, 2.0f);
@@ -290,7 +291,7 @@ int main(void) {
     MEMF(port_storage+4*PORT_CONSOLE)=1;assert(void_port_console_enabled());
     MEMF(port_storage+4*PORT_CONSOLE)=NAN;assert(!void_port_console_enabled());
     MEMF(port_storage+4*PORT_WORLD_FILTER)=100;MEMF(port_storage+4*PORT_UI_FILTER)=100;
-    assert(void_port_filter(0)==2&&void_port_filter(1)==3);
+    assert(void_port_filter(0)==3&&void_port_filter(1)==3);
     MEMF(port_storage+4*PORT_SHARPNESS)=-1;assert(void_port_sharpness()==0);
     MEMF(port_storage+4*PORT_SHARPNESS)=NAN;assert(void_port_sharpness()==.25f);
     assert(void_port_combat_fit());
@@ -374,10 +375,12 @@ int main(void) {
     {   /* ToE: the interface scale list (port_ui_scale_item, an index) beside its value. */
         const registration *list = &registered[3 + PORT_COUNT];
         assert(!strcmp(list->name, "port_ui_scale_item") && list->level == 2 && list->copier == 0x00499630u);
-        assert(list->value == -1.0f && !strcmp(list->text, "-1") && list->storage == port_ui_item_storage);
+        assert(list->value == 3.0f && !strcmp(list->text, "3") && list->storage == port_ui_item_storage);
         /* A slider profile's value shows its nearest item and is kept as saved. */
         int set_calls = engine_sets, blocks_now = live_blocks;
         uint32_t esp = g_esp, ebx = g_ebx;
+        /* First sync must preserve an old profile's raw scale over the seeded index. */
+        port_ui_list_synced = 0; MEMF(port_ui_item_storage) = 6;
         MEMF(port_storage) = 1.25f; void_port_settings_pump();
         assert(MEMF(port_ui_item_storage) == 3.0f && MEMF(port_storage) == 1.25f && ui_applied == 1.25f);
         /* Through the engine's setter (menus and the profile read its value), registers and heap kept. */
@@ -426,10 +429,20 @@ int main(void) {
 class PortSettingsTest(unittest.TestCase):
     def test_numeric_comboboxes_only_bind_item_indices(self):
         # Native OPTION_COMBO_BOX stores the index; only scrollers use Items/Value.
-        game = __import__("json").loads((ROOT / "port.json").read_text(encoding="utf8"))["game_directory"]
-        original, _ = port_ui.source_resource(game, port_ui.UICONSTS)
+        from editions import game_directory
         for edition in ("toe", "vanilla", "hof"):
+            original, _ = port_ui.source_resource(game_directory(edition), port_ui.UICONSTS, edition)
             tree = ET.fromstring(port_ui.patch_uiconsts(original, edition))
+            world = tree.find(".//Options/Item[ID='port_world_filter']")
+            self.assertEqual([item.text for item in world.findall("Items/Item/Value")], ["0", "1", "2", "3"])
+            self.assertEqual(world.findtext("DefaultValue1"), "2")
+            label = world.findall("Items/Item/NameFileRef")[3].get("href")
+            self.assertEqual(port_ui.texts(edition)["UI/" + label].decode("utf16"), "SGSR 1")
+            def shadow_sizes(xml):
+                row = xml.find(".//Item[GlobalVarName='gfx_depth_tex_resolution']")
+                return [int(item.text) for item in row.findall("Values/Item")]
+            self.assertEqual(shadow_sizes(ET.fromstring(original)), [512, 512, 512, 1024, 1024])
+            self.assertEqual(shadow_sizes(tree), [512, 512, 512, 1024, 2048])
             for option in tree.findall(".//Options/Item"):
                 if (option.findtext("ID", "").startswith("port_") and
                         option.findtext("Type") == "OPTION_COMBO_BOX" and
@@ -463,13 +476,13 @@ class PortSettingsTest(unittest.TestCase):
                          ("OPTION_SCROLLER", "OPTION_COMBO_BOX", "OPTION_COMBO_BOX"))
         # The interface scale is a list bound to its item index, in every edition.
         scale = categories[2].find(".//Options/Item[ID='port_ui_scale']")
-        self.assertEqual((scale.findtext("GlobalVar1"), scale.findtext("DefaultValue1")), ("port_ui_scale_item", "2"))
+        self.assertEqual((scale.findtext("GlobalVar1"), scale.findtext("DefaultValue1")), ("port_ui_scale_item", "6"))
         self.assertEqual([port_ui.texts()[f"UI/Consts/GameOptions/Port_port_ui_scale/Item{i:02d}.txt"].decode("utf16")
                           for i in range(7)], ["50%", "75%", "100%", "125%", "150%", "175%", "200%"])
         for edition in ("vanilla", "hof"):
             legacy = ET.fromstring(port_ui.patch_uiconsts(original, edition)).find(".//Options/Item[ID='port_ui_scale']")
             self.assertEqual((legacy.findtext("Type"), legacy.findtext("GlobalVar1"), legacy.findtext("DefaultValue1")),
-                             ("OPTION_COMBO_BOX", "port_ui_scale_item", "2"))
+                             ("OPTION_COMBO_BOX", "port_ui_scale_item", "6"))
         # The cutout margin is a list of three, bound to its item index, default "description screens".
         cutout = categories[2].find(".//Options/Item[ID='port_cutout_margin']")
         self.assertEqual((cutout.findtext("Type"), cutout.findtext("GlobalVar1"), cutout.findtext("DefaultValue1"),
@@ -711,7 +724,7 @@ public class GameActivity {
         rows, counts = [], []
         for name in names:
             values = options[name][7]
-            self.assertEqual(values[options[name][8]], 60.0 if name == "port_fps_limit" else 0.0 if name.startswith("port_cursor_") or name == "port_touch_cursor" else 1.0)
+            self.assertEqual(values[options[name][8]], 60.0 if name == "port_fps_limit" else 2.0 if name == "port_ui_scale" else 0.0 if name.startswith("port_cursor_") or name == "port_touch_cursor" else 1.0)
             rows.append("{" + ",".join(f"{value!r}f" for value in values) + "}")
             counts.append(str(len(values)))
         harness = NATIVE_HARNESS.replace("/* OPTION_VALUES */", ",".join(rows)).replace("/* OPTION_COUNTS */", ",".join(counts))

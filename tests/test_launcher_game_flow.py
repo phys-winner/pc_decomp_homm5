@@ -43,11 +43,12 @@ class android {
  static class R {static class style {static final int Theme_Material_Dialog_Alert=16974374;}}
  static class app {static class AlertDialog {
  interface Click {void run(AlertDialog d,int which);}interface Dismiss {void run(AlertDialog d);}
- String[] titles;Click item,neutral;Dismiss dismissed;boolean visible;int theme;
+ String[] titles;Click item,neutral,positive;Dismiss dismissed;boolean visible;int theme;
  static class Builder {
   AlertDialog d=new AlertDialog();Builder(Object c,int theme){d.theme=theme;}Builder setTitle(String t){return this;}
   Builder setItems(String[] t,Click c){d.titles=t;d.item=c;return this;}
   Builder setNeutralButton(String t,Click c){d.neutral=c;return this;}
+  Builder setPositiveButton(String t,Click c){d.positive=c;return this;}
   Builder setNegativeButton(String t,Click c){return this;}AlertDialog create(){return d;}
  }
  void setOnDismissListener(Dismiss d){dismissed=d;}void show(){visible=true;}
@@ -58,8 +59,8 @@ public class GameActivity {
  private static String language;
  private static volatile WeakReference<GameActivity> currentActivity=new WeakReference<>(null);
  private android.app.AlertDialog gameSwitchDialog;
- private volatile boolean switchRequested;private volatile String pendingSwitch;
- private Launch launch=new Launch();private boolean nativeReady=true,finished;
+ private volatile boolean switchRequested,exitOnlyRequested;private volatile String pendingSwitch;
+ private Launch launch=new Launch();private boolean nativeReady=true,finished,launcherUnderneath=true;
  private String edition="toe";private String gameEdition(){return edition;}
  private static final int T_CURRENT_GAME=1,T_SWITCH_GAME=2,T_OPEN_LAUNCHER=3,T_CANCEL=4,ESC=1;
  private static String text(int n){return Integer.toString(n);}
@@ -68,6 +69,7 @@ public class GameActivity {
  private static File baseDir(){return new File("HeroesV");}
  private boolean isFinishing(){return false;}private boolean isDestroyed(){return false;}
  private void releaseAll(){releases++;}private void hideSystemUi(){}private void finish(){finished=true;}
+ private void finishAffinity(){finished=true;launcherUnderneath=false;}
  private void pulseKey(int code){assert code==ESC;escapes++;}
  private void finishLaunchDimming(String reason){}
  private static class Touch {void requestFocus(){}}private Touch touch=new Touch();
@@ -76,17 +78,17 @@ public class GameActivity {
  static GameActivity fresh(String id){GameActivity a=new GameActivity();a.edition=id;currentActivity=new WeakReference<>(a);return a;}
  public static void main(String[] args)throws Exception{
   Launch.ready.addAll(Arrays.asList("toe","hof","vanilla"));Assets.available.addAll(Launch.ready);
-  GameActivity a=fresh("toe");onSwitchGame();assert a.gameSwitchDialog.titles.length==3&&a.releases==1;
+  GameActivity a=fresh("toe");onSwitchGame();assert a.gameSwitchDialog.titles.length==2&&a.releases==1;
   assert a.gameSwitchDialog.theme==android.R.style.Theme_Material_Dialog_Alert : "a coherent dark dialog";
-  assert a.gameSwitchDialog.titles[0].endsWith(text(T_CURRENT_GAME)) : "the running edition is marked";
-  a.gameSwitchDialog.dismiss();assert requests==0&&!a.switchRequested&&Launch.opened.isEmpty() : "cancel changes nothing";
-  onSwitchGame();a.gameSwitchDialog.select(0);assert requests==0&&!a.switchRequested : "the current edition is no switch";
-  onSwitchGame();Assets.available.remove("hof");a.gameSwitchDialog.select(1);assert requests==0 : "its engine left the build meanwhile";
+  assert a.gameSwitchDialog.titles[0].equals(Games.title("hof")) : "only other editions are offered";
+  a.gameSwitchDialog.dismiss();assert a.launcherUnderneath&&!a.finished;assert requests==0&&!a.switchRequested&&Launch.opened.isEmpty() : "cancel changes nothing";
+  a.switchToGame("toe");assert requests==0&&!a.switchRequested : "the current edition is no switch";
+  onSwitchGame();Assets.available.remove("hof");a.gameSwitchDialog.select(0);assert requests==0 : "its engine left the build meanwhile";
   Assets.available.add("hof");
   Launch.ready.remove("hof");assert a.readyGames().equals(Arrays.asList("toe","vanilla")) : "only editions with their files";
   Launch.ready.add(1,"hof");
   Launch.readyFails=true;assert a.readyGames().isEmpty();Launch.readyFails=false;
-  onSwitchGame();a.gameSwitchDialog.select(1);
+  onSwitchGame();a.gameSwitchDialog.select(0);
   assert requests==1&&a.switchRequested&&"hof".equals(a.pendingSwitch)&&Launch.opened.isEmpty() : "the engine saves and exits first";
   int posts=a.uiPosts;onSwitchGame();assert a.gameSwitchDialog==null : "no second dialog while the switch runs";
   onGameExit();assert a.uiPosts==posts+1 : "the exit callback itself is synchronous";
@@ -103,6 +105,18 @@ public class GameActivity {
   language=null;assert russianWords()&&cheatText("English","Russian").equals("Russian");
   language="en";assert !russianWords()&&cheatText("English","Russian").equals("English");
   language="ru";assert russianWords();
+  Launch.ready.clear();Launch.ready.add("toe");a=fresh("toe");onSwitchGame();
+  assert a.gameSwitchDialog.titles.length==0 : "a single installed edition still offers Launcher, Exit and Cancel";
+  a.gameSwitchDialog.dismiss();Launch.ready.addAll(Arrays.asList("hof","vanilla"));
+  for(String id:Games.IDS) {
+   Launch.opened.clear();a=fresh(id);int before=requests;onSwitchGame();
+   a.gameSwitchDialog.positive.run(a.gameSwitchDialog,0);a.gameSwitchDialog.dismiss();
+   assert requests==before+1&&a.switchRequested&&a.exitOnlyRequested;
+   a.exitGame();assert requests==before+1 : "exit queues only once";
+   int pendingPosts=a.uiPosts;
+   onGameExit();assert Launch.opened.isEmpty()&&a.launch.calls.isEmpty();
+   assert a.finished&&!a.launcherUnderneath&&a.uiPosts==pendingPosts : "plain Exit finishes the shared stack before native exit";
+  }
   System.out.println("PASS game flow: switch list from the launcher's ready editions and this build, cancel/current/no-runtime, deferred switch through Launch.exiting, launcher item, back, refusal, hint language");
  }
 }
@@ -118,7 +132,7 @@ class LauncherGameFlowTest(unittest.TestCase):
         methods = "\n".join(function(self.activity, signature) for signature in (
             "    private static void onGameExit()", "    private static void onSwitchGame()",
             "    private java.util.List<String> readyGames()", "    private void showGameSwitch()",
-            "    private void switchToGame(String edition)", "    private void back()", "    private void toLauncher()",
+            "    private void switchToGame(String edition)", "    private void exitGame()", "    private void back()", "    private void toLauncher()",
             "    private void refuse(String reason)", "    static boolean russianWords()", "    private static String cheatText("))
         out = ROOT / "build/tests/launcher-game-flow"
         (out / "src/org/homm5/port/launcher").mkdir(parents=True, exist_ok=True)

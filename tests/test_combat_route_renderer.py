@@ -156,6 +156,116 @@ class CombatRouteRendererTest(unittest.TestCase):
         compile_probe("combat_route_renderer", HARNESS, {"route_helpers.h": helpers,
                       "touch.h": (ROOT / "android/host/touch.h").read_text(encoding="utf-8")})
 
+    def test_native_fade_uses_present_time_and_reverses(self):
+        render = ROOT / "android/render"
+        source = (render / "h5r_route.c").read_text()
+        body = source[source.index("typedef struct"):source.index("void h5r_gamma_table(")]
+        header = (render / "h5r_internal.h").read_text()
+        types = header[header.index("typedef struct h5r_route_block {"):header.index("/* The game thread's overlay packet")]
+        compile_probe("native_route_fade", r"""
+#include <assert.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include "touch.h"
+#include "block.h"
+static uint64_t test_clock;
+static uint64_t void_perf_now_ns(void) { return test_clock; }
+static int void_verbose = 1, logs;
+static char last_log[256];
+static void void_log(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    vsnprintf(last_log, sizeof last_log, format, args);
+    va_end(args);
+    ++logs;
+}
+#include "route.h"
+
+static void check(float opacity) {
+    h5r_route_block blocks[2];
+    unsigned n = h5r_route_blocks(500, 300, blocks, 2);
+    if (!opacity) { assert(!n); return; }
+    assert(n == 2);
+    for (unsigned i = 0; i < n; ++i) assert(fabsf(blocks[i].target[2] - opacity) < .00001f);
+    h5r_route_drawn();
+}
+int main(void) {
+    float p[38] = {1, 2, 1, 0};
+    p[4] = p[9] = p[14] = p[19] = 1;
+    p[23] = .5f;
+    test_clock = 1000000000; h5r_combat_route(p, 38); check(0);
+    test_clock += 50000000; check(.15625f);
+    p[7] = .1f; h5r_combat_route(p, 38);
+    test_clock += 50000000; check(.5f);
+    test_clock += 100000000; check(1);
+    assert(logs == 1 && !strcmp(last_log, "[route] fade in alphas=0.16,0.50,1.00 ms=200 draws=3 end=full"));
+    h5r_combat_route(NULL, 0); check(1);
+    test_clock += 100000000; check(.5f);
+    h5r_combat_route(NULL, 0); check(.5f);
+    h5r_combat_route(p, 38); check(.5f);
+    assert(logs == 2 && strstr(last_log, "fade out alphas=1.00,0.50,0.50 ms=100 draws=3 end=reversed"));
+    test_clock += 50000000; check(.84375f);
+    h5r_combat_route(NULL, 0);
+    test_clock += 150000000; check(0);
+    assert(logs == 4 && strstr(last_log, "fade out alphas=none ms=150 draws=0 end=hidden"));
+    test_clock += 5000000000ull; check(0);
+    h5r_combat_route(p, 38); check(0);
+    test_clock += 200000000; check(1);
+    p[23] = -.5f; h5r_combat_route(p, 38);
+    test_clock += 50000000;
+    h5r_route_block both[4];
+    assert(h5r_route_blocks(500, 300, both, 4) == 4);
+    assert(both[0].target[2] == .84375f && both[3].target[2] == .15625f);
+    h5r_route_drawn();
+    p[23] = .5f; h5r_combat_route(p, 38);  /* reverse to the fading path */
+    assert(strstr(last_log, "fade out alphas=0.84 ms=50 draws=1 end=reversed"));
+    assert(h5r_route_blocks(500, 300, both, 4) == 4);
+    assert(both[0].target[2] == .15625f && both[3].target[2] == .84375f);
+    h5r_route_drawn();
+    test_clock += 50000000; check(1);
+    p[1] = NAN; h5r_combat_route(p, 38); check(0);
+
+    float full[COMBAT_ROUTE_FLOATS] = {2, COMBAT_ROUTE_MAX_POINTS, 4, COMBAT_ROUTE_MAX_TARGETS};
+    full[4] = full[9] = full[14] = full[19] = 1;
+    for (unsigned i = 0; i < COMBAT_ROUTE_MAX_POINTS; ++i) full[20 + 3*i] = (float)i / 256;
+    unsigned origin = 20 + 3 * (COMBAT_ROUTE_MAX_POINTS + 16);
+    for (unsigned i = 1; i <= COMBAT_ROUTE_MAX_TARGETS; ++i) full[origin + 3*i] = .7f;
+    h5r_combat_route(full, COMBAT_ROUTE_FLOATS);
+    test_clock += 200000000;
+    full[21] = -.1f; h5r_combat_route(full, COMBAT_ROUTE_FLOATS);
+    test_clock += 100000000;
+    static h5r_route_block batches[H5R_ROUTE_BLOCKS];
+    assert(h5r_route_blocks(500, 300, batches, H5R_ROUTE_BLOCKS) == 42);
+    assert(batches[0].target[2] == .5f && batches[41].target[2] == .5f);
+    h5r_route_drawn();
+    full[1] = NAN; h5r_combat_route(full, COMBAT_ROUTE_FLOATS);
+
+    p[1] = 2; h5r_combat_route(p, 38);
+    test_clock += 50000000;
+    h5r_route_block prepared[2];
+    assert(h5r_route_blocks(500, 300, prepared, 2) == 2);  /* backend could not submit */
+    test_clock += 450000000; check(1);
+    assert(strstr(last_log, "fade in alphas=1.00 ms=500 draws=1 end=full"));
+    h5r_combat_route(NULL, 0);
+    for (unsigned i = 0; i < 19; ++i) {
+        test_clock += 10000000;
+        assert(h5r_route_blocks(500, 300, prepared, 2) == 2);
+        h5r_route_drawn();
+    }
+    test_clock += 10000000; check(0);
+    assert(strstr(last_log, ",...,0.01 ms=200 draws=19 end=hidden"));
+    int saved_logs = logs;
+    void_verbose = 0; h5r_combat_route(p, 38);
+    test_clock += 500000000; check(1);
+    h5r_combat_route(NULL, 0); test_clock += 500000000; check(0);
+    assert(logs == saved_logs);
+    return 0;
+}
+""", {"route.h": body, "block.h": types})
+        self.assertIn("color.a *= target.z;", (render / "shaders/route.frag").read_text())
+
     def test_present_snapshot_and_teardown_wiring(self):
         source = (ROOT / "android/host/d3d9_gl.c").read_text(encoding="utf-8")
         present = function(source, "void d3d_gl_present(")

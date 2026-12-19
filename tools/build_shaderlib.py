@@ -73,13 +73,13 @@ MOJO_DEFINES = [
     "SUPPORT_PROFILE_HLSL=0", "SUPPORT_PROFILE_ARB1=0", "SUPPORT_PROFILE_ARB1_NV=0", "SUPPORT_PROFILE_METAL=0",
     "SUPPORT_PROFILE_SPIRV=0", "SUPPORT_PROFILE_GLSPIRV=0", "SUPPORT_PROFILE_GLSL120=0", "_CRT_SECURE_NO_WARNINGS",
 ]
-FORMAT = 4   # bump when the layout of the library file changes (h5r_shaderlib.c checks it)
+FORMAT = 5   # bump when the layout of the library file changes (h5r_shaderlib.c checks it)
 MAGIC = b"H5SHLIB\0"
 # Records of the library file, little-endian and packed; h5r_shaderlib.c reads the same fields.
 SHADER_RECORD = "<QIIBBBBBIIIB16s16sHHIBBBHHHHHHHB8s8HI"
 BUILTIN_RECORD = "<IIII"
 BUILTINS = ("ff_vert", "ff_frag", "present_vert", "present_frag", "route_vert", "route_frag",
-            "filter_vert", "filter_cubic", "filter_easu", "filter_rcas", "filter_copy", "depth_copy", "depth_copy_ms")
+            "filter_vert", "filter_cubic", "filter_easu", "filter_rcas", "filter_copy", "depth_copy", "depth_copy_ms", "filter_sgsr")
 
 
 def sha256(data):
@@ -247,6 +247,7 @@ def host_environment():
 # interface over a smaller scene: the same GLSL strings, taken from its headers, with a preamble for
 # OpenGL ES (uniforms) or Vulkan (a binding and push constants).
 FILTER_HEADERS = (ROOT / "android/host/fsr1.h", ROOT / "android/host/d3d9_filter.h")
+SGSR_SHADER = ROOT / "reference/sgsr/sgsr1.frag"
 
 
 def c_string(text, name):
@@ -285,6 +286,7 @@ def filter_sources():
               "#define FSR_RCAS_BASE ivec2 vpBase=ivec2(gl_FragCoord.xy);\n"
               "#define L(x,y) texelFetch(image,clamp(vpBase+ivec2(x,y),ivec2(0),textureSize(image,0)-1),0)\n")
     return {
+        "filter_sgsr.frag": ("frag", common + SGSR_SHADER.read_text(encoding="utf-8")),
         "filter.vert": ("vert", vertex),
         "filter_cubic.frag": ("frag", common + cubic + "void main(){color=vpCubicSample(image,gl_FragCoord.xy/target);}\n"),
         "filter_easu.frag": ("frag", common + c_string(fsr, "fsr1_easu_glsl") +
@@ -439,7 +441,7 @@ def main():
 
     port_sources = sorted(SHADERS.glob("*.vert")) + sorted(SHADERS.glob("*.frag"))
     digest = hashlib.sha256(f"format {FORMAT}\0{exe_sha}\0".encode())
-    for path in port_sources + [SPEC_H, Path(__file__)] + tool_sources() + [RENDER / "h5r_translate.h"] + \
+    for path in port_sources + [SPEC_H, SGSR_SHADER, Path(__file__)] + tool_sources() + [RENDER / "h5r_translate.h"] + \
             list(FILTER_HEADERS) + ([VARIANTS] if VARIANTS.is_file() else []):
         digest.update(path.name.encode() + b"\0" + path.read_bytes())
     out = OUT_DIR / LIBRARY

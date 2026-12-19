@@ -9,12 +9,14 @@ does not grant rights to original game code or data.
 | Component | Version or revision | License | Source and license file |
 | --- | --- | --- | --- |
 | pcrecomp | `904ac3129d0c9d05efbeec19a1dce6abbe7f5d26` | MIT | [Upstream](https://github.com/sp00nznet/pcrecomp), [LICENSE](reference/pcrecomp/LICENSE) |
+| Snapdragon Game Super Resolution 1 | `d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e`, adapted mobile RGBA shader, copyright (c) 2025, Qualcomm Innovation Center, Inc. All rights reserved. | BSD-3-Clause | [Upstream](https://github.com/SnapdragonGameStudios/snapdragon-gsr), [LICENSE](reference/sgsr/LICENSE) |
 | MojoShader | `cf2661bcb55d9a8732e86f79922592d7efdf5383` with marked local extensions | Zlib | [Upstream](https://github.com/icculus/mojoshader), [LICENSE.txt](reference/mojoshader/LICENSE.txt) |
 | dlmalloc | 2.8.6, relicensed 2023 | MIT-0 | [Upstream](https://gee.cs.oswego.edu/pub/misc/malloc.c), notice in [malloc.c](reference/dlmalloc/malloc.c) |
 | astcenc | 5.7.0 library subset | Apache-2.0 | [Upstream](https://github.com/ARM-software/astc-encoder), [LICENSE.txt](reference/astcenc/LICENSE.txt) |
 | etcpak | `3d716e1550023dc5ff8b602636af8b76584e0b66` subset | BSD-3-Clause | [Upstream](https://github.com/wolfpld/etcpak), [LICENSE.txt](reference/etcpak/LICENSE.txt) |
 | bcdec | 0.96, bundled with etcpak | MIT OR Unlicense; MIT used here | [Upstream](https://github.com/iOrange/bcdec), both licenses in [bcdec.h](reference/etcpak/bcdec.h) |
 | zlib | 1.3.1 deflate/trees/adler32/crc32/zutil compiled into the Android engines (save compression); inflate/CRC subset for desktop tests | Zlib | [Upstream](https://github.com/madler/zlib), [LICENSE](reference/zlib/LICENSE) |
+| libvorbis | 1.0.1 inverse MDCT subset | BSD-3-Clause | [Upstream](https://github.com/xiph/vorbis/tree/v1.0.1), [COPYING](reference/vorbis/COPYING) |
 | XZ Embedded | `ae63ae3a36ed01724674e8f3d750dc47bf125410` decoder subset | 0BSD | [Upstream](https://github.com/tukaani-project/xz-embedded), [COPYING](reference/xz-embedded/COPYING) |
 
 ## Binary runtime of the DXVK renderer

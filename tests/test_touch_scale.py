@@ -135,12 +135,13 @@ static void fixture_log(const char *format,...){
     }
 }
 #define VLOG(...) fixture_log(__VA_ARGS__)
+#define void_log fixture_log
 static int mapped=1, writable=1, dispatch=1, has_screen=1;
-static unsigned native_combat_frames;
+static unsigned native_combat_frames, native_combat_checks;
 static float last_combat_height,last_combat_hud,last_combat_top,last_combat_bottom;
 static void void_touch_adventure_frame(uint32_t s,float h,float t,float b) {(void)s;(void)h;(void)t;(void)b;}
 static void void_touch_combat_frame(uint32_t s,float w,float h,float hud,float t,float b) {
-    if(!s)return;
+    if(!s){++native_combat_checks;return;}
     assert(s==0x22000&&w>0&&h>=384&&hud>=0&&hud<=h&&t>=0&&b>=t&&b<=h);
     last_combat_height=h;
     last_combat_hud=hud;last_combat_top=t;last_combat_bottom=b;
@@ -223,6 +224,7 @@ static void_fn void_dispatch_find(uint32_t a) {
            a==0xA4E570||a==0xB95AC0||a==0xABE980||a==0x487990||a==0xA504B0||a==0x488220||a==0xA50560);return dispatch?dummy:NULL;
 }
 static void void_input_screen_size(int *w,int *h) {*w=backbuffer_w;*h=backbuffer_h;}
+static int void_touch_active_mode(void) { return 0; }
 static void void_touch_engine_event(const void_touch_event *e) {
     assert(!locked&&e->kind==TOUCH_ABORT&&e->scale==1);
     assert(MEMF(0xF74BE0)==old_w&&MEMF(0xF74BE4)==old_h);
@@ -563,6 +565,15 @@ int main(void) {
     frames_before=native_combat_frames;
     void_touch_set_scale(2);pump();
     assert(native_combat_frames>frames_before&&last_combat_height<768);
+    for(int ui=1;ui<=2;++ui){
+        void_touch_set_scale((float)ui);pump();
+        unsigned open_checks=native_combat_checks;
+        frames_before=native_combat_frames;
+        MEM32(root+0x1F4)=elements[4];pump();
+        assert(native_combat_checks>open_checks && native_combat_frames==frames_before);
+        MEM32(root+0x1F4)=0;pump();
+        assert(native_combat_frames>frames_before);
+    }
     /* Only visible stack labels may steer the once-per-side deployment correction. */
     uint32_t label=MEM32(elements[0]+0x140);
     memcpy(GPTR(0x79000),"StackInfo",9);MEM32(label+0x58)=0x79000;MEM32(label+0x5C)=0x79009;
@@ -663,7 +674,9 @@ int main(void) {
     MEMF(modal_spec+0x88)=MEMF(modal_spec+0x8C)=0;
     assert(scale_modal_widget(0x24000)==modal&&scale_placement(modal)==modal_spec);
     assert(scale_hook_draw(modal)==modal_interface);
+    unsigned checks_before_modal=native_combat_checks;
     pump();float modal_height=MEMF(0xF74BE4);
+    assert(native_combat_checks>checks_before_modal); /* Same-root modal must retain/revalidate the background lens. */
     if(modal_height<700||modal_height>=768)fprintf(stderr,"modal canvas %.4f, backdrop %.4f\n",modal_height,map_height);
     assert(modal_height>=700&&modal_height<768);
     near(MEMF(elements[2]+0x68),row_y);
