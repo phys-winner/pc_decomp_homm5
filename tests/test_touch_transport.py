@@ -4,8 +4,16 @@ from test_static_tls import ROOT, compile_probe
 from test_d3d_lifecycle import function
 from test_fmod_yield import HARNESS as REGISTER_HARNESS, production_fixture
 
+original_compile_probe = compile_probe
+def compile_probe(name, harness, headers, extra_flags=(), **kwargs):
+    return original_compile_probe(name, harness, headers,
+        extra_flags=(*extra_flags, "/experimental:c11atomics"), **kwargs)
+
 HARNESS = r'''
 #include <math.h>
+#include <stdatomic.h>
+_Atomic int void_input_live_pending;
+void void_input_live_frame(void) {}
 typedef SRWLOCK pthread_mutex_t;
 #define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
 static void pthread_mutex_lock(pthread_mutex_t *m) { AcquireSRWLockExclusive(m); }
@@ -85,6 +93,8 @@ void void_touch_menu_pump(void) {
     assert(current_thread==7); assert_callback_context(); pumped('m');
     void_regs_load(&poison); void_touch_pump();
 }
+static void void_session_loading(int entering) { (void)entering; }
+static void void_session_scene_poll(void) {}
 static void void_touch_scale_pump_spy(void) {
     assert(current_thread==7); assert_callback_context(); ++scale_pumps; pumped('s');
     void_regs_load(&poison); void_touch_pump();
@@ -107,6 +117,7 @@ static void void_touch_text_pump_spy(void) {
 static pthread_mutex_t window_lock=PTHREAD_MUTEX_INITIALIZER;
 static int native_w=2944,native_h=1840;
 static void *window=&native_w;
+static uint32_t measured_serial = 1, window_serial; static int display_width, display_height;   /* not measured: the window is asked */
 static int ANativeWindow_getWidth(void *p) {
     assert(p==window && !TryAcquireSRWLockExclusive(&window_lock)); return native_w;
 }

@@ -40,22 +40,26 @@ static void void_lift_trap(uint32_t va,const char *why){(void)va;assert(why);lon
 static uint32_t void_galloc(uint32_t size) {
     assert(size<=128);
     for(unsigned i=0;i<1024;++i)if(!guest_used[i]){
-        guest_used[i]=1;++guest_alive;uint32_t p=0x1000+128*i;memset(GPTR(p),0,128);return p;
+        guest_used[i]=1;++guest_alive;uint32_t p=0x11000+128*i;memset(GPTR(p),0,128);return p;
     }
     assert(!"guest allocations leaked");return 0;
 }
 static void void_gfree(uint32_t p) {
-    if(!p)return;assert(p>=0x1000 && !((p-0x1000)%128));unsigned i=(p-0x1000)/128;
+    if(!p)return;assert(p>=0x11000 && !((p-0x11000)%128));unsigned i=(p-0x11000)/128;
     assert(i<1024 && guest_used[i]);guest_used[i]=0;--guest_alive;
 }
 static int void_vm_readable(uint32_t p,uint32_t size) {
-    if(p<0x1000 || (uint64_t)p+size>0x21000)return 0;
-    return guest_used[(p-0x1000)/128] && (p-0x1000)%128+size<=128;
+    if(p<0x11000 || (uint64_t)p+size>0x31000)return 0;
+    return guest_used[(p-0x11000)/128] && (p-0x11000)%128+size<=128;
 }
 static uint32_t void_com_vtable(void_com_class *cls){assert(cls);return 0xF000;}
 static int void_guid_equal(uint32_t p,const uint8_t guid[16]){return p && !memcmp(GPTR(p),guid,16);}
 static void void_guid_format(uint32_t p,char out[40]){(void)p;strcpy(out,"unknown");}
 static void void_log(const char *format,...){(void)format;}
+typedef int void_native_mode_cache;
+#define VOID_NATIVE_MODE_CACHE_INIT 0
+static int by_tables;   /* the marker com-direct-original */
+static int void_native_mode_get(int *cache,const char *file,const char *text){(void)cache;(void)text;assert(!strcmp(file,"com-direct-original"));return by_tables;}
 static void checked_free(void *p) {
     assert(p==active_buffer && buffer_alive==1);--buffer_alive;++buffer_frees;active_buffer=NULL;free(p);
 }
@@ -84,11 +88,21 @@ static dsbuf_t *create_buffer(int primary) {
     active_buffer->next=buffers;buffers=active_buffer;return active_buffer;
 }
 int main(void) {
+    {   /* other memory never looks like an object, with the addresses of some known */
+        dsbuf_t *b=create_buffer(0);assert(void_com_host(b->com.guest)==(void*)&b->com);
+        for(unsigned i=0;i<1000000;++i){uint64_t word=i*0xD1342543DE82EF95ull+77;memcpy(GPTR(0x10108),&word,8);assert(!com_direct_host(0x10100));}
+        memset(GPTR(0x10108),0,8);assert(!com_direct_host(0x10100));
+        assert(com_lowest<=(uint64_t)(uintptr_t)b && com_highest>=(uint64_t)(uintptr_t)b);
+        buffer_frees=0;assert(void_com_release(&b->com)==0 && buffer_frees==1);buffer_frees=0;
+    }
     for(unsigned i=0;i<4096;++i) {
+        by_tables=i>>11&1;
         dsbuf_t *b=create_buffer(0);uint32_t base=b->com.guest;
         uint32_t f3d=query(b,IID_IDirectSound3DBuffer),notify=query(b,IID_IDirectSoundNotify);
         assert(query(b,IID_IDirectSound3DBuffer)==f3d);
         assert(b->com.refs==4 && b->f3d.com.refs==1 && b->notify.com.refs==1);
+        assert(void_com_host(base)==(void*)&b->com && void_com_host(f3d)==(void*)&b->f3d.com && void_com_host(notify)==(void*)&b->notify.com);
+        uint32_t copy=void_galloc(16);memcpy(GPTR(copy),GPTR(base),16);released(copy);void_gfree(copy);   /* a copy is not the object */
         args[0]=f3d;assert(d3b_AddRef()==5);assert(d3b_Release()==4);assert(d3b_Release()==3);
         assert(void_com_release(&b->com)==2); /* owner interface released first */
         args[0]=notify;assert(ntf_Release()==1 && buffer_alive==1);
@@ -120,7 +134,8 @@ class DirectSoundLifecycleTest(unittest.TestCase):
         for name in ("static void facet_destroy(", "static uint32_t facet_wrap(",
                      "static void buffer_destroy(", "static uint32_t buffer_query("):
             buffers += function(sound, name)
-        com_helpers = "".join(function(com, name) for name in (
+        com_helpers = com[com.index("static int com_direct;"):com.index("uint32_t void_com_vtable(")]
+        com_helpers += "".join(function(com, name) for name in (
             "uint32_t void_com_wrap(", "void *void_com_host(",
             "uint32_t void_com_addref(", "uint32_t void_com_release("))
         facets = "".join(function(sound, f"COM_METHOD({prefix}, {name},")

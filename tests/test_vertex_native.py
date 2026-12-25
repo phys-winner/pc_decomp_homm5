@@ -3,7 +3,7 @@
 The oracles are the exact bodies tools/build_android.py compiles (override_source:
 x87 precision rounding and locals, packed SSE with x86 NaN rules, the masked call
 protocol). Oracle and native run on the same restored state; the fixture compares
-all GPRs, flags, the backward-branch counter, x87 window and compare state, MMX,
+all GPRs, flags, the backward-branch counter, live x87 values/shadows/depth and compare state, MMX,
 SSE, MXCSR, the trace ring, every callee/hand-over snapshot and the guest memory.
 """
 import hashlib
@@ -55,6 +55,8 @@ for edition, units in spec["units"].items():
     builder.configure_edition(edition)
     builder.PGO_USE = True
     builder.OUT = Path(spec["output"]) / edition
+    result[edition + ":defines"] = [flag for flag in builder.COMMON + builder.module_compile_flags("game-x86")
+                                   if flag.startswith("-DRECOMP_X87_")]
     for address, unit in units.items():
         prepared, _ = builder.override_source(generated_root(edition) / "game-x86" / unit, local_xmm=True)
         text = prepared.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
@@ -74,7 +76,7 @@ print(json.dumps(result))
 def production_bodies():
     cache = HERE / "production.json"
     spec = {"units": UNITS, "output": str(HERE / "prepared")}
-    key = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+    key = hashlib.sha256((json.dumps(spec, sort_keys=True) + EXTRACT).encode()).hexdigest()
     if cache.is_file():
         stored = json.loads(cache.read_text(encoding="utf-8"))
         if stored.get("key") == key and stored.get("generated") == generated_digest():
@@ -141,7 +143,8 @@ int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t 
 void (*recomp_yield_hook)(void);
 int logs,oracle_calls,yield_policy,callee_policy;
 const char *void_data_dir(void) {return ".";}
-void void_log(const char *format,...) {(void)format;++logs;}
+/* The router's lines alone: the kernels' own marker files log theirs, "[vertex-batch]" and "[hot2-curve]". */
+void void_log(const char *format,...) {logs+=!strncmp(format,"[vertex-native",14);}
 static uint64_t fake_now;
 uint64_t void_perf_now_ns(void) {return fake_now;}
 void void_fatal(const char *format,...) {fprintf(stderr,"FATAL %s\n",format);exit(3);}
@@ -171,12 +174,22 @@ static state capture(int with_memory) {
     if(with_memory){uint64_t h=fnv(memory,LOW_BYTES);memcpy(s.memory_digest,&h,8);}
     return s;
 }
+static state comparable(state s) {
+    /* Product x87 keeps live values/shadows and logical depth. Physical window
+     * position, inactive cells, tags, C1 and sticky exceptions are not outputs. */
+    double live[8]={0};int64_t integer[8]={0};
+    for(int i=0;i<s.fp_top&&i<8;i++){live[i]=s.fp[s.fp_sp+i];integer[i]=s.fp_integer[s.fp_sp+i];}
+    memset(s.fp,0,sizeof s.fp);memcpy(s.fp,live,sizeof live);
+    memset(s.fp_integer,0,sizeof s.fp_integer);memcpy(s.fp_integer,integer,sizeof integer);
+    s.fp_sp=0;s.fpu_tw=0;s.fpu_sw&=(uint16_t)~0x82FFu;
+    return s;
+}
 typedef struct event {unsigned kind;state cpu;} event;
 static event log_events[MAX_EVENTS];static unsigned events;static int benchmarking;
 static void record(unsigned kind) {
     if(benchmarking)return;
     if(events>=MAX_EVENTS){fprintf(stderr,"DIFFERENTIAL FAIL runaway events\n");exit(2);}
-    log_events[events].kind=kind;log_events[events++].cpu=capture(1);
+    log_events[events].kind=kind;log_events[events++].cpu=comparable(capture(1));
 }
 void recomp_protocol_violation(uint32_t site,uint32_t target,uint32_t regs){fprintf(stderr,"protocol violation %08x %08x %x\n",site,target,regs);abort();}
 void recomp_x87_violation(uint32_t va,int found,int expected){fprintf(stderr,"x87 violation %08x %d %d\n",va,found,expected);abort();}
@@ -375,7 +388,7 @@ static void setup_light(uint32_t seed,unsigned alias) {
     MEM32(DIFFUSE_VECTOR)=DIFFUSE;MEM32(DIFFUSE_VECTOR+4)=DIFFUSE+4u*(rnd()%70u);
     MEM32(SPECULAR_VECTOR)=SPECULAR;MEM32(SPECULAR_VECTOR+4)=SPECULAR+4u*(rnd()%70u);
     uint32_t diffuse_vector=DIFFUSE_VECTOR,specular_vector=SPECULAR_VECTOR,light_record=LIGHT;
-    switch(alias%8){
+    switch(alias%9){
     case 1:MEM32(DIFFUSE_VECTOR)=LIGHT_NORMALS+8;MEM32(DIFFUSE_VECTOR+4)=LIGHT_NORMALS+8;break; /* streams over normals */
     case 2:MEM32(SPECULAR_VECTOR)=DIFFUSE;MEM32(SPECULAR_VECTOR+4)=DIFFUSE;break;              /* both streams equal */
     case 3:MEM32(DIFFUSE_VECTOR)=LIGHT;MEM32(DIFFUSE_VECTOR+4)=LIGHT;break;                    /* over the light */
@@ -383,6 +396,8 @@ static void setup_light(uint32_t seed,unsigned alias) {
         MEM32(INDEX_VECTOR+4)=0x14000+2;break;
     case 5:MEM32(SPECULAR_VECTOR)=0x80000-0x38;MEM32(SPECULAR_VECTOR+4)=0x80000-0x38;            /* dead slots below ESP */
         MEM32(INDEX_VECTOR+4)=0x14000+4;break;
+    case 7:{uint32_t at=DIFFUSE+4u*(1u+rnd()%9u);if(rnd()&1)at=DIFFUSE-4u*(1u+rnd()%9u);          /* the streams a few vertices apart */
+        MEM32(SPECULAR_VECTOR)=at;MEM32(SPECULAR_VECTOR+4)=at;break;}
     case 6:light_record=0x80000-0x30;break;  /* the light record over the colour spills (below the arguments) */
     default:break;
     }
@@ -398,9 +413,9 @@ static uint8_t oracle_memory[SAVED_BYTES],actual_memory[SAVED_BYTES];
 static int compare(void (*setup)(uint32_t,unsigned),void (*original)(void),void (*native)(void),uint32_t seed,unsigned alias,const char *name) {
     setup(seed,alias);
     input_cpu=capture(0);save_regions(input_memory);
-    original();oracle_final=capture(0);oracle_events=events;memcpy(oracle_log,log_events,events*sizeof(event));
+    original();oracle_final=comparable(capture(0));oracle_events=events;memcpy(oracle_log,log_events,events*sizeof(event));
     save_regions(oracle_memory);
-    restore();events=0;native();state actual=capture(0);save_regions(actual_memory);
+    restore();events=0;native();state actual=comparable(capture(0));save_regions(actual_memory);
     int bad=memcmp(&oracle_final,&actual,sizeof actual)||oracle_events!=events||memcmp(oracle_log,log_events,events*sizeof(event))||
             memcmp(oracle_memory,actual_memory,sizeof actual_memory);
     if(bad){
@@ -410,6 +425,9 @@ static int compare(void (*setup)(uint32_t,unsigned),void (*original)(void),void 
         for(unsigned i=0;i<8;i++)if(memcmp(&oracle_final.xmm[i],&actual.xmm[i],16))fprintf(stderr,"xmm%u differs\n",i);
         if(oracle_final.backedges!=actual.backedges)fprintf(stderr,"backedges %u/%u\n",oracle_final.backedges,actual.backedges);
         if(oracle_final.fp_cmp!=actual.fp_cmp)fprintf(stderr,"fpcmp %d/%d\n",oracle_final.fp_cmp,actual.fp_cmp);
+        if(oracle_final.fp_top!=actual.fp_top)fprintf(stderr,"fpdepth %d/%d\n",oracle_final.fp_top,actual.fp_top);
+        for(unsigned i=0;i<8;i++)if(memcmp(&oracle_final.fp[i],&actual.fp[i],8)||oracle_final.fp_integer[i]!=actual.fp_integer[i])
+            fprintf(stderr,"st%u %a/%a shadow %016llx/%016llx\n",i,oracle_final.fp[i],actual.fp[i],(unsigned long long)oracle_final.fp_integer[i],(unsigned long long)actual.fp_integer[i]);
         if(oracle_final.trace_index!=actual.trace_index)fprintf(stderr,"trace %u/%u\n",oracle_final.trace_index,actual.trace_index);
         for(unsigned i=0;i<4;i++)if(oracle_final.flags[i]!=actual.flags[i])fprintf(stderr,"flags%u %08x/%08x\n",i,oracle_final.flags[i],actual.flags[i]);
         for(unsigned i=0;i<events&&i<oracle_events;i++)if(memcmp(&oracle_log[i],&log_events[i],sizeof(event))){fprintf(stderr,"first event %u kinds %u/%u\n",i,oracle_log[i].kind,log_events[i].kind);break;}
@@ -446,7 +464,7 @@ static void bench(void (*setup)(uint32_t,unsigned),void (*fn)(void),const char *
 int main(int argc,char **argv) {
     struct {void (*setup)(uint32_t,unsigned);void (*original)(void);void (*native)(void);const char *name;unsigned aliases;} kernels[]={
         {setup_point,POINT_ENTRY,void_vertex_point,"point",9},{setup_curve,CURVE_ENTRY,void_vertex_curve,"curve",10},
-        {setup_blend,BLEND_ENTRY,void_vertex_blend,"blend",8},{setup_light,LIGHT_ENTRY,void_vertex_light,"light",8}};
+        {setup_blend,BLEND_ENTRY,void_vertex_blend,"blend",8},{setup_light,LIGHT_ENTRY,void_vertex_light,"light",9}};
     if(argc>1&&!strcmp(argv[1],"bench")){
         unsigned rounds=argc>2?(unsigned)atoi(argv[2]):20;bench_n=argc>3?(unsigned)atoi(argv[3]):400;
         for(unsigned k=0;k<4;k++){bench(kernels[k].setup,kernels[k].original,kernels[k].name,0,rounds);bench(kernels[k].setup,kernels[k].native,kernels[k].name,1,rounds);}
@@ -536,10 +554,14 @@ class VertexNativeTest(unittest.TestCase):
             prefix = prefix.replace("#define RECOMP_X87_WINDOW", "#define RECOMP_X87_WINDOW\n#define RECOMP_TRACE", 1)
         native = adapt((source if source is not None else SOURCE.read_text(encoding="utf-8")), edition)
         header = (ROOT / "android/runtime/recomp_types.h").read_text()
+        model = "".join("#define " + flag[2:].replace("=", " ", 1) + "\n"
+                        for flag in self.bodies[edition + ":defines"])
         files = {"probe.c": prefix, "oracle.h": "\n".join(oracle), "names.h": names,
+                 "model.h": model,
+                 "instruction_math.h": (ROOT / "android/runtime/instruction_math.h").read_text(encoding="utf-8"),
                  "native.c": native, "native_mode.h": (ROOT / "android/host/native_mode.h").read_text(encoding="utf-8"),
                  "host.h": NATIVE_HOST.replace("#define RECOMP_X87_WINDOW", "#define RECOMP_X87_WINDOW\n#define RECOMP_TRACE" if trace else "#define RECOMP_X87_WINDOW"),
-                 "recomp_types.h": pc_header(header) if arch == "x64" else header}
+                 "recomp_types.h": '#include "model.h"\n' + (pc_header(header) if arch == "x64" else header)}
         for name, text in files.items():
             (out / name).write_text(text, encoding="utf-8")
         return out
@@ -562,7 +584,7 @@ class VertexNativeTest(unittest.TestCase):
 
     @staticmethod
     def stamp(out):
-        return hashlib.sha256(b"".join((out / n).read_bytes() for n in ("probe.c", "oracle.h", "names.h", "native.c", "native_mode.h", "host.h", "recomp_types.h"))).hexdigest()
+        return hashlib.sha256(b"".join((out / n).read_bytes() for n in ("probe.c", "oracle.h", "names.h", "native.c", "native_mode.h", "host.h", "recomp_types.h", "instruction_math.h", "model.h"))).hexdigest()
 
     def test_all_editions_full_state(self):
         for edition in ("toe", "vanilla", "hof"):
@@ -598,10 +620,10 @@ class VertexNativeTest(unittest.TestCase):
         self.assertIn("live switch: 1 1 0 0 0, logs 3", result.stdout)
         self.assertFalse((out / "native-vertex-live").exists())
 
-    def mutant(self, label, old, new):
+    def mutant(self, label, old, new, cases=300):
         source = SOURCE.read_text(encoding="utf-8")
         self.assertEqual(source.count(old), 1, old)
-        out = self.probe("toe", "mutant-" + label, source=source.replace(old, new), cases=300)
+        out = self.probe("toe", "mutant-" + label, source=source.replace(old, new), cases=cases)
         result = self.run_probe(out, check=False)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("DIFFERENTIAL FAIL", result.stderr)
@@ -628,10 +650,39 @@ class VertexNativeTest(unittest.TestCase):
     def test_reject_light_back_colour(self):
         self.mutant("back", "behind = facing < 0 ? (int16_t)~facing : (int16_t)-1;", "behind = facing < 0 ? (int16_t)~facing : 0;")
 
+    def test_batch_marker(self):
+        """vertex-batch-original = 1: the same results from the one-vertex loops."""
+        out = self.probe("toe", "toe-batch-original")
+        (out / "vertex-batch-original").write_text("1")
+        self.assertIn("PASS", self.run_probe(out).stdout)
+
+    def test_reject_batch_last_vertex(self):
+        self.mutant("batch-last", "if (b != a) break;", "break;")
+
+    def test_reject_batch_leading_vertices(self):
+        self.mutant("batch-first", "memcpy(&a, at + (size_t)i * step, 4); if (a) break;", "break;")
+
+    def test_reject_batch_bias(self):
+        self.mutant("batch-bias", "- bias[3]};", "- bias[2]};")
+
+    def test_reject_batch_light_overlap(self):
+        self.mutant("batch-overlap", "&& apart(diffuse, 4ull * n, specular, 4ull * n) &&", "&&", cases=6000)
+
+    def test_curve_pair_all_bytes(self):
+        """The doubled-high-half products of curve_pair are the words of the original, for every byte."""
+        for byte in range(256):
+            c = (byte * 257) >> 1
+            self.assertLess(c, 0x8000)
+            high = lambda a, b: min((2 * a * b) >> 16, 0x7FFF) & ~1
+            square = ((c * c) >> 16 << 1) & 0xFFFF
+            self.assertEqual(high(c, c), square)
+            self.assertLess(square, 0x8000)
+            self.assertEqual(high(square, c), ((square * c) >> 16 << 1) & 0xFFFF)
+
     def test_reject_point_unsaturated_contribution(self):
         # (The mm5 rounding dwords are always 0x1000 after the prologue: a lane swap is not observable.)
-        self.mutant("clamp", "packed |= (uint64_t)(uint16_t)(value > 32767 ? 32767 : value < -32768 ? -32768 : value) << (16 * k);",
-                    "packed |= (uint64_t)(uint16_t)value << (16 * k);")
+        self.mutant("clamp", "const uint64_t packed = mmx_packssdw(lo,hi);",
+                    "const uint64_t packed = (lo&0xFFFFu)|((lo>>16)&0xFFFF0000u)|((hi&0xFFFFu)<<32)|((hi&0xFFFF00000000ull)<<16);")
 
     def test_reject_light_saturated_facing(self):
         self.mutant("facing", "const int16_t facing = (int16_t)(uint16_t)(uint32_t)((int32_t)dot >> 15);",

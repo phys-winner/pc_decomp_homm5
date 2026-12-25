@@ -529,14 +529,11 @@ class GrannyFPUCacheTest(unittest.TestCase):
                               compiler_override=ndk/"toolchains/llvm/prebuilt/windows-x86_64/bin/clang-cl.exe")
         # Prove the differential oracle rejects a real changed arithmetic result,
         # rather than merely executing two bodies that never reach their stores.
-        # The cached body spills onto g_st, so the multiply text also remains in
-        # the original. Pin the spill that only the cached copy has, and zero
-        # g_st so the reload cannot put the old private-stack value back.
-        prefix=('g_fp_top = _h5_fp.top; __asm__ __volatile__("" ::: "memory"); '
-                '{ g_st_i64[0] = 0; /* invalidate FILD shadow */ ')
-        needle=prefix+"_st[0] *= (double)*(float*)ADDR(eax + 0xC);"
+        # Stack-only arithmetic now runs on the hybrid cache's private cells.
+        # Mutate that unique multiply while retaining its shadow invalidation.
+        needle="_h5_fp.st[0] *= (double)*(float*)ADDR(eax + 0xC);"
         self.assertEqual(fixture.count(needle),1)
-        mutant=fixture.replace(needle,prefix+"_st[0] = 0.0;",1)
+        mutant=fixture.replace(needle,"_h5_fp.st[0] = 0.0;",1)
         with self.assertRaisesRegex(AssertionError,"Granny mismatch"):
             compile_probe("granny_fpu_cache_mutant",mutant,{},extra_flags=("/O2","/fp:strict","-Wno-overriding-option", "/clang:-ffp-contract=off",
                           "/clang:-fno-strict-aliasing","/clang:-fwrapv","/clang:-Wno-unused-variable","/clang:-Wno-unused-label"),

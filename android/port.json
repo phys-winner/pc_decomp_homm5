@@ -244,27 +244,27 @@
         "cs": "Vlákno vykreslování OpenGL ES"
       },
       "hint": {
-        "en": "Auto: on for Adreno GPUs, off for Mali and others. Applies at the next game start.",
-        "ru": "Авто: включено для GPU Adreno, выключено для Mali и остальных. Применяется при следующем запуске игры.",
-        "de": "Automatisch: für Adreno-GPUs ein, für Mali und andere aus. Gilt ab dem nächsten Spielstart.",
-        "pl": "Auto: włączony dla GPU Adreno, wyłączony dla Mali i innych. Działa od następnego uruchomienia gry.",
-        "fr": "Auto : activé pour les GPU Adreno, désactivé pour Mali et les autres. S’applique au prochain démarrage du jeu.",
-        "it": "Auto: attivo per le GPU Adreno, disattivo per Mali e le altre. Si applica al prossimo avvio del gioco.",
-        "es": "Auto: activado para las GPU Adreno, desactivado para Mali y otras. Se aplica en el siguiente inicio del juego.",
-        "cs": "Automaticky: zapnuto pro GPU Adreno, vypnuto pro Mali a ostatní. Platí od příštího spuštění hry."
+        "en": "Auto: uses the pooled render worker on every GPU and in every edition. Applies at the next game start.",
+        "ru": "Авто: отдельный поток отрисовки на всех GPU и во всех изданиях. Применяется при следующем запуске игры.",
+        "de": "Automatisch: verwendet den Renderthread auf jeder GPU und in jeder Edition. Gilt ab dem nächsten Spielstart.",
+        "pl": "Auto: używa wątku renderowania na każdym GPU i w każdej edycji. Działa od następnego uruchomienia gry.",
+        "fr": "Auto : utilise le fil de rendu sur tous les GPU et dans toutes les éditions. S’applique au prochain démarrage du jeu.",
+        "it": "Auto: usa il thread di rendering su tutte le GPU e in tutte le edizioni. Si applica al prossimo avvio del gioco.",
+        "es": "Auto: usa el hilo de renderizado en todas las GPU y ediciones. Se aplica en el siguiente inicio del juego.",
+        "cs": "Automaticky: používá vykreslovací vlákno na všech GPU a ve všech edicích. Platí od příštího spuštění hry."
       },
       "choices": [
         {
           "value": "auto",
           "title": {
-            "en": "Auto (Adreno only)",
-            "ru": "Авто (только Adreno)",
-            "de": "Automatisch (nur Adreno)",
-            "pl": "Auto (tylko Adreno)",
-            "fr": "Auto (Adreno uniquement)",
-            "it": "Auto (solo Adreno)",
-            "es": "Auto (solo Adreno)",
-            "cs": "Automaticky (pouze Adreno)"
+            "en": "Auto (render worker)",
+            "ru": "Авто (поток отрисовки)",
+            "de": "Automatisch (Renderthread)",
+            "pl": "Auto (wątek renderowania)",
+            "fr": "Auto (fil de rendu)",
+            "it": "Auto (thread di rendering)",
+            "es": "Auto (hilo de renderizado)",
+            "cs": "Automaticky (vykreslovací vlákno)"
           }
         },
         {

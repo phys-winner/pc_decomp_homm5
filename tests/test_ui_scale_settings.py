@@ -148,7 +148,12 @@ static uint32_t void_galloc(uint32_t size) {
 static void void_gfree(uint32_t va) { assert(va >= 0x10000 && va < heap); --live_blocks; }
 static void void_log(const char *format, ...) { (void)format; }
 static void void_fatal(const char *format, ...) { fprintf(stderr, "%s\n", format); abort(); }
+#ifndef HOMM5_EDITION
+#define HOMM5_EDITION "toe"
+#endif
+static int void_dispatch_find(uint32_t va) { (void)va; return 0; }
 static int void_vm_readable(uint32_t va, uint32_t size) { return va >= 0x1000 && va + size <= sizeof memory; }
+static void void_session_variable(uint32_t name, uint32_t fallback, uint32_t level) { (void)name; (void)fallback; (void)level; }
 /* The engine allocator 0x008791F0 (cdecl size) for string storage, as its static initializers use it. */
 static int engine_allocations, profile_saves;
 static char last_set[64];   /* the variable the engine setter last changed */
@@ -167,10 +172,12 @@ static void void_touch_set_render_scale(float scale) { render_applied = scale; +
 static int cutout_applied = -1, cutout_sets;
 void void_touch_set_cutout_margin(int mode) { cutout_applied = mode; ++cutout_sets; }
 static int notifications, notified_which[64];
+static int preview_notifications;
 static float notified_value[64];
 void void_android_settings_changed(int which, float value) {
     assert(notifications < 64); notified_which[notifications] = which; notified_value[notifications++] = value;
 }
+void void_android_settings_preview(int which, float value) { (void)which; (void)value; ++preview_notifications; }
 /* The engine's variable registration (0x00C11400): ECX name {begin,end,cap},
  * EDX value copier, stack: return, storage, default, profile level; RET 0xC. */
 typedef struct { char name[64]; uint32_t storage, copier, level; float value; char text[64]; } registration;
@@ -291,7 +298,7 @@ int main(void) {
     MEMF(port_storage+4*PORT_CONSOLE)=1;assert(void_port_console_enabled());
     MEMF(port_storage+4*PORT_CONSOLE)=NAN;assert(!void_port_console_enabled());
     MEMF(port_storage+4*PORT_WORLD_FILTER)=100;MEMF(port_storage+4*PORT_UI_FILTER)=100;
-    assert(void_port_filter(0)==3&&void_port_filter(1)==3);
+    assert(void_port_filter(0)==3&&void_port_filter(1)==4);
     MEMF(port_storage+4*PORT_SHARPNESS)=-1;assert(void_port_sharpness()==0);
     MEMF(port_storage+4*PORT_SHARPNESS)=NAN;assert(void_port_sharpness()==.25f);
     assert(void_port_combat_fit());

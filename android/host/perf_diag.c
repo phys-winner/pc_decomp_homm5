@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 #include "host.h"
 #include "perf_diag.h"
+#include "session_log.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -90,6 +91,12 @@ const char *void_build_id(void)
 int void_diag_on, void_frame_monitor_on;
 static unsigned perf_options;
 static int hyperos_native, hyperos_any;
+static _Atomic int resolved_hyperos = -1;
+/* -1 before both native properties and Java have been resolved, 0 otherwise, 1 HyperOS. */
+int void_perf_hyperos_classification(void)
+{
+    return atomic_load_explicit(&resolved_hyperos, memory_order_acquire);
+}
 static char java_info[1024], inject_file[1024];
 unsigned void_perf_options(void) { return perf_options; }
 
@@ -194,12 +201,20 @@ static const char *file_value(const char *path, char *out, size_t cap)
 
 /* ------------------------------------------------------- state from Java */
 static _Atomic uint32_t st_vsync50, st_vsync95, st_batt_temp, st_mismatch_choreo;
-static _Atomic int st_plugged = -1, st_thermal = -1, st_power_save = -1;
+static _Atomic int st_plugged = -1, st_thermal = -1, st_power_save = -1, st_battery = -1;
 static _Atomic uint64_t lifecycle_ns[16];
 static _Atomic uint32_t lifecycle_head;
 static _Atomic int pause_end_request;
 
 static float fbits(uint32_t bits) { float f; memcpy(&f, &bits, sizeof f); return f; }
+
+/* For the player's session log (session_log.c). */
+void void_perf_device_state(void_device_state *out)
+{
+    uint32_t temperature = atomic_load(&st_batt_temp);
+    *out = (void_device_state){ temperature ? fbits(temperature) : -100.0f, atomic_load(&st_battery), atomic_load(&st_plugged),
+                                atomic_load(&st_thermal), atomic_load(&st_power_save) };
+}
 static uint32_t bitsf(float f) { uint32_t bits; memcpy(&bits, &f, sizeof bits); return bits; }
 
 static int near_lifecycle(uint64_t from, uint64_t to)
@@ -1281,6 +1296,7 @@ static void configure(unsigned options, const char *info, float display_hz, cons
     __system_property_get("ro.mi.os.version.code", code_text);
     hyperos_native = atoi(code_text) >= 1 || !strncmp(name, "OS", 2);
     hyperos_any = hyperos_native || (options & PERF_OPT_HYPEROS);
+    atomic_store_explicit(&resolved_hyperos, hyperos_any != 0, memory_order_release);
     void_diag_on = (hyperos_any || (options & PERF_OPT_DIAG)) && !(options & PERF_OPT_NO_DIAG);
     void_frame_monitor_on = void_diag_on;
     snprintf(perf_summary, sizeof perf_summary,
@@ -1333,7 +1349,7 @@ JNIEXPORT void JNICALL Java_org_homm5_port_PerfMonitor_nativeDisplayRate(JNIEnv 
 }
 
 enum { STATE_VSYNC50 = 1, STATE_VSYNC95, STATE_BATT_TEMP, STATE_PLUGGED, STATE_THERMAL, STATE_POWER_SAVE, STATE_LIFECYCLE,
-       STATE_MISMATCH, STATE_PAUSE };
+       STATE_MISMATCH, STATE_PAUSE, STATE_BATTERY };
 
 JNIEXPORT void JNICALL Java_org_homm5_port_PerfMonitor_nativeState(JNIEnv *env, jclass type, jint key, jfloat value)
 {
@@ -1345,6 +1361,7 @@ JNIEXPORT void JNICALL Java_org_homm5_port_PerfMonitor_nativeState(JNIEnv *env, 
     case STATE_PLUGGED: atomic_store(&st_plugged, (int)value); break;
     case STATE_THERMAL: atomic_store(&st_thermal, (int)value); break;
     case STATE_POWER_SAVE: atomic_store(&st_power_save, (int)value); break;
+    case STATE_BATTERY: atomic_store(&st_battery, (int)value); break;
     case STATE_MISMATCH: atomic_store(&st_mismatch_choreo, bitsf(value)); break;
     case STATE_PAUSE: atomic_store(&pause_end_request, 1); /* fall through: a lifecycle event too */
     case STATE_LIFECYCLE: {

@@ -45,6 +45,9 @@
 /* All three editions (2026-11-22, TECHDEBT T21): fmod.dll is byte-identical in them (libhomm5_common.so),
  * so its addresses hold for Heroes V 1.6 and Hammers of Fate 2.1 too. */
 #include <math.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 #include <stdatomic.h>
 #include <string.h>
 #include <unistd.h>
@@ -145,6 +148,7 @@ static float rs_in[2][RS_IN_FRAMES + RS_TAPS];
 static uint32_t rs_count;                  /* valid frames in rs_in */
 static double rs_pos, rs_step;             /* the next output frame's position in rs_in */
 static int rs_bypass;
+static int rs_scalar;                      /* the plain loop instead of the vector one (marker fmod-resampler-scalar) */
 
 static double bessel_i0(double x)
 {
@@ -187,6 +191,37 @@ static int16_t clip16(float v)
     return (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : (int)v);
 }
 
+/* One output frame: 32 taps between two phases of the table, for both channels. The vector form adds the
+ * same products in another order, so a sample may round to the neighbouring value (test_fmod_resampler.py). */
+static void rs_frame(const float *h0, const float *h1, const float *x0, const float *x1, float a, float *left, float *right)
+{
+#ifdef __aarch64__
+    if (!rs_scalar) {
+        float32x4_t l0 = vdupq_n_f32(0.0f), l1 = l0, r0 = l0, r1 = l0;
+        for (uint32_t k = 0; k < RS_TAPS; k += 8u) {
+            float32x4x2_t p = vld1q_f32_x2(h0 + k), q = vld1q_f32_x2(h1 + k), x = vld1q_f32_x2(x0 + k), y = vld1q_f32_x2(x1 + k);
+            float32x4_t c0 = vfmaq_n_f32(p.val[0], vsubq_f32(q.val[0], p.val[0]), a);
+            float32x4_t c1 = vfmaq_n_f32(p.val[1], vsubq_f32(q.val[1], p.val[1]), a);
+            l0 = vfmaq_f32(l0, c0, x.val[0]);
+            r0 = vfmaq_f32(r0, c0, y.val[0]);
+            l1 = vfmaq_f32(l1, c1, x.val[1]);
+            r1 = vfmaq_f32(r1, c1, y.val[1]);
+        }
+        *left = vaddvq_f32(vaddq_f32(l0, l1));
+        *right = vaddvq_f32(vaddq_f32(r0, r1));
+        return;
+    }
+#endif
+    float l = 0.0f, r = 0.0f;
+    for (uint32_t k = 0; k < RS_TAPS; ++k) {
+        float h = h0[k] + a * (h1[k] - h0[k]);
+        l += h * x0[k];
+        r += h * x1[k];
+    }
+    *left = l;
+    *right = r;
+}
+
 /* One block of interleaved int16 (stereo, or mono doubled) in, as many output
  * frames as it completes into out (at most `room`). */
 static uint32_t resample_block(const int16_t *pcm, uint32_t frames, uint32_t channels, int16_t *out, uint32_t room)
@@ -212,14 +247,8 @@ static uint32_t resample_block(const int16_t *pcm, uint32_t frames, uint32_t cha
         float position = (float)(rs_pos - (double)centre) * (float)RS_PHASES;
         uint32_t phase = (uint32_t)position;
         if (phase >= RS_PHASES) phase = RS_PHASES - 1u;
-        float a = position - (float)phase, l = 0.0f, r = 0.0f;
-        const float *h0 = rs_table[phase], *h1 = rs_table[phase + 1u];
-        const float *x0 = rs_in[0] + centre + 1u - RS_HALF, *x1 = rs_in[1] + centre + 1u - RS_HALF;
-        for (uint32_t k = 0; k < RS_TAPS; ++k) {
-            float h = h0[k] + a * (h1[k] - h0[k]);
-            l += h * x0[k];
-            r += h * x1[k];
-        }
+        float l, r;
+        rs_frame(rs_table[phase], rs_table[phase + 1u], rs_in[0] + centre + 1u - RS_HALF, rs_in[1] + centre + 1u - RS_HALF, position - (float)phase, &l, &r);
         out[2 * n] = clip16(l);
         out[2 * n + 1] = clip16(r);
         ++n;
@@ -624,6 +653,8 @@ static int wanted(int *low_latency, int *urgent)
         char path[1200];
         snprintf(path, sizeof path, "%s/audio-dsound", dir);
         if (!access(path, F_OK)) return 0;
+        snprintf(path, sizeof path, "%s/fmod-resampler-scalar", dir);
+        rs_scalar = !access(path, F_OK);
     }
     return 1;
 }

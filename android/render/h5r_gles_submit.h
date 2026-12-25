@@ -16,6 +16,7 @@ static _Atomic uint64_t h5q_head __attribute__((aligned(128)));
 static _Atomic uint64_t h5q_tail __attribute__((aligned(128)));
 static uint64_t h5q_written __attribute__((aligned(128)));
 static unsigned h5q_unpublished;
+static unsigned h5q_held;      /* producer only: commands published while the worker slept, without a wake */
 static _Atomic int h5q_sleeping __attribute__((aligned(128)));
 static _Atomic int h5q_waiting __attribute__((aligned(128)));
 static _Atomic int h5q_quit;
@@ -25,6 +26,24 @@ static cpu_set_t h5q_creator_mask; /* stable until h5q_stop joins the worker */
 static pthread_mutex_t h5q_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t h5q_to_worker = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t h5q_to_game = PTHREAD_COND_INITIALIZER;
+static pthread_once_t h5q_condition_once = PTHREAD_ONCE_INIT;
+static clockid_t h5q_idle_clock = CLOCK_REALTIME;
+static clockid_t h5q_game_clock = CLOCK_REALTIME;
+static int h5q_condition_ok = 1;
+static void h5q_init_condition(void)
+{
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr)) return;
+    if (!pthread_condattr_setclock(&attr, CLOCK_MONOTONIC)) {
+        pthread_cond_destroy(&h5q_to_worker);
+        if (!pthread_cond_init(&h5q_to_worker, &attr)) h5q_idle_clock = CLOCK_MONOTONIC;
+        else if (pthread_cond_init(&h5q_to_worker, NULL)) h5q_condition_ok = 0;
+        pthread_cond_destroy(&h5q_to_game);
+        if (!pthread_cond_init(&h5q_to_game, &attr)) h5q_game_clock = CLOCK_MONOTONIC;
+        else if (pthread_cond_init(&h5q_to_game, NULL)) h5q_condition_ok = 0;
+    }
+    pthread_condattr_destroy(&attr);
+}
 
 static void h5q_wake(_Atomic int *flag, pthread_cond_t *condition)
 {
@@ -36,7 +55,26 @@ static void h5q_wake(_Atomic int *flag, pthread_cond_t *condition)
 static void h5q_publish(void)
 {
     atomic_store_explicit(&h5q_head, h5q_written, memory_order_release);
+    h5q_unpublished = h5q_held = 0;
+    h5q_wake(&h5q_sleeping, &h5q_to_worker);
+}
+/* The queue's own publication, every 48 commands. A sleeping worker is woken for a batch of them: in a battle it
+ * emptied the queue faster than the game fills it and was woken 40 times a frame, a system call and a thread switch
+ * each. Whatever waits for the worker or has to reach the driver at once uses h5q_publish, which always wakes it.
+ * The marker submit-wake-original keeps the wake every 48 commands and the short waits for an event. */
+enum { H5Q_PUBLISH = 48, H5Q_BATCH = 512, H5Q_BATCH_BYTES = 64u << 10 };
+static int h5q_batch = 1;     /* immutable while the worker runs */
+static uint64_t h5q_held_from;
+static void h5q_publish_commands(void)
+{
+    atomic_store_explicit(&h5q_head, h5q_written, memory_order_release);
     h5q_unpublished = 0;
+    if (h5q_batch && atomic_load_explicit(&h5q_sleeping, memory_order_acquire)) {
+        if (!h5q_held) h5q_held_from = h5q_written;
+        h5q_held += H5Q_PUBLISH;
+        if (h5q_held < H5Q_BATCH && h5q_written - h5q_held_from < H5Q_BATCH_BYTES) return;
+    }
+    h5q_held = 0;
     h5q_wake(&h5q_sleeping, &h5q_to_worker);
 }
 static cpu_set_t h5q_worker_cpus; /* requested target, immutable while the worker runs */
@@ -47,11 +85,17 @@ static uint64_t h5q_yield_cached_at;
 static int h5q_yield_cached;
 static uint64_t h5q_stat_replies, h5q_stat_reply_ns, h5q_stat_present_ns;
 static _Atomic uint64_t h5q_stat_busy_ns;
+/* The busy time is a figure of the log alone (h5r_present.c, a sum over many frames). Its clock was read after every
+ * GL command, 0.5-1.5 % of the process (2026-12-23); now after 32 commands and when the queue runs dry, which
+ * loses nothing: the sum runs on. Marker gles-submit-clock-original: every command. */
+static _Atomic int h5q_clock_each;
+#ifndef H5Q_BACKEND_ONLY
 static uint64_t h5q_swap_ticket;
 static int h5q_swap_open;
 static _Atomic int h5q_swap_error;
 static int h5q_retired_flag;
 static EGLint h5q_retired_error;
+#endif
 static void h5q_affinity_reset(void)
 {
     atomic_store_explicit(&h5q_worker_cpus_ready, 0, memory_order_release);
@@ -151,8 +195,20 @@ static void h5q_wait_for(uint64_t target, int present)
     uint64_t dt = h5q_now_ns() - t0;
     if (present) h5q_stat_present_ns += dt;
     else { h5q_stat_replies += 1; h5q_stat_reply_ns += dt; }
+#ifdef H5Q_WAIT_RETURN
+    H5Q_WAIT_RETURN();
+#endif
 }
 static void h5q_wait(uint64_t target) { h5q_wait_for(target, 0); }
+#ifdef H5Q_BACKEND_ONLY
+static int h5q_background_pending(void) { return 0; }
+static int h5q_event_idle_worker(uint64_t done) { (void)done; return 0; }
+static void h5q_background_poll(void) {}
+#else
+static int h5q_background_pending(void);
+static int h5q_event_idle_worker(uint64_t done);
+static void h5q_background_poll(void);
+#endif
 static void *h5q_worker(void *creator_mask)
 {
     if (h5r_split_on) h5q_worker_cpus = h5r_split_worker;
@@ -165,17 +221,29 @@ static void *h5q_worker(void *creator_mask)
     uint64_t done = 0;
     uint64_t busy = 0, slice = 0;
     int running = 0;
+    unsigned commands = 0;
     for (;;) {
         if (done == atomic_load_explicit(&h5q_head, memory_order_acquire)) {
+            h5q_background_poll();
             if (running) {
                 busy += h5q_now_ns() - slice;
                 atomic_store_explicit(&h5q_stat_busy_ns, busy, memory_order_relaxed);
                 running = 0;
             }
+            if (h5q_event_idle_worker(done)) { h5q_reassert_worker(); continue; }
             pthread_mutex_lock(&h5q_lock);
             atomic_store(&h5q_sleeping, 1);
-            while (done == atomic_load_explicit(&h5q_head, memory_order_acquire) && !atomic_load(&h5q_quit))
-                pthread_cond_wait(&h5q_to_worker, &h5q_lock);
+            while (done == atomic_load_explicit(&h5q_head, memory_order_acquire) && !atomic_load(&h5q_quit)) {
+                if (!h5q_background_pending()) pthread_cond_wait(&h5q_to_worker, &h5q_lock);
+                else {
+                    struct timespec deadline;
+                    clock_gettime(h5q_idle_clock, &deadline);
+                    deadline.tv_nsec += 250000; /* Bounded fence observation while otherwise idle. */
+                    if (deadline.tv_nsec >= 1000000000) { ++deadline.tv_sec; deadline.tv_nsec -= 1000000000; }
+                    int error = pthread_cond_timedwait(&h5q_to_worker, &h5q_lock, &deadline);
+                    if (error == ETIMEDOUT) break;
+                }
+            }
             atomic_store(&h5q_sleeping, 0);
             int quit = atomic_load(&h5q_quit);
             pthread_mutex_unlock(&h5q_lock);
@@ -185,11 +253,21 @@ static void *h5q_worker(void *creator_mask)
         }
         if (!running) { slice = h5q_now_ns(); running = 1; }
         h5q_record *r = (h5q_record *)(h5q_ring + done % H5Q_BYTES);
+#ifdef H5Q_EXECUTE
+        if (r->run) H5Q_EXECUTE(r->run, r + 1);
+#else
         if (r->run) r->run(r + 1);
+#endif
         done += r->size;
+#ifdef H5Q_BACKEND_ONLY
+        atomic_store_explicit(&h5q_stat_busy_ns, busy + (h5q_now_ns() - slice), memory_order_relaxed);
+#endif
         atomic_store_explicit(&h5q_tail, done, memory_order_release);
         h5q_wake(&h5q_waiting, &h5q_to_game);
-        atomic_store_explicit(&h5q_stat_busy_ns, busy + (h5q_now_ns() - slice), memory_order_relaxed);
+        int round = ++commands % 32 == 0;
+        if (round) h5q_background_poll();
+        if (round || atomic_load_explicit(&h5q_clock_each, memory_order_relaxed))
+            atomic_store_explicit(&h5q_stat_busy_ns, busy + (h5q_now_ns() - slice), memory_order_relaxed);
     }
     return NULL;
 }
@@ -217,15 +295,17 @@ static void h5q_end(void *payload, int reply)
     h5q_record *r = (h5q_record *)payload - 1;
     h5q_written += r->size;
     if (reply) h5q_wait(h5q_written);
-    else if (++h5q_unpublished >= 48) h5q_publish();
+    else if (++h5q_unpublished >= H5Q_PUBLISH) h5q_publish_commands();
 }
 static int h5q_start(void)
 {
     if (h5q_active) return 1;
+    pthread_once(&h5q_condition_once, h5q_init_condition);
+    if (!h5q_condition_ok) { LOGGL("submit condition initialization failed"); return 0; }
     h5q_affinity_reset();
     h5q_ring = (uint8_t *)malloc(H5Q_BYTES);
     if (!h5q_ring) return 0;
-    h5q_written = 0; h5q_unpublished = 0;
+    h5q_written = 0; h5q_unpublished = h5q_held = 0;
     atomic_store(&h5q_head, 0); atomic_store(&h5q_tail, 0); atomic_store(&h5q_quit, 0);
     if (sched_getaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask))
         CPU_ZERO(&h5q_creator_mask);
@@ -242,6 +322,7 @@ static int h5q_start(void)
     h5q_active = 1;
     return 1;
 }
+#ifndef H5Q_BACKEND_ONLY
 /* Block until swap N-1 has run, then apply its result the way a synchronous
  * eglSwapBuffers did: success counts a presented frame, EGL_CONTEXT_LOST ends
  * the start. A swap that is still queued stays the only one in flight. */
@@ -257,20 +338,25 @@ static void h5q_retire_open_swap(void)
     if (h5q_retired_error == EGL_CONTEXT_LOST)
         h5r_renderer_failed(1, "eglSwapBuffers: EGL_CONTEXT_LOST");
 }
+
+#endif
 static void h5q_stop(void)
 {
     if (!h5q_active) return;
+#ifndef H5Q_BACKEND_ONLY
     h5q_retire_open_swap();
+#endif
     h5q_wait(h5q_written);
     atomic_store(&h5q_quit, 1);
     h5q_wake(&h5q_sleeping, &h5q_to_worker);
     pthread_join(h5q_thread, NULL);
+#ifndef H5Q_BACKEND_ONLY
     h5r_dxt_stop();
+#endif
     h5q_affinity_reset();
     h5q_active = 0;
     free(h5q_ring); h5q_ring = NULL;
-    /* Init starts the worker before the GPU is known and stops it on Mali.
-     * Give the game thread its creator mask back when the worker is gone. */
+    /* Give the game thread its creator mask back when the worker is gone. */
     if (h5r_split_on) {
         h5r_split_on = 0;
         if (!sched_setaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask))
@@ -279,6 +365,8 @@ static void h5q_stop(void)
 }
 
 
+#ifndef H5Q_BACKEND_ONLY
+#include "h5r_gles_event_wait.h"
 #include "h5r_gles_async.h"
 
 typedef struct { EGLDisplay dpy; const EGLint *attrib_list; EGLConfig *configs; EGLint config_size; EGLint *num_config; EGLBoolean result; } h5q_args_eglChooseConfig;
@@ -361,6 +449,16 @@ static EGLBoolean h5q_eglDestroySurface(EGLDisplay dpy, EGLSurface surface)
     return p->result;
 }
 
+typedef struct { int unused; EGLContext result; } h5q_args_eglGetCurrentContext;
+static void h5q_run_eglGetCurrentContext(void *data) { h5q_args_eglGetCurrentContext *p = data; p->result = eglGetCurrentContext(); }
+static EGLContext h5q_eglGetCurrentContext(void)
+{
+    if (!h5q_active) { return eglGetCurrentContext();  }
+    h5q_args_eglGetCurrentContext *p = h5q_begin(h5q_run_eglGetCurrentContext, sizeof *p);
+    h5q_end(p, 1);
+    return p->result;
+}
+
 typedef struct { EGLNativeDisplayType display_id; EGLDisplay result; } h5q_args_eglGetDisplay;
 static void h5q_run_eglGetDisplay(void *data) { h5q_args_eglGetDisplay *p = data; p->result = eglGetDisplay(p->display_id); }
 static EGLDisplay h5q_eglGetDisplay(EGLNativeDisplayType display_id)
@@ -420,15 +518,17 @@ static EGLBoolean h5q_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface
     return p->result;
 }
 
-typedef struct { EGLDisplay dpy; EGLSurface surface; EGLBoolean result; } h5q_args_eglSwapBuffers;
+typedef struct { EGLDisplay dpy; EGLSurface surface; h5r_frame_slot frame; EGLBoolean result; } h5q_args_eglSwapBuffers;
 static void h5q_run_eglSwapBuffers(void *data)
 {
     h5q_args_eglSwapBuffers *p = data;
     h5q_reassert_worker();
+    gl_slots_before_swap(p->dpy, p->surface, &p->frame);
     p->result = eglSwapBuffers(p->dpy, p->surface);
     /* Sequenced before the worker's release store of the tail, so the retire
      * that observes the tail also observes this error. */
     atomic_store_explicit(&h5q_swap_error, p->result ? EGL_SUCCESS : eglGetError(), memory_order_relaxed);
+    if (p->result) gl_slots_after_swap(p->dpy, p->surface, &p->frame);
 }
 static EGLBoolean h5q_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface)
 {
@@ -438,6 +538,7 @@ static EGLBoolean h5q_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface)
     h5q_args_eglSwapBuffers *p = h5q_begin(h5q_run_eglSwapBuffers, sizeof *p);
     p->dpy = dpy;
     p->surface = surface;
+    p->frame = h5r_slots_current();
     h5q_end(p, 0);
     h5q_swap_ticket = h5q_written;
     h5q_swap_open = 1;
@@ -990,38 +1091,42 @@ static void h5q_glDrawBuffers(GLsizei n, const GLenum *bufs)
     h5q_end(p, 0);
 }
 
-typedef struct { GLenum mode; GLsizei count; GLenum type; const void *indices;  } h5q_args_glDrawElements;
-static void h5q_run_glDrawElements(void *data) { h5q_args_glDrawElements *p = data; glDrawElements(p->mode, p->count, p->type, p->indices); }
+typedef struct { GLenum mode; GLsizei count; GLenum type; const void *indices;  unsigned geometry_kind, geometry_span; } h5q_args_glDrawElements;
+static void h5q_run_glDrawElements(void *data) { h5q_args_glDrawElements *p = data; uint64_t started = p->geometry_kind ? h5q_geometry_cpu_ns() : 0; glDrawElements(p->mode, p->count, p->type, p->indices); if (p->geometry_kind) h5q_geometry_record(p->geometry_kind, (unsigned)p->count, p->geometry_span, h5q_geometry_cpu_ns() - started); }
 static void h5q_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices)
 {
-    if (!h5q_active) { glDrawElements(mode, count, type, indices); return; }
+    if (!h5q_active) { unsigned kind = h5q_geometry_draw_kind, span = h5q_geometry_draw_span; uint64_t started = kind ? h5q_geometry_cpu_ns() : 0; glDrawElements(mode, count, type, indices); if (kind) h5q_geometry_record(kind, (unsigned)count, span, h5q_geometry_cpu_ns() - started); return; }
     h5q_args_glDrawElements *p = h5q_begin(h5q_run_glDrawElements, sizeof *p);
     p->mode = mode;
     p->count = count;
     p->type = type;
     p->indices = indices;
+    p->geometry_kind = h5q_geometry_draw_kind;
+    p->geometry_span = h5q_geometry_draw_span;
     h5q_end(p, 0);
 }
 
-typedef struct { GLenum mode; GLsizei count; GLenum type; const void *indices; GLint basevertex;  } h5q_args_glDrawElementsBaseVertex;
-static void h5q_run_glDrawElementsBaseVertex(void *data) { h5q_args_glDrawElementsBaseVertex *p = data; glDrawElementsBaseVertex(p->mode, p->count, p->type, p->indices, p->basevertex); }
+typedef struct { GLenum mode; GLsizei count; GLenum type; const void *indices; GLint basevertex;  unsigned geometry_kind, geometry_span; } h5q_args_glDrawElementsBaseVertex;
+static void h5q_run_glDrawElementsBaseVertex(void *data) { h5q_args_glDrawElementsBaseVertex *p = data; uint64_t started = p->geometry_kind ? h5q_geometry_cpu_ns() : 0; glDrawElementsBaseVertex(p->mode, p->count, p->type, p->indices, p->basevertex); if (p->geometry_kind) h5q_geometry_record(p->geometry_kind, (unsigned)p->count, p->geometry_span, h5q_geometry_cpu_ns() - started); }
 static void h5q_glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint basevertex)
 {
-    if (!h5q_active) { glDrawElementsBaseVertex(mode, count, type, indices, basevertex); return; }
+    if (!h5q_active) { unsigned kind = h5q_geometry_draw_kind, span = h5q_geometry_draw_span; uint64_t started = kind ? h5q_geometry_cpu_ns() : 0; glDrawElementsBaseVertex(mode, count, type, indices, basevertex); if (kind) h5q_geometry_record(kind, (unsigned)count, span, h5q_geometry_cpu_ns() - started); return; }
     h5q_args_glDrawElementsBaseVertex *p = h5q_begin(h5q_run_glDrawElementsBaseVertex, sizeof *p);
     p->mode = mode;
     p->count = count;
     p->type = type;
     p->indices = indices;
     p->basevertex = basevertex;
+    p->geometry_kind = h5q_geometry_draw_kind;
+    p->geometry_span = h5q_geometry_draw_span;
     h5q_end(p, 0);
 }
 
-typedef struct { GLenum mode; GLuint start; GLuint end; GLsizei count; GLenum type; const void *indices;  } h5q_args_glDrawRangeElements;
-static void h5q_run_glDrawRangeElements(void *data) { h5q_args_glDrawRangeElements *p = data; glDrawRangeElements(p->mode, p->start, p->end, p->count, p->type, p->indices); }
+typedef struct { GLenum mode; GLuint start; GLuint end; GLsizei count; GLenum type; const void *indices;  unsigned geometry_kind, geometry_span; } h5q_args_glDrawRangeElements;
+static void h5q_run_glDrawRangeElements(void *data) { h5q_args_glDrawRangeElements *p = data; uint64_t started = p->geometry_kind ? h5q_geometry_cpu_ns() : 0; glDrawRangeElements(p->mode, p->start, p->end, p->count, p->type, p->indices); if (p->geometry_kind) h5q_geometry_record(p->geometry_kind, (unsigned)p->count, p->geometry_span, h5q_geometry_cpu_ns() - started); }
 static void h5q_glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices)
 {
-    if (!h5q_active) { glDrawRangeElements(mode, start, end, count, type, indices); return; }
+    if (!h5q_active) { unsigned kind = h5q_geometry_draw_kind, span = h5q_geometry_draw_span; uint64_t started = kind ? h5q_geometry_cpu_ns() : 0; glDrawRangeElements(mode, start, end, count, type, indices); if (kind) h5q_geometry_record(kind, (unsigned)count, span, h5q_geometry_cpu_ns() - started); return; }
     h5q_args_glDrawRangeElements *p = h5q_begin(h5q_run_glDrawRangeElements, sizeof *p);
     p->mode = mode;
     p->start = start;
@@ -1029,14 +1134,16 @@ static void h5q_glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsiz
     p->count = count;
     p->type = type;
     p->indices = indices;
+    p->geometry_kind = h5q_geometry_draw_kind;
+    p->geometry_span = h5q_geometry_draw_span;
     h5q_end(p, 0);
 }
 
-typedef struct { GLenum mode; GLuint start; GLuint end; GLsizei count; GLenum type; const void *indices; GLint basevertex;  } h5q_args_glDrawRangeElementsBaseVertex;
-static void h5q_run_glDrawRangeElementsBaseVertex(void *data) { h5q_args_glDrawRangeElementsBaseVertex *p = data; glDrawRangeElementsBaseVertex(p->mode, p->start, p->end, p->count, p->type, p->indices, p->basevertex); }
+typedef struct { GLenum mode; GLuint start; GLuint end; GLsizei count; GLenum type; const void *indices; GLint basevertex;  unsigned geometry_kind, geometry_span; } h5q_args_glDrawRangeElementsBaseVertex;
+static void h5q_run_glDrawRangeElementsBaseVertex(void *data) { h5q_args_glDrawRangeElementsBaseVertex *p = data; uint64_t started = p->geometry_kind ? h5q_geometry_cpu_ns() : 0; glDrawRangeElementsBaseVertex(p->mode, p->start, p->end, p->count, p->type, p->indices, p->basevertex); if (p->geometry_kind) h5q_geometry_record(p->geometry_kind, (unsigned)p->count, p->geometry_span, h5q_geometry_cpu_ns() - started); }
 static void h5q_glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices, GLint basevertex)
 {
-    if (!h5q_active) { glDrawRangeElementsBaseVertex(mode, start, end, count, type, indices, basevertex); return; }
+    if (!h5q_active) { unsigned kind = h5q_geometry_draw_kind, span = h5q_geometry_draw_span; uint64_t started = kind ? h5q_geometry_cpu_ns() : 0; glDrawRangeElementsBaseVertex(mode, start, end, count, type, indices, basevertex); if (kind) h5q_geometry_record(kind, (unsigned)count, span, h5q_geometry_cpu_ns() - started); return; }
     h5q_args_glDrawRangeElementsBaseVertex *p = h5q_begin(h5q_run_glDrawRangeElementsBaseVertex, sizeof *p);
     p->mode = mode;
     p->start = start;
@@ -1045,6 +1152,8 @@ static void h5q_glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint 
     p->type = type;
     p->indices = indices;
     p->basevertex = basevertex;
+    p->geometry_kind = h5q_geometry_draw_kind;
+    p->geometry_span = h5q_geometry_draw_span;
     h5q_end(p, 0);
 }
 
@@ -1251,6 +1360,19 @@ static void h5q_glGetFloatv(GLenum pname, GLfloat *data)
     h5q_end(p, 1);
 }
 
+typedef struct { GLenum target; GLenum attachment; GLenum pname; GLint *params;  } h5q_args_glGetFramebufferAttachmentParameteriv;
+static void h5q_run_glGetFramebufferAttachmentParameteriv(void *data) { h5q_args_glGetFramebufferAttachmentParameteriv *p = data; glGetFramebufferAttachmentParameteriv(p->target, p->attachment, p->pname, p->params); }
+static void h5q_glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint *params)
+{
+    if (!h5q_active) { glGetFramebufferAttachmentParameteriv(target, attachment, pname, params); return; }
+    h5q_args_glGetFramebufferAttachmentParameteriv *p = h5q_begin(h5q_run_glGetFramebufferAttachmentParameteriv, sizeof *p);
+    p->target = target;
+    p->attachment = attachment;
+    p->pname = pname;
+    p->params = params;
+    h5q_end(p, 1);
+}
+
 typedef struct { GLenum pname; GLint *data;  } h5q_args_glGetIntegerv;
 static void h5q_run_glGetIntegerv(void *data) { h5q_args_glGetIntegerv *p = data; glGetIntegerv(p->pname, p->data); }
 static void h5q_glGetIntegerv(GLenum pname, GLint *data)
@@ -1308,6 +1430,18 @@ static void h5q_glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint *params)
     if (!h5q_active) { glGetQueryObjectuiv(id, pname, params); return; }
     h5q_args_glGetQueryObjectuiv *p = h5q_begin(h5q_run_glGetQueryObjectuiv, sizeof *p);
     p->id = id;
+    p->pname = pname;
+    p->params = params;
+    h5q_end(p, 1);
+}
+
+typedef struct { GLenum target; GLenum pname; GLint *params;  } h5q_args_glGetRenderbufferParameteriv;
+static void h5q_run_glGetRenderbufferParameteriv(void *data) { h5q_args_glGetRenderbufferParameteriv *p = data; glGetRenderbufferParameteriv(p->target, p->pname, p->params); }
+static void h5q_glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint *params)
+{
+    if (!h5q_active) { glGetRenderbufferParameteriv(target, pname, params); return; }
+    h5q_args_glGetRenderbufferParameteriv *p = h5q_begin(h5q_run_glGetRenderbufferParameteriv, sizeof *p);
+    p->target = target;
     p->pname = pname;
     p->params = params;
     h5q_end(p, 1);
@@ -1929,6 +2063,7 @@ static int h5q_upload_dxt(GLenum target, GLint level, GLint x, GLint y, uint32_t
 #define eglCreateWindowSurface h5q_eglCreateWindowSurface
 #define eglDestroyContext h5q_eglDestroyContext
 #define eglDestroySurface h5q_eglDestroySurface
+#define eglGetCurrentContext h5q_eglGetCurrentContext
 #define eglGetDisplay h5q_eglGetDisplay
 #define eglGetError h5q_eglGetError
 #define eglGetProcAddress h5q_eglGetProcAddress
@@ -2003,11 +2138,13 @@ static int h5q_upload_dxt(GLenum target, GLint level, GLint x, GLint y, uint32_t
 #define glGenerateMipmap h5q_glGenerateMipmap
 #define glGetError h5q_glGetError
 #define glGetFloatv h5q_glGetFloatv
+#define glGetFramebufferAttachmentParameteriv h5q_glGetFramebufferAttachmentParameteriv
 #define glGetIntegerv h5q_glGetIntegerv
 #define glGetProgramBinary h5q_glGetProgramBinary
 #define glGetProgramInfoLog h5q_glGetProgramInfoLog
 #define glGetProgramiv h5q_glGetProgramiv
 #define glGetQueryObjectuiv h5q_glGetQueryObjectuiv
+#define glGetRenderbufferParameteriv h5q_glGetRenderbufferParameteriv
 #define glGetShaderInfoLog h5q_glGetShaderInfoLog
 #define glGetShaderiv h5q_glGetShaderiv
 #define glGetString h5q_glGetString
@@ -2043,3 +2180,5 @@ static int h5q_upload_dxt(GLenum target, GLint level, GLint x, GLint y, uint32_t
 #define glVertexAttrib4f h5q_glVertexAttrib4f
 #define glVertexAttribPointer h5q_glVertexAttribPointer
 #define glViewport h5q_glViewport
+
+#endif /* !H5Q_BACKEND_ONLY */

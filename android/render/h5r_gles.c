@@ -14,8 +14,10 @@
 #define _GNU_SOURCE
 #endif
 #include "h5r_internal.h"
+#include "h5r_gather.h"
 #include "h5r_spec.h"
 #include "h5r_gl_black_guard.h"
+#include "h5r_gl_pass.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <dlfcn.h>
@@ -24,6 +26,7 @@
 #include <android/native_window.h>
 #include <errno.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -32,6 +35,8 @@
 void *void_android_window_current(uint32_t *serial, int wait);
 void void_android_window_ack(uint32_t serial);
 void *void_android_window_acquire(uint32_t *serial);
+extern void void_android_display_presented(uint32_t serial, int w, int h) __attribute__((weak));
+extern int void_android_window_size_due(uint32_t serial) __attribute__((weak));
 
 #ifndef GL_MAP_PERSISTENT_BIT_EXT
 #define GL_MAP_PERSISTENT_BIT_EXT 0x0040
@@ -53,7 +58,7 @@ typedef struct gl_tex {
     uint32_t width, height, levels;
     GLsizei samples;              /* the swap chain's: drawn multisampled (renderbuffer / render-to-texture) */
     uint64_t counted;             /* bytes in h5r_mem */
-    uint64_t sampled_frame;       /* G.frame + 1 when a draw last sampled it; 0 never */
+    int left_dead;                /* a Discard depth whose contents were dropped when another one was set */
 } gl_tex;
 
 /* GL_EXT_multisampled_render_to_texture */
@@ -231,6 +236,17 @@ static int gles_split_submit(const cpu_set_t *creator)
     return 1;
 }
 
+/* Both backends use the same CPU discovery/split policy. The chosen backend
+ * alone owns its submit thread; these helpers do not change HyperOS policy. */
+void h5r_submit_pin(const cpu_set_t *creator) { gles_pin_submit(creator); }
+int h5r_submit_split(const cpu_set_t *creator, cpu_set_t *game, cpu_set_t *worker)
+{
+    int split = gles_split_submit(creator);
+    if (split) { *game = h5r_split_game; *worker = h5r_split_worker; }
+    h5r_split_on = 0;
+    return split;
+}
+
 /* Raw GL callback: one queue reply for all 16 reads, on the context owner.
  * Restore read/pack state, including a possible PBO and padded row settings. */
 typedef struct gl_black_read {
@@ -265,16 +281,118 @@ static void gl_black_read_run(void *data)
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)fb);
 }
 
+/* The same 16 points without a wait: they are copied to a picture of 4 x 4 pixels, and that is read at a later present,
+ * when its fence is done. On a tiler a read of the window drains the whole queue (Mali-T830: 80 ms, every 15th
+ * frame). One sample is under way at most. Runs on the context owner; the answer is taken at a later present:
+ * 0 or 1, black; -1, none yet; -2, this driver does not copy the window, so the frame has to wait as before. */
+typedef struct gl_black_probe { int x, y, w, h, start, stop; } gl_black_probe;
+static _Atomic int gl_black_late = -1;
+static void gl_black_probe_run(void *data)
+{
+    static struct { GLuint fb, color; GLsync fence; int failed; } probe;
+    const gl_black_probe *p = data;
+    GLint draw, read, color, pbo, pack[4];
+    static const GLenum names[] = { GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS };
+    if (probe.failed) return;
+    if (probe.fence) {
+        GLenum state = p->stop ? GL_WAIT_FAILED : glClientWaitSync(probe.fence, 0, 0);
+        if (state == GL_TIMEOUT_EXPIRED) return;
+        glDeleteSync(probe.fence);
+        probe.fence = NULL;
+        if (state != GL_WAIT_FAILED) {
+            uint8_t pixels[16][4];
+            memset(pixels, 255, sizeof pixels); /* Failed reads cannot look black. */
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+            glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pbo);
+            for (int i = 0; i < 4; ++i) glGetIntegerv(names[i], &pack[i]);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, probe.fb);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            for (int i = 0; i < 4; ++i) glPixelStorei(names[i], i ? 0 : 1);
+            glReadPixels(0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            atomic_store(&gl_black_late, glGetError() == GL_NO_ERROR && h5r_gl_pixels_black(pixels));
+            for (int i = 0; i < 4; ++i) glPixelStorei(names[i], pack[i]);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pbo);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+        }
+    }
+    if (p->stop) {
+        if (probe.fb) glDeleteFramebuffers(1, &probe.fb);
+        if (probe.color) glDeleteRenderbuffers(1, &probe.color);
+        probe.fb = probe.color = 0;
+        return;
+    }
+    if (!p->start) return;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    if (!probe.fb) {
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &color);
+        glGenFramebuffers(1, &probe.fb);
+        glGenRenderbuffers(1, &probe.color);
+        glBindRenderbuffer(GL_RENDERBUFFER, probe.color);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 4, 4);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, probe.fb);
+        glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, probe.color);
+        glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)color);
+        probe.failed = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE;
+    }
+    if (!probe.failed) {
+        GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+        GLint read_buffer;
+        for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {} /* not ours */
+        if (scissor) glDisable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, probe.fb);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glGetIntegerv(GL_READ_BUFFER, &read_buffer);
+        glReadBuffer(GL_BACK);
+        for (int row = 0; row < 4; ++row) for (int col = 0; col < 4; ++col) {
+            int x = p->x + (int)((int64_t)(p->w - 1) * (3 + 8 * col) / 30);
+            int y = p->y + (int)((int64_t)(p->h - 1) * (3 + 8 * row) / 30);
+            glBlitFramebuffer(x, y, x + 1, y + 1, col, row, col + 1, row + 1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        }
+        glReadBuffer((GLenum)read_buffer);
+        if (scissor) glEnable(GL_SCISSOR_TEST);
+        probe.failed = glGetError() != GL_NO_ERROR;
+        if (!probe.failed) probe.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    }
+    if (probe.failed) atomic_store(&gl_black_late, -2);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+}
+
 #include "h5r_dxt_parallel.h"
 /* Apply only to the generated queue's private immutable DXT payload. Ordinary
  * guest-facing converters retain their existing threading/ownership contract. */
 #define d3d_format_convert(f,s,w,h,p,o,z,r) h5r_dxt_convert(f,s,w,h,p,o,z,r,&h5q_creator_mask)
 #include "h5r_gles_timing.h" /* Raw driver callbacks, before the GL queue macros. */
+/* Run on the context owner, before the submission header aliases GL calls.
+ * One packet per new FBO in verbose mode; no synchronous producer reply. */
+typedef struct gl_pass_samples { GLuint fbo, color, depth; GLsizei requested; } gl_pass_samples;
+static void gl_pass_samples_run(void *data)
+{
+    const gl_pass_samples *p = data;
+    GLint color = 0, depth = 0, raster = 0, previous = 0;
+    if (p->color && p->requested)
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+            GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_SAMPLES_EXT, &color);
+    if (p->depth) {
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &previous);
+        glBindRenderbuffer(GL_RENDERBUFFER, p->depth);
+        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES, &depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)previous);
+    }
+    glGetIntegerv(GL_SAMPLES, &raster);
+    LOGGL("attachment-samples fbo=%u color=%u depth=%u requested=%d actual-color=%d actual-depth=%d raster=%d (0 means single-sample)",
+        p->fbo, p->color, p->depth, p->requested, color, depth, raster);
+}
+
+#include "h5r_gles_slots.h" /* Raw EGL calls of the context owner, before the GL queue macros. */
 #include "h5r_gles_submit.h"
 #undef d3d_format_convert
 /* Include after the proxies: renderer code runs on the producer; every GL
  * operation, including binary upload/download, must reach the context owner. */
 #include "h5r_gl_program_cache.h"
+#include "h5r_pool_verdict.h"
+const char *void_build_id(void); /* android/host/perf_diag.c */
 
 int h5r_gles_submit_counters(uint64_t *replies, uint64_t *reply_ns, uint64_t *present_ns, uint64_t *busy_ns)
 {
@@ -296,11 +414,6 @@ typedef struct gl_buf {
     gl_buf_version v[GL_BUF_VERSIONS];
     struct gl_buf *next_copies;   /* G.copies: buffers with more than one version (buffers_trim) */
     int listed;
-    /* Dynamic index buffer on Adreno: one mirror of `size` in G.ib per DISCARD, so draws
-       read that mirror instead of copying the guest shadow into the stream ring per draw. */
-    int ib_live;
-    uint32_t ib_at, ib_lo, ib_hi;
-    uint64_t ib_epoch;
 } gl_buf;
 
 typedef struct gl_stage {
@@ -319,6 +432,7 @@ typedef struct gl_program {
     uint32_t vs_uid, ps_uid;
     GLuint name;
     struct gl_program *next;
+    struct { uint64_t generation, epoch; uint32_t offset, size; } constants[2];
 } gl_program;
 
 typedef struct gl_query {
@@ -332,10 +446,24 @@ typedef struct gl_ring {
     GLuint name;
     GLenum target;
     uint32_t size, used, align, chunk_size, chunk, chunks;
+    uint32_t turn[RING_CHUNKS];        /* a new number whenever the ring enters the chunk; 0 before the first time */
     uint8_t *ptr;
     GLsync fence[RING_CHUNKS];
     uint64_t fence_frame[RING_CHUNKS]; /* last draw frame when the worker leaves a chunk */
+    uint64_t leave_frame;              /* the frame that left a chunk last, and how many it has left (ring_left) */
+    uint32_t leaves, fenced;           /* fenced: a bit for each left chunk that has a fence behind it */
+    uint8_t cover[RING_CHUNKS];        /* the chunk whose fence covers the last draw that read a left chunk */
 } gl_ring;
+
+/* Vertices and indices of kept gathered draws (h5r_gather.h) that stay on the GPU from frame to frame. A chunk is
+ * filled once; it is emptied as a whole when no pending frame reads it, and its number changes with that. */
+enum { KEPT_CHUNKS = 4, KEPT_CHUNK = 2u << 20 };
+typedef struct gl_kept {
+    gl_ring ring;
+    uint32_t serial[KEPT_CHUNKS];
+    uint64_t used[KEPT_CHUNKS];   /* last draw frame that reads the chunk */
+    int enabled, evict;           /* evict: the chunk to empty next, no longer read; -1 none */
+} gl_kept;
 
 typedef struct gl_raster {
     int depth_test, depth_write, stencil_test, blend, scissor_test, bias_enabled;
@@ -356,7 +484,6 @@ typedef struct gl_state {
     int display_w, display_h, display_ok;
     int gles_minor;
     int simulate_black;
-    int stream_fast;             /* ToE Mali-G51 r18 opts in with userdata/gles-stream-fast */
     h5r_gl_black_guard black_guard;
     int has_aniso, has_astc, has_s3tc;
     float max_aniso;
@@ -376,14 +503,33 @@ typedef struct gl_state {
     gl_buf *copies;               /* buffers holding more than one version */
     struct { GLuint color; GLenum ctarget; uint32_t face, level; GLuint depth_rb; GLsizei samples; GLuint fbo;
         h5q_validation *validation;
+        int filter_ok;
     } fbos[64];
     h5r_fb_tex_ms_fn fb_tex_ms;   /* the swap chain's multisampling (GL_EXT_multisampled_render_to_texture) */
     h5r_rb_ms_fn rb_ms;
     int fbo_count;
-    gl_ring uniforms, stream, ib;
-    uint64_t ib_epoch[RING_CHUNKS];
+    gl_ring uniforms, stream;
+    gl_kept kept;
+    int twice;                    /* a list drawn in two passes of a frame: one copy of its vertices (ring_vertices) */
+    int base_vertex;              /* streamed vertices start at a multiple of their stride and are drawn with a base vertex */
     uint8_t last_block[4][4096];
     uint32_t last_block_size[4];
+    uint64_t uniform_epoch;
+    gl_program *constant_bound[2];
+    int constant_cache;
+    int early_depth_discard;
+    int target_load_new;          /* texture targets: no store of dead depth, no load of colour a quad replaces */
+    int discard_reused;           /* such a depth was used again without a clear: keep them all */
+    int color_fresh;              /* no colour written since bind_targets bound the framebuffer */
+    int filter_fbo_check_every_pass;
+    struct {
+        h5r_gl_pass rows[128], current;
+        GLuint read;
+        unsigned count, dropped, binds, read_switches, blits, reads, flushes;
+        unsigned early_discards, skipped_reopens;
+        unsigned released_depth, replaced_depth, replaced_color;
+        int active;
+    } pass;
     /* frame fences: serial `frame` is being recorded; `completed` is the newest finished */
     uint64_t frame, completed;
     int occlusion_needs_flush;
@@ -445,9 +591,38 @@ int h5r_gles_vsync_paced(const h5r_device *d, float fps, uint64_t now)
     return 1;
 }
 int h5r_gles_compact_pool;
-int h5r_gles_adreno;
-/* Set with the data-dir file direct-ib (measured apart from the flush skip). Adreno only. */
-int h5r_gles_direct_ib;
+int h5r_gles_geometry_sample;
+static h5r_geometry_policy gles_geometry;
+static h5r_geometry_frame gles_geometry_producer;
+static unsigned gles_geometry_write, gles_geometry_read;
+static uint64_t gles_geometry_serial;
+static uint64_t gles_geometry_process_at; /* CPU time of the process when the measured frame began */
+static unsigned gles_geometry_restart;   /* the next measured frame has no measured predecessor */
+static int gles_loading_gather;          /* 0: the marker loading-gather-original, the choice as before */
+static int gles_verdict_kept;            /* what pool-verdict.txt says: -1 not read yet */
+static struct { uint32_t sparse, first, first_sparse, first_draws; } gles_loading; /* sparse draws of this frame; the first frame with any since the last loading picture */
+
+uint64_t h5r_gles_geometry_cpu_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t gles_geometry_process_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static void gles_geometry_log(const char *reason)
+{
+    const h5r_geometry_policy *p = &gles_geometry;
+    char text[400] = "";
+    if (p->mode[0].frames) h5r_geometry_text(p, text, sizeof text);
+    LOGGL("indexed pool policy: %s (%s)%s", p->selected ? "gather" : "resident", reason, text);
+}
 
 static int gles_pool_marker(const char *name)
 {
@@ -457,24 +632,142 @@ static int gles_pool_marker(const char *name)
     return len > 0 && (size_t)len < sizeof path && access(path, F_OK) == 0;
 }
 
-static int gles_compact_pool(const char *vendor, const char *renderer, const char *version)
+/* 1: a draw from the user-geometry pool copies the written pages it reads (h5r_draw.c flush_streams); 0: every
+ * written page before each draw. Only with persistently mapped buffers, where a copy is a memcpy: without them
+ * every copied run maps and unmaps the buffer. Marker gles-pool-upload-original: as before. */
+int h5r_gles_pool_ranges;
+
+static void gles_geometry_init(void)
 {
-    G.stream_fast = 0;
-    if (!vendor || strcmp(vendor, "ARM") || !renderer ||
-        (strncmp(renderer, "Mali-", 5) && strncmp(renderer, "Immortalis-", 11))) return 0;
-    if (gles_pool_marker("gles-pool-resident")) return 0;    /* same-build A/B */
-#ifndef HOMM5_LEGACY_UI
-    /* Gen36 o2's three interleaved ToE pairs favored the resident path by 1.5-7.5%.
-       Vanilla and HoF already gather on the G51 r18 driver. */
-    if (!strncmp(renderer, "Mali-G51", 8) && (!renderer[8] || renderer[8] == ' ') &&
-        version && strstr(version, "v1.r18p0")) {
-        G.stream_fast = gles_pool_marker("gles-stream-fast");
-        return G.stream_fast;
+    unsigned loading = gles_geometry.loading, held = gles_geometry.held; /* a device made anew while a map loads */
+    int map = gles_geometry.map;
+    h5r_geometry_init(&gles_geometry, gles_pool_marker("gles-pool-resident"), gles_pool_marker("gles-pool-gather"));
+    gles_geometry.loading = loading;
+    gles_geometry.held = held ? H5R_GEOMETRY_HOLD : 0;
+    gles_geometry.map = map;
+    gles_geometry.verdicts = !gles_pool_marker("gles-pool-verdict-original"); /* the marker: a map begins with the menu's choice, as before */
+    if (!map) gles_verdict_kept = -1;
+    gles_geometry.cpu_votes = !gles_pool_marker("gles-pool-time-only"); /* the marker: votes by frame time alone, as before */
+    gles_geometry.quick = !gles_pool_marker("gles-pool-trial-original"); /* the marker: a hitch ends a trial, four pairs decide */
+    memset(&gles_geometry_producer, 0, sizeof gles_geometry_producer);
+    h5gl_geometry_dirty = 0;
+    h5q_geometry_draw_kind = h5q_geometry_draw_span = 0;
+    gles_geometry_write = gles_geometry_read = 0;
+    gles_geometry_serial = 0;
+    gles_geometry_restart = 1;
+    if (h5q_active) {
+        void *p = h5q_begin(h5q_geometry_reset_worker, 0);
+        /* Device creation is rare. Drain old mailboxes before their slot and
+         * generation numbers are reused by the new producer policy. */
+        h5q_end(p, 1);
+    } else h5q_geometry_reset_worker(NULL);
+    h5r_gles_geometry_sample = 0;
+    h5r_gles_compact_pool = h5r_geometry_gather(&gles_geometry);
+    if (gles_geometry.override_mode >= 0) gles_geometry_log("marker override; unmeasured");
+}
+
+static void gles_constant_cache_reset(void)
+{
+    ++G.uniform_epoch;
+    memset(G.constant_bound, 0, sizeof G.constant_bound);
+    memset(G.last_block_size, 0, sizeof G.last_block_size);
+}
+
+void h5r_gles_device_created(h5r_device *d)
+{
+    /* The context and its immutable programs/samplers survive D3D devices.
+     * Device generations and gamma serials do not. Keep ring/fence lifetimes
+     * and the real VAO enable mask, but force device-dependent bindings. */
+    gles_constant_cache_reset();
+    G.gamma_serial = d->gamma_serial - 1;
+    G.cur_program = G.cur_fbo = G.cur_ebo = (GLuint)-1;
+    G.raster_valid = 0;
+    G.occlusion_needs_flush = 0;
+    G.vsync_window_start = 0; G.vsync_unreliable = 0;
+    for (unsigned i = 0; i < 16; ++i) G.attr[i].buf = (GLuint)-1;
+    for (unsigned i = 0; i < 32; ++i) G.tex_unit[i] = G.sampler_unit[i] = (GLuint)-1;
+    if (h5q_active) {
+        void *p = h5q_begin(h5q_device_reset_worker, 0);
+        h5q_end(p, 0);
+    } else h5q_device_reset_worker(NULL);
+    gles_geometry_init();
+}
+
+/* Producer thread: the verdict of a trial on a map outlives the process (h5r_pool_verdict.h). The folder and the driver's
+ * mark do not change after the context was made. */
+static void gles_verdict_load(void)
+{
+    if (!gles_geometry.verdicts || gles_verdict_kept >= 0 || !h5pc.enabled) return;
+    gles_verdict_kept = h5r_pool_verdict_read(h5pc.dir, void_build_id(), h5pc.driver.a ^ h5pc.driver.b);
+    if (!gles_geometry.map) gles_geometry.map = gles_verdict_kept;
+}
+
+static void gles_verdict_store(void)
+{
+    if (!gles_geometry.map || gles_geometry.map == gles_verdict_kept || !h5pc.enabled) return;
+    if (h5r_pool_verdict_write(h5pc.dir, void_build_id(), h5pc.driver.a ^ h5pc.driver.b, gles_geometry.map)) gles_verdict_kept = gles_geometry.map;
+}
+
+/* Producer thread, at each present: a loading screen and the first frames after it are gathered. */
+static void gles_loading_frame(const h5r_device *d)
+{
+    if (gles_loading_gather) {
+        unsigned count = void_session_loading_count();
+        if (count != gles_geometry.loading) gles_loading.first_sparse = 0;
+        else if (gles_loading.sparse && !gles_loading.first_sparse) {
+            gles_loading.first = d->frame;
+            gles_loading.first_sparse = gles_loading.sparse;
+            gles_loading.first_draws = d->frame_draws;
+        }
+        gles_geometry.on_map = void_session_on_map();
+        if (gles_geometry.held) gles_verdict_load();
+        if (h5r_geometry_hold(&gles_geometry, h5r_now_ns(), count, void_session_between_screens(), gles_loading.sparse))
+            LOGGL("loading: gather held; first frame drawn after the loading picture: %u, %u sparse draws of %u; let go after frame %u; on a map %d, its last verdict %s, now %s",
+                gles_loading.first, gles_loading.first_sparse, gles_loading.first_draws, d->frame, gles_geometry.on_map,
+                gles_geometry.map == 2 ? "gather" : gles_geometry.map ? "resident" : "none", gles_geometry.selected ? "gather" : "resident");
     }
-#endif
-    /* ARM's driver can allocate vertex jobs across holes in the pool's index range.
-       stream_dynamic measures each eligible draw and keeps dense draws resident. */
-    return 1;
+    gles_loading.sparse = 0;
+}
+
+static void gles_geometry_frame(uint32_t workload)
+{
+    uint64_t now = h5r_now_ns();
+    /* Only the producer advances slots. The worker publishes the payload with
+     * release; acquire below is its sole reader. Never wait for measurements. */
+    while (gles_geometry_read != gles_geometry_write) {
+        h5q_geometry_slot *slot = &h5q_geometry_slots[gles_geometry_read % 8];
+        if (!atomic_load_explicit(&slot->ready, memory_order_acquire)) break;
+        unsigned decisions = gles_geometry.decisions;
+        h5r_geometry_observe(&gles_geometry, &slot->frame, now);
+        atomic_store_explicit(&slot->ready, 0, memory_order_release);
+        ++gles_geometry_read;
+        if (gles_geometry.decisions != decisions) { gles_geometry_log(h5r_geometry_reason(&gles_geometry)); gles_verdict_store(); }
+    }
+    if (h5r_gles_geometry_sample) {
+        h5q_geometry_end args = {0};
+        if (gles_geometry_write - gles_geometry_read < 8)
+            args.slot = &h5q_geometry_slots[gles_geometry_write++ % 8];
+        args.producer = gles_geometry_producer;
+        args.producer.invalid |= h5gl_geometry_dirty;
+        args.producer.workload = workload;
+        args.producer.process_ns = gles_geometry_process_ns() - gles_geometry_process_at;
+        args.serial = ++gles_geometry_serial;
+        args.restart = gles_geometry_restart;
+        if (h5q_active) {
+            h5q_geometry_end *p = h5q_begin(h5q_geometry_run_end, sizeof *p);
+            *p = args;
+            h5q_end(p, 0);
+            h5q_publish();
+        } else h5q_geometry_run_end(&args);
+    }
+    gles_geometry_restart = !h5r_gles_geometry_sample;
+    h5r_gles_geometry_sample = h5r_geometry_begin(&gles_geometry, now, workload);
+    h5r_gles_compact_pool = h5r_geometry_gather(&gles_geometry);
+    memset(&gles_geometry_producer, 0, sizeof gles_geometry_producer);
+    h5gl_geometry_dirty = 0;
+    if (h5r_gles_geometry_sample) gles_geometry_process_at = gles_geometry_process_ns();
+    gles_geometry_producer.generation = gles_geometry.generation;
+    gles_geometry_producer.gather = h5r_gles_compact_pool;
 }
 
 extern int void_android_display_size(int *w, int *h) __attribute__((weak));
@@ -500,7 +793,7 @@ int h5r_gles_display_size(int *w, int *h)
     X(gen_framebuffers) X(delete_framebuffers) X(gen_renderbuffers) X(delete_renderbuffers) X(texture) X(renderbuffer) X(buffer) X(buffer_storage) X(framebuffer) X(attachment) X(invalidate) \
     X(read) X(wait) X(fence) X(draw) X(blit) X(clear) X(swap) X(upload) X(map) X(unmap) \
     X(stream_vertex) X(query_begin) X(query_end) X(query_read) X(bind_buffer) X(attrib) X(program) \
-    X(mipmap) X(flush) X(finish) X(texture_upload) X(texture_orphan)
+    X(mipmap) X(flush) X(finish) X(texture_upload)
 #define GL_AUDIT_ENUM(name) GL_AUDIT_##name,
 enum gl_audit_op { GL_AUDIT_OPS(GL_AUDIT_ENUM) GL_AUDIT_COUNT };
 #undef GL_AUDIT_ENUM
@@ -568,8 +861,11 @@ static gl_audit_span *gl_audit_begin(enum gl_audit_op op, const char *name, unsi
     return span;
 }
 
+static void gl_pass_barrier(enum gl_audit_op op);
+
 #define AUDIT_GL(op, name, amount, call) do { \
     gl_audit_span *span = gl_audit.frames ? gl_audit_begin(GL_AUDIT_##op, name, __LINE__, amount) : NULL; \
+    if (void_verbose && (GL_AUDIT_##op == GL_AUDIT_flush || GL_AUDIT_##op == GL_AUDIT_finish)) gl_pass_barrier(GL_AUDIT_##op); \
     call; \
     if (span) span->end_ns = gl_audit_now(); \
 } while (0)
@@ -579,6 +875,91 @@ static gl_audit_span *gl_audit_begin(enum gl_audit_op op, const char *name, unsi
     if (span) span->end_ns = gl_audit_now(); \
     result; \
 })
+
+static void gl_pass_end(void)
+{
+    if (!G.pass.active) return;
+    if (G.pass.count < 128) G.pass.rows[G.pass.count++] = G.pass.current;
+    else ++G.pass.dropped;
+    G.pass.active = 0;
+}
+
+static void gl_pass_begin(GLuint fbo, const char *reason)
+{
+    if (!void_verbose) return;
+    if (G.pass.active && G.pass.current.fbo == fbo) return;
+    gl_pass_end();
+    h5r_gl_pass_begin(&G.pass.current, fbo, reason);
+    G.pass.active = 1;
+}
+
+static void gl_pass_barrier(enum gl_audit_op op)
+{
+    ++G.pass.flushes;
+    if (!G.pass.active) return;
+    GLuint fbo = G.pass.current.fbo;
+    gl_pass_end();
+    gl_pass_begin(fbo, op == GL_AUDIT_flush ? "after-flush" : "after-finish");
+}
+
+static void gl_pass_bind(GLenum target, GLuint fbo)
+{
+    if (void_verbose) {
+        ++G.pass.binds;
+        if (target != GL_DRAW_FRAMEBUFFER && G.pass.read != fbo) {
+            ++G.pass.read_switches;
+            G.pass.read = fbo;
+        }
+        if (target != GL_READ_FRAMEBUFFER) gl_pass_begin(fbo, "bind");
+    }
+    glBindFramebuffer(target, fbo);
+}
+#undef glBindFramebuffer
+#define glBindFramebuffer gl_pass_bind
+
+static void gl_pass_discard(uint32_t mask)
+{
+    GLenum attachments[3];
+    GLsizei count = 0;
+    if (mask & 1) attachments[count++] = GL_COLOR_ATTACHMENT0;
+    if (mask & 2) attachments[count++] = GL_DEPTH_ATTACHMENT;
+    if (mask & 4) attachments[count++] = GL_STENCIL_ATTACHMENT;
+    if (!count) return;
+    AUDIT_GL(invalidate, "glInvalidateFramebuffer", 0, glInvalidateFramebuffer(GL_FRAMEBUFFER, count, attachments));
+    if (void_verbose && G.pass.active) h5r_gl_pass_invalidate(&G.pass.current, mask);
+}
+
+static void gl_pass_report(void)
+{
+    if (!void_verbose) return;
+    gl_pass_end();
+    if (G.frame < 8 || !(G.frame % 120)) {
+        LOGGL("attachment-frame %llu passes=%u dropped=%u binds=%u read-switches=%u blits=%u reads=%u flushes=%u early-discard=%u skipped-reopen=%u released-depth=%u replaced-depth=%u replaced-colour=%u; masks C=1 D=2 S=4; loads/stores/implicit-resolves are conservative opportunities, not hardware counts",
+            (unsigned long long)G.frame, G.pass.count + G.pass.dropped, G.pass.dropped,
+            G.pass.binds, G.pass.read_switches, G.pass.blits, G.pass.reads, G.pass.flushes,
+            G.pass.early_discards, G.pass.skipped_reopens,
+            G.pass.released_depth, G.pass.replaced_depth, G.pass.replaced_color);
+        for (unsigned n = 0; n < G.pass.count; ++n) {
+            const h5r_gl_pass *p = &G.pass.rows[n];
+            uint32_t mask = !p->fbo || p->fbo == G.read_fbo ? 1u : 0u;
+            GLuint color = 0, depth = 0;
+            GLsizei samples = 0;
+            for (int i = 0; i < G.fbo_count; ++i) if (G.fbos[i].fbo == p->fbo) {
+                color = G.fbos[i].color; depth = G.fbos[i].depth_rb; samples = G.fbos[i].samples;
+                mask = (color ? 1u : 0u) | (depth ? 6u : 0u);
+                break;
+            }
+            LOGGL("attachment-pass %llu/%u fbo=%u color=%u depth=%u requested=%d load-possible=%u store-possible=%u implicit-resolve-possible=%u invalid-end=%u full-replaced=%u draws=%u clears=%u invalidates=%u reason=%s",
+                (unsigned long long)G.frame, n, p->fbo, color, depth, samples,
+                h5r_gl_pass_loads(p, mask), h5r_gl_pass_stores(p, mask),
+                samples > 0 && color && !(p->invalid & 1), p->invalid, p->killed_at_start,
+                p->draws, p->clears, p->invalidates, p->reason);
+        }
+    }
+    GLuint read = G.pass.read;
+    memset(&G.pass, 0, sizeof G.pass);
+    G.pass.read = read;
+}
 
 static void gl_audit_frame(int swapped)
 {
@@ -659,10 +1040,12 @@ static int make_surface(void)
             }
         } else LOGGL("presenting into window %ux%u (serial %u)", ANativeWindow_getWidth(window), ANativeWindow_getHeight(window), serial);
         G.swap_applied = -1;
+        atomic_store(&gl_slots_new_surface, 1);
     } else eglMakeCurrent(G.display, G.pbuffer, G.pbuffer, G.context);
     void_android_window_ack(serial);
     G.cur_fbo = (GLuint)-1;
     h5r_pace_reset();
+    h5r_slots_reset();
     return G.surface != EGL_NO_SURFACE;
 }
 
@@ -673,15 +1056,20 @@ static void follow_window(void)
     if (serial != G.window_serial || (current != NULL) != (G.window != NULL)) make_surface();
 }
 
-/* GL needs its context on this thread; the guest calls Direct3D from its main thread. */
-static void own_thread(void)
+/* Keep context migration's spills and reply path off the ordinary draw. */
+static void __attribute__((noinline, cold)) move_context(pid_t self)
 {
-    pid_t self = gettid();
-    if (self == G.thread) return;
     static int logged;
     if (logged++ < 5) LOGGL("Direct3D called from thread %d (the context is on %d): context moved", (int)self, (int)G.thread);
     if (eglMakeCurrent(G.display, G.surface != EGL_NO_SURFACE ? G.surface : G.pbuffer,
             G.surface != EGL_NO_SURFACE ? G.surface : G.pbuffer, G.context)) G.thread = self;
+}
+
+/* GL needs its context on this thread; the guest calls Direct3D from its main thread. */
+static void own_thread(void)
+{
+    pid_t self = gettid();
+    if (self != G.thread) move_context(self);
 }
 
 static int has_ext(const char *name)
@@ -695,9 +1083,12 @@ static int has_ext(const char *name)
     return 0;
 }
 
+static uint32_t ring_turns;        /* of all rings, also of those made again */
+
 static int ring_create(gl_ring *r, GLenum target, uint32_t chunk_size, uint32_t chunks, uint32_t align)
 {
     memset(r, 0, sizeof *r);
+    r->turn[0] = ++ring_turns;
     if (!chunk_size || !chunks || chunks > RING_CHUNKS) return 0;
     r->target = target;
     r->chunk_size = chunk_size;
@@ -730,6 +1121,46 @@ static int ring_create(gl_ring *r, GLenum target, uint32_t chunk_size, uint32_t 
  * second leave of a chunk this draw still uses fails the put. Fences are queued
  * only after the last draw of gl_draw. Draws that do not switch chunks add none. */
 static int hold_ring_fences;
+
+/* With the worker a left chunk is free when its frame is done. One frame can need more than the whole ring: while a
+ * map loads the game draws it 100 times without a present. glFinish for every chunk then left the GPU without work
+ * each time. So from the RING_FENCE_FROM-th chunk a frame leaves, each gets a fence, and the reuse waits for the
+ * first fence behind the chunk's last reader while the later work stays queued. A draw may read a chunk that is left
+ * already (ring_vertices); `cover` then names the chunk that was open at that draw. Ordinary frames leave fewer
+ * chunks and get no fence. */
+enum { RING_FENCE_FROM = 3 };
+static int ring_fences;                 /* 0: the marker gles-ring-finish-original */
+static struct { uint64_t frame, ns; unsigned waits, finishes, frames; } ring_waits;
+
+static uint32_t ring_number(const gl_ring *r) { return r == &G.stream ? 0u : r == &G.uniforms ? 1u : UINT32_MAX; }
+
+static void ring_waited(uint64_t ns, int finish)
+{
+    ring_waits.frame = G.frame;
+    ring_waits.ns += ns;
+    ++ring_waits.waits;
+    ring_waits.finishes += finish != 0;
+}
+
+static void ring_left(gl_ring *r, uint32_t chunk)
+{
+    const uint32_t ring = ring_number(r);
+    if (ring_waits.waits && ring_waits.frame != G.frame) {
+        const unsigned n = ++ring_waits.frames;
+        if (n <= 8 || !(n & (n - 1)))
+            LOGGL("stream ring: a frame used it more than once: %u waits, %u of them glFinish, %.0f ms (%u such frames)",
+                  ring_waits.waits, ring_waits.finishes, (double)ring_waits.ns / 1e6, n);
+        ring_waits.ns = ring_waits.waits = ring_waits.finishes = 0;
+    }
+    r->fence_frame[chunk] = G.frame;
+    r->cover[chunk] = (uint8_t)chunk;
+    if (!ring_fences || ring == UINT32_MAX) return;
+    if (r->leave_frame != G.frame) { r->leave_frame = G.frame; r->leaves = 0; }
+    if (++r->leaves < RING_FENCE_FROM) return;
+    h5q_ring_fence(ring, chunk);
+    r->fenced |= 1u << chunk;
+}
+
 struct held_leave { gl_ring *ring; uint32_t chunk; };
 enum { HELD_LEAVES = RING_CHUNKS + 8 };
 static struct held_leave held_leave[HELD_LEAVES];
@@ -755,7 +1186,7 @@ static void held_fence_flush(void)
         gl_ring *r = held_leave[i].ring;
         uint32_t chunk = held_leave[i].chunk;
         if (!r || chunk >= r->chunks) continue;
-        if (h5q_active) { r->fence_frame[chunk] = G.frame; continue; }
+        if (h5q_active) { ring_left(r, chunk); continue; }
         if (r->fence[chunk]) glDeleteSync(r->fence[chunk]);
         r->fence[chunk] = AUDIT_GL_RESULT(GLsync, fence, "glFenceSync", 0, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
     }
@@ -770,9 +1201,24 @@ static void ring_worker_reuse(gl_ring *r, uint32_t next)
      * frame is still pending (including the current unclosed frame), finish the
      * FIFO before the CPU overwrites mapped bytes. Do not advance the global
      * watermark: later draws can still be recorded with the same G.frame. */
-    if (serial > completed)
-        AUDIT_GL(finish, "glFinish (ring reuse)", 0, glFinish());
+    if (serial > completed) {
+        const uint64_t start = h5q_now_ns();
+        uint32_t last = r->cover[next];
+        while (last != r->chunk && !(r->fenced >> last & 1u)) last = (last + 1u) % r->chunks;
+        const int fence = (int)(r->fenced >> last & 1u);
+        if (fence) {
+            const uint32_t n = r->chunks, reach = (last + n - next) % n;
+            h5q_ring_wait(ring_number(r), last);
+            for (uint32_t i = 0; i <= reach; ++i) {     /* all the chunks up to it whose readers it covers are free */
+                const uint32_t c = (next + i) % n;
+                if ((r->cover[c] + n - next) % n <= reach) r->fence_frame[c] = 0;
+            }
+        } else
+            AUDIT_GL(finish, "glFinish (ring reuse)", 0, glFinish());
+        ring_waited(h5q_now_ns() - start, !fence);
+    }
     r->fence_frame[next] = 0;
+    r->fenced &= ~(1u << next);
 }
 
 /* Leaving a chunk records what was drawn from it; entering waits for completion.
@@ -783,7 +1229,7 @@ static int ring_next_chunk(gl_ring *r)
     int deferred = ring_leave_held(r, chunk, next);
     if (deferred < 0) return 0;
     if (!deferred) {
-        if (h5q_active) r->fence_frame[chunk] = G.frame;
+        if (h5q_active) ring_left(r, chunk);
         else
         {
             if (r->fence[chunk]) glDeleteSync(r->fence[chunk]);
@@ -804,14 +1250,18 @@ static int ring_next_chunk(gl_ring *r)
         r->fence[next] = 0;
     }
     r->chunk = next;
+    r->turn[next] = ++ring_turns;
     r->used = next * r->chunk_size;
-    if (r == &G.ib) ++G.ib_epoch[next];
-    if (r == &G.uniforms) memset(G.last_block_size, 0, sizeof G.last_block_size);
+    if (r == &G.uniforms) {
+        memset(G.last_block_size, 0, sizeof G.last_block_size);
+        memset(G.constant_bound, 0, sizeof G.constant_bound);
+        ++G.uniform_epoch;
+    }
     return 1;
 }
 
-/* `size` bytes into the ring; returns the offset (UINT32_MAX when larger than a chunk). */
-static uint32_t ring_put_ordered(gl_ring *r, const void *data, uint32_t size, const uint32_t *order, uint32_t stride)
+/* The next `size` bytes of the ring; returns the offset (UINT32_MAX when larger than a chunk). */
+static uint32_t ring_take(gl_ring *r, uint32_t size)
 {
     uint32_t aligned = (size + r->align - 1) / r->align * r->align;
     if (aligned > r->chunk_size) return UINT32_MAX;
@@ -823,28 +1273,87 @@ static uint32_t ring_put_ordered(gl_ring *r, const void *data, uint32_t size, co
            writing, retaining the ring's failure/skip behavior. */
         if (at + aligned > (r->chunk + 1) * r->chunk_size) return UINT32_MAX;
     }
+    r->used = at + aligned;
+    return at;
+}
+
+/* `size` bytes into the ring; returns the offset (UINT32_MAX when larger than a chunk), a multiple of `unit` when not 0. */
+static uint32_t ring_put_ordered(gl_ring *r, const void *data, uint32_t size, const uint32_t *order, uint32_t stride, uint32_t unit)
+{
+    uint32_t at = ring_take(r, size + unit);
+    if (at == UINT32_MAX) return UINT32_MAX;
+    if (unit) at = (at + unit - 1u) / unit * unit;
     uint8_t *dst = r->ptr ? r->ptr + at : NULL;
     if (!r->ptr) {
         AUDIT_GL(bind_buffer, "glBindBuffer", 0, glBindBuffer(GL_COPY_WRITE_BUFFER, r->name));
         /* No GL_MAP_INVALIDATE_RANGE_BIT: with it Qualcomm's driver garbles bytes outside the range that queued draws still read (The Sims 2, Adreno 650/735, 2026-11-22; wiki note 23). */
         dst = (uint8_t *)AUDIT_GL_RESULT(void *, map, "glMapBufferRange", (GLsizeiptr)size, glMapBufferRange(GL_COPY_WRITE_BUFFER, (GLintptr)at, (GLsizeiptr)size,
             GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT));
-        if (!dst) return UINT32_MAX;
+        if (!dst) { r->used = at; return UINT32_MAX; }
     }
     /* Sparse vertices go straight to mapped storage, avoiding a second full
      * copy from the shared draw layer's scratch array (as the old GL layer). */
-    if (order) {
-        for (uint32_t i = 0; i < size / stride; ++i)
-            memcpy(dst + (size_t)i * stride, (const uint8_t *)data + (size_t)order[i] * stride, stride);
-    } else memcpy(dst, data, size);
+    if (order) h5r_gather_copy(dst, (const uint8_t *)data, order, size / stride, stride);
+    else memcpy(dst, data, size);
     if (!r->ptr) AUDIT_GL_RESULT(GLboolean, unmap, "glUnmapBuffer", 0, glUnmapBuffer(GL_COPY_WRITE_BUFFER));
-    r->used = at + aligned;
     return at;
 }
 
 static uint32_t ring_put(gl_ring *r, const void *data, uint32_t size)
 {
-    return ring_put_ordered(r, data, size, NULL, 0);
+    return ring_put_ordered(r, data, size, NULL, 0, 0);
+}
+
+/* `count` indices to write-only memory, with the smallest and the largest of them: the source is read once.
+ * no_builtin: clang turns the stores into a memcpy before a loop that reads everything again. */
+#ifdef __clang__
+__attribute__((no_builtin("memcpy", "memmove")))
+#endif
+static void index_copy(uint8_t *restrict dst, const uint8_t *restrict src, uint32_t isize, uint32_t count,
+                       uint32_t *lo_out, uint32_t *hi_out)
+{
+    uint32_t lo = UINT32_MAX, hi = 0;
+    if (isize == 2) {
+        const uint16_t *restrict in = (const uint16_t *)src;
+        uint16_t *restrict out = (uint16_t *)dst;
+        uint16_t low = UINT16_MAX, high = 0;          /* 16-bit lanes: eight indices a step */
+#ifdef __clang__
+#pragma clang loop vectorize(enable) interleave_count(4)
+#endif
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint16_t v = in[i];
+            out[i] = v; low = v < low ? v : low; high = v > high ? v : high;
+        }
+        if (count) { lo = low; hi = high; }
+    } else {
+        const uint32_t *restrict in = (const uint32_t *)src;
+        uint32_t *restrict out = (uint32_t *)dst;
+#ifdef __clang__
+#pragma clang loop vectorize(enable) interleave_count(4)
+#endif
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t v = in[i];
+            out[i] = v; lo = v < lo ? v : lo; hi = v > hi ? v : hi;
+        }
+    }
+    *lo_out = lo;
+    *hi_out = hi;
+}
+
+/* 1: the indices of a draw from the user-geometry pool go into the stream ring where their range is looked for
+ * (h5r_draw.c stream_pool_indices), not in a second pass in gl_draw. Only with a persistently mapped ring.
+ * Marker gles-index-copy-original: two passes, as before. */
+int h5r_gles_index_copy;
+
+/* The ring offset of the copy, or UINT32_MAX (nothing written; the caller scans and gl_draw copies). Until its
+ * draw is recorded nothing else enters the stream ring: such a draw streams no vertices. */
+uint32_t h5r_gles_place_indices(const void *src, uint32_t isize, uint32_t count, uint32_t *lo, uint32_t *hi)
+{
+    if (!G.stream.ptr) return UINT32_MAX;
+    own_thread();
+    uint32_t at = ring_take(&G.stream, count * isize);
+    if (at != UINT32_MAX) index_copy(G.stream.ptr + at, (const uint8_t *)src, isize, count, lo, hi);
+    return at;
 }
 
 static int gles_submit_enabled(int automatic, int override)
@@ -852,28 +1361,18 @@ static int gles_submit_enabled(int automatic, int override)
     return override >= 0 ? override != 0 : automatic != 0;
 }
 
-/* W65: at the sustained 1900.8 MHz game policy on Adreno 735, inline
- * submission improves both adventure and battle throughput. Keep the existing
- * automatic worker policy on other GPUs; explicit options/markers still win. */
-static int gles_inline_default(const char *renderer)
-{
-    return renderer && !strcmp(renderer, "Adreno (TM) 735");
-}
-
-static int gles_worker_default(const char *renderer)
-{
-#ifndef HOMM5_LEGACY_UI
-    /* ToE has pooled resource creation and worker-owned frame completion. */
-    return !gles_inline_default(renderer);
-#else
-    return renderer && strstr(renderer, "Adreno") && !gles_inline_default(renderer);
-#endif
-}
-
 static int gl_init(h5r_device *d)
 {
+    h5q_event_watch_enabled = !gles_pool_marker("gles-no-event-watch");
+    h5q_event_watch_legacy = gles_pool_marker("gles-old-event-watch");
+    h5q_event_block_enabled = h5q_event_watch_enabled && !h5q_event_watch_legacy &&
+        !gles_pool_marker("gles-no-event-block");
+    h5q_event_verbose = void_verbose;
+    h5q_batch = !gles_pool_marker("submit-wake-original");
+    LOGGL("submit wake original=%d", !h5q_batch);
+    memset(&h5q_event_timing, 0, sizeof h5q_event_timing);
     /* Precedence, lowest to highest:
-       default (ToE: worker except Adreno 735; legacy: worker on other Adreno GPUs),
+       default (pooled worker in every edition),
        launcher option PORT_OPTION_GLES_SUBMIT_THREAD ("auto" default, "1"/"true" on, "0"/"false" off),
        environment HOMM5_GLES_SUBMIT=0/1 (developer),
        userdata/threaded-submit,
@@ -906,6 +1405,22 @@ static int gl_init(h5r_device *d)
     if (submit_override != 0) h5q_start();
     (void)d;
     memset(&G, 0, sizeof G);
+    G.constant_cache = !gles_pool_marker("gles-no-constant-cache");
+    int clock_each = gles_pool_marker("gles-submit-clock-original");
+    atomic_store_explicit(&h5q_clock_each, clock_each, memory_order_relaxed);
+    LOGGL("submit clock original=%d: read after %s", clock_each, clock_each ? "every command" : "32 commands and before a wait");
+    G.early_depth_discard = !gles_pool_marker("gles-no-early-depth-discard");
+    G.filter_fbo_check_every_pass = gles_pool_marker("gles-filter-fbo-check");
+    LOGGL("attachment policy: early-depth-discard %s", G.early_depth_discard ? "on" : "off");
+    int target_load_original = gles_pool_marker("gles-target-load-original");
+    G.target_load_new = !target_load_original;
+    LOGGL("[target-load] original=%d: texture targets %s", target_load_original, target_load_original ?
+        "store their depth and load their colour" : "drop dead depth and the colour a quad replaces");
+    LOGGL("filter-fbo-check %s", G.filter_fbo_check_every_pass ? "every-pass" : "first-use");
+    LOGGL("producer features: event-watch %s, constant-cache %s, event-watch-mode %s, event-block %s",
+        h5q_event_watch_enabled ? "on" : "off", G.constant_cache ? "on" : "off",
+        h5q_event_watch_enabled ? (h5q_event_watch_legacy ? "old" : "demand") : "off",
+        h5q_event_block_enabled && h5q_active ? "on" : "off");
     G.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     EGLBoolean initialized = G.display != EGL_NO_DISPLAY && eglInitialize(G.display, NULL, NULL);
     if (!initialized) {
@@ -949,40 +1464,11 @@ static int gl_init(h5r_device *d)
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     const char *version = (const char *)glGetString(GL_VERSION);
     LOGGL("%s / %s / %s", vendor, renderer, version);
+    char identity[200];
+    snprintf(identity, sizeof identity, "%s / %s / %s", vendor, renderer, version);
+    void_session_renderer("opengl-es", identity);
     h5pc_init();
-    h5r_gles_compact_pool = gles_compact_pool(vendor, renderer, version);
-    LOGGL("indexed pool policy: %s", h5r_gles_compact_pool ? "validated ranges, sparse gather" : "resident");
-    /* Auto needs a context to identify the GPU before handing it back inline. */
-    h5r_gles_adreno = renderer && strstr(renderer, "Adreno") != NULL;
-    /* The isolated flush-skip trial was slower; keep the GPU kick, on the worker. */
-    if (h5q_active && !gles_submit_enabled(gles_worker_default(renderer), submit_override)) {
-        /* Context creation was on the worker. Resume the selected inline path. */
-        eglMakeCurrent(G.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        h5q_stop();
-        eglMakeCurrent(G.display, G.surface != EGL_NO_SURFACE ? G.surface : G.pbuffer,
-            G.surface != EGL_NO_SURFACE ? G.surface : G.pbuffer, G.context);
-    }
-    LOGGL("driver-submit worker %s (auto %s (gpu=%s), source %s)", h5q_active ? "on" : "off",
-        gles_inline_default(renderer) ? "inline Adreno 735" :
-#ifndef HOMM5_LEGACY_UI
-        "ToE worker (async resources/completion)",
-#else
-        "Adreno-only",
-#endif
-        renderer ? renderer : "unknown",
-        submit_source);
-    /* Upload coalescing is ToE inline Mali only. Preserve the existing
-     * worker FIFO/lifetimes and every other GPU's upload policy. */
-    h5r_upload_coalescing = 0;
-#ifndef HOMM5_LEGACY_UI
-    {
-        char path[1024];
-        int len = submit_dir ? snprintf(path, sizeof path, "%s/gles-upload-coalesce", submit_dir) : -1;
-        int coalesce = len > 0 && (size_t)len < sizeof path && access(path, F_OK) == 0;
-        h5r_upload_coalescing = !h5q_active && renderer && strstr(renderer, "Mali") && coalesce;
-    }
-#endif
-    LOGGL("texture uploads: %s", h5r_upload_coalescing ? "coalesced (inline Mali)" : "immediate");
+    LOGGL("driver-submit worker %s (auto pooled worker, source %s)", h5q_active ? "on" : "off", submit_source);
     if (h5q_active)
         for (unsigned k = 0; k < H5Q_POOL_COUNT; ++k) h5q_pool_refill(k);
     G.has_aniso = has_ext("GL_EXT_texture_filter_anisotropic");
@@ -1011,15 +1497,6 @@ static int gl_init(h5r_device *d)
     d3d_gl_limits.max_draw_buffers = 1;
     d3d_gl_limits.max_anisotropy = G.max_aniso;
     G.buffer_storage = has_ext("GL_EXT_buffer_storage") ? (h5r_buffer_storage_fn)eglGetProcAddress("glBufferStorageEXT") : NULL;
-    h5r_gles_direct_ib = 0;
-    if (h5r_gles_adreno && G.buffer_storage) {
-        char path[1024];
-        const char *dir = void_data_dir();
-        int len = dir ? snprintf(path, sizeof path, "%s/direct-ib", dir) : -1;
-        if (len > 0 && (size_t)len < sizeof path && access(path, F_OK) == 0) h5r_gles_direct_ib = 1;
-    }
-    if (h5r_gles_adreno) LOGGL("Adreno: event-query glFlush %s, direct index ring %s",
-        "on", h5r_gles_direct_ib ? "on" : "off");
     gl_audit_open();
     GLint align = 256;
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align);
@@ -1048,6 +1525,26 @@ static int gl_init(h5r_device *d)
     LOGGL("GLES 3.%d, ASTC %s, anisotropy %.0f, UBO align %u, rings %s, dynamic buffers %s", G.gles_minor,
         G.has_astc ? "yes" : "no", G.max_aniso, G.uniforms.align, G.uniforms.ptr ? "persistent" : "mapped per block",
         G.buffer_storage ? "persistent, versioned" : "mapped unsynchronized");
+    int pool_upload_original = gles_pool_marker("gles-pool-upload-original");
+    h5r_gles_pool_ranges = G.buffer_storage && !pool_upload_original;
+    LOGGL("pool upload original=%d: %s", !h5r_gles_pool_ranges, h5r_gles_pool_ranges ? "the pages a draw reads" :
+        pool_upload_original ? "every written page (marker)" : "every written page (no persistent buffers)");
+    gles_loading_gather = !gles_pool_marker("loading-gather-original");
+    LOGGL("loading gather original=%d", !gles_loading_gather);
+    int page_fine = gles_pool_marker("gles-pool-page-fine");
+    h5r_buffer_page = h5r_gles_pool_ranges && page_fine ? H5R_PAGE_FINE : H5R_PAGE_COARSE;
+    LOGGL("pool page fine=%d: %u bytes", page_fine, h5r_buffer_page);
+    h5r_gles_index_copy = G.stream.ptr && !gles_pool_marker("gles-index-copy-original");
+    LOGGL("index copy original=%d: %s", !h5r_gles_index_copy, h5r_gles_index_copy ? "the range is found while copying" :
+        "a scan, then the copy");
+    ring_fences = !gles_pool_marker("gles-ring-finish-original");
+    LOGGL("stream ring: glFinish original=%d", !ring_fences);
+    G.kept.evict = -1;
+    G.kept.enabled = G.buffer_storage && !gles_pool_marker("gather-place-original");
+    G.base_vertex = G.gles_minor >= 2 && !gles_pool_marker("gles-base-vertex-original");
+    G.twice = !gles_pool_marker("gather-twice-original");
+    LOGGL("gathered draws: vertices %s; streamed vertices: %s", G.kept.enabled ? "stay on the GPU while nobody writes them" :
+        "copied for every draw", G.base_vertex ? "a base vertex" : "an attribute offset a draw");
     gl_check("init");
     return 1;
 }
@@ -1055,9 +1552,8 @@ static int gl_init(h5r_device *d)
 static void gl_shutdown(h5r_device *d)
 {
     (void)d;
-    h5r_discard_uploads();
-    h5r_upload_coalescing = 0;
     if (G.display == EGL_NO_DISPLAY) return;
+    h5r_buffer_page = H5R_PAGE_COARSE;               /* the next backend chooses for its own buffers */
     h5q_async_cleanup();
     for (int i = 0; i < G.fbo_count; ++i) h5q_validation_release(G.fbos[i].validation);
     eglMakeCurrent(G.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -1076,11 +1572,11 @@ static void gl_shutdown(h5r_device *d)
             free(s);
             s = next;
         }
+        gl_program *p = G.programs[b];
+        while (p) { gl_program *next = p->next; free(p); p = next; }
     }
     free(G.samplers);
-    h5r_gles_compact_pool = 0;
-    h5r_gles_adreno = 0;
-    h5r_gles_direct_ib = 0;
+    h5r_gles_compact_pool = h5r_gles_geometry_sample = 0;
     gl_audit_close();
     memset(&G, 0, sizeof G);
 }
@@ -1178,6 +1674,7 @@ static int gl_image_create(h5r_device *d, h5r_image *img)
         else AUDIT_GL(renderbuffer, "glRenderbufferStorage", img->bytes, glRenderbufferStorage(GL_RENDERBUFFER, t->internal, (GLsizei)img->width, (GLsizei)img->height));
         GLenum e = glGetError();
         if (e) {
+            if (e == GL_CONTEXT_LOST) h5r_renderer_failed(1, "OpenGL ES depth allocation: context lost");
             LOGGL("depth surface %ux%u: GL error %04X", img->width, img->height, e);
             AUDIT_GL(delete_renderbuffers, "glDeleteRenderbuffers", 1, glDeleteRenderbuffers(1, &t->rb));
             free(t);
@@ -1209,6 +1706,7 @@ static int gl_image_create(h5r_device *d, h5r_image *img)
     } else
     e = glGetError();
     if (e) {
+        if (e == GL_CONTEXT_LOST) h5r_renderer_failed(1, "OpenGL ES texture allocation: context lost");
         LOGGL("texture %ux%u levels %u %s: GL error %04X", img->width, img->height, img->levels, h5r_gpu_name(img->gpu), e);
         bind_unit_texture(31, t->target, 0);
         AUDIT_GL(delete_textures, "glDeleteTextures", 1, glDeleteTextures(1, &t->name));
@@ -1251,16 +1749,6 @@ static void gl_image_destroy(h5r_device *d, h5r_image *img)
     img->backend = NULL;
 }
 
-/* Renaming only a fully replaced, single-level 2D image needs no content
- * preservation. GL retains the old storage for submitted draws after deletion. */
-static int gl_upload_can_orphan(const h5r_image *img, const gl_tex *t, uint32_t level,
-    uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t depth)
-{
-    return h5r_upload_coalescing && t->sampled_frame && t->sampled_frame - 1u > G.completed &&
-        t->target == GL_TEXTURE_2D && img->levels == 1 && !img->render_target && !img->depth_stencil &&
-        img->bytes <= (8u << 20) && !level && !x && !y && w == img->width && h == img->height && depth == 1;
-}
-
 static void gl_image_upload(h5r_device *d, h5r_image *img, uint32_t face, uint32_t level, uint32_t x, uint32_t y,
     uint32_t w, uint32_t h, uint32_t depth, const void *data, uint32_t pitch, uint32_t slice)
 {
@@ -1269,21 +1757,6 @@ static void gl_image_upload(h5r_device *d, h5r_image *img, uint32_t face, uint32
     if (!t || !t->name) return;
     if (h5q_validation_failed(t->validation)) return;
     own_thread();
-    if (gl_upload_can_orphan(img, t, level, x, y, w, h, depth)) {
-        h5r_image next = *img;
-        next.backend = NULL;
-        /* Allocate first: failure leaves the old image usable. Deleting its
-         * GL name retires storage after submitted draws, without a CPU wait. */
-        if (gl_image_create(d, &next)) {
-            gl_image_destroy(d, img);
-            img->backend = next.backend;
-            t = (gl_tex *)img->backend;
-            if (gl_audit.frames) {
-                ++gl_audit.counts[GL_AUDIT_texture_orphan];
-                gl_audit.amounts[GL_AUDIT_texture_orphan] += img->bytes;
-            }
-        }
-    }
     bind_scratch(t);
     GLenum target = t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : t->target;
     if (gl_audit.frames) {
@@ -1347,7 +1820,6 @@ static int gl_try_image_upload_guest(h5r_device *d, h5r_image *img, uint32_t fac
 static void gl_image_mips(h5r_device *d, h5r_image *img)
 {
     (void)d;
-    h5r_image_flush_uploads(img);
     gl_tex *t = (gl_tex *)img->backend;
     if (!t || !t->name || t->compressed) return;
     own_thread();
@@ -1399,7 +1871,16 @@ static GLuint fbo_for(GLuint color, GLenum ctarget, uint32_t face, uint32_t leve
     G.fbos[G.fbo_count].color = color; G.fbos[G.fbo_count].ctarget = ctarget; G.fbos[G.fbo_count].face = face;
     G.fbos[G.fbo_count].level = level; G.fbos[G.fbo_count].depth_rb = depth_rb; G.fbos[G.fbo_count].samples = samples;
     G.fbos[G.fbo_count].fbo = fbo;
+    G.fbos[G.fbo_count].filter_ok = 0;
     ++G.fbo_count;
+    if (void_verbose) {
+        gl_pass_samples args = { fbo, color, depth_rb, samples };
+        if (h5q_active) {
+            gl_pass_samples *p = h5q_begin(gl_pass_samples_run, sizeof *p);
+            *p = args;
+            h5q_end(p, 0);
+        } else gl_pass_samples_run(&args);
+    }
     G.cur_fbo = fbo;
     return fbo;
 }
@@ -1407,8 +1888,6 @@ static GLuint fbo_for(GLuint color, GLenum ctarget, uint32_t face, uint32_t leve
 /* The framebuffer of a colour target and an optional depth surface; the target's size. */
 static GLuint target_fbo(const h5r_target *c, const h5r_target *z, uint32_t *w, uint32_t *h)
 {
-    if (c && c->img) h5r_image_flush_uploads(c->img);
-    if (z && z->img) h5r_image_flush_uploads(z->img);
     gl_tex *ct = c && c->img ? (gl_tex *)c->img->backend : NULL;
     gl_tex *zt = z && z->img ? (gl_tex *)z->img->backend : NULL;
     GLuint color = ct ? ct->name : 0, depth = zt ? zt->rb : 0;
@@ -1450,8 +1929,131 @@ static void bind_targets(h5r_device *d, h5r_target c[4], h5r_target *z)
         AUDIT_GL(framebuffer, "glBindFramebuffer", fbo, glBindFramebuffer(GL_FRAMEBUFFER, fbo));
         G.cur_fbo = fbo;
         ++d->frame_passes;
+        G.color_fresh = 1;
     }
     G.target_w = w; G.target_h = h;
+}
+
+/* ------------------------------------------- loads and stores of texture targets */
+/* A tiler writes every attachment of a pass back to memory at its end and reads it again at the start of the next
+ * one unless told otherwise. The engine's texture targets (the shadow textures, the reflection) share one depth
+ * surface per size that no pass reads from an earlier one, and the shadow atlas starts each frame as a copy of the
+ * static shadow texture over all of its pixels. Three facts, each known before the GPU is told, none of them a guess:
+ *   1. the game sets another depth surface, and this one was made with Discard = TRUE: its contents are over;
+ *   2. a clear replaces every plane of a depth surface that the pass still open (another colour target) has attached;
+ *   3. a draw is about to write every channel of every pixel of a target nothing was drawn into since it was bound.
+ * Marker gles-target-load-original: as before. */
+static void target_load_logged(int kind, uint32_t w, uint32_t h)
+{
+    static const char *const text[3] = { "depth set aside", "depth replaced by a clear", "colour replaced by a quad" };
+    static unsigned logged;
+    if (logged & 1u << kind) return;
+    logged |= 1u << kind;
+    LOGGL("[target-load] first %s: %ux%u", text[kind], w, h);
+}
+
+/* The entry of the bound framebuffer when it draws into another colour target with this depth surface. */
+static int open_pass_with_depth(GLuint depth_rb)
+{
+    for (int i = 0; depth_rb && i < G.fbo_count; ++i)
+        if (G.fbos[i].fbo == G.cur_fbo) return G.fbos[i].depth_rb == depth_rb ? i : -1;
+    return -1;
+}
+
+/* Direct3D leaves such contents undefined, but a PC driver keeps them: one frame shows it, the next ones store. */
+static void gl_dead_depth(gl_tex *z, int cleared)
+{
+    if (!z || !z->left_dead) return;
+    z->left_dead = 0;
+    if (cleared || G.discard_reused) return;
+    G.discard_reused = 1;
+    LOGGL("[target-load] a Discard depth %ux%u is used again without a clear: these surfaces are stored from now on", z->width, z->height);
+}
+
+void h5r_gles_depth_released(h5r_device *d, h5r_image *img)
+{
+    (void)d;
+    gl_tex *z = (gl_tex *)img->backend;
+    if (!G.target_load_new || G.discard_reused || !z || open_pass_with_depth(z->rb) < 0) return;
+    own_thread();
+    gl_pass_discard(6);
+    z->left_dead = 1;
+    ++G.pass.released_depth;
+    target_load_logged(0, z->width, z->height);
+}
+
+static void gl_depth_replaced(h5r_device *d, uint32_t count, uint32_t flags)
+{
+    const uint32_t *vp = d->st.viewport;
+    if (!G.target_load_new || count || d->st.rs[174]) return;
+    h5r_target c[4], zt;
+    h5r_targets(d, c, &zt);
+    gl_tex *z = zt.img ? (gl_tex *)zt.img->backend : NULL, *t = c[0].img ? (gl_tex *)c[0].img->backend : NULL;
+    uint32_t planes = zt.img && !zt.img->has_stencil ? 2u : 6u;
+    if (!z || !t || (flags & planes) != planes || t->width >> c[0].level != z->width || t->height >> c[0].level != z->height ||
+        t->samples != z->samples) return;
+    int32_t edges[4] = { (int32_t)vp[0], (int32_t)vp[1], (int32_t)(vp[0] + vp[2]), (int32_t)(vp[1] + vp[3]) };
+    h5r_scale_edges(d, edges);                         /* what gl_clear is about to do with the same viewport */
+    if (edges[0] || edges[1] || edges[2] != (int32_t)z->width || edges[3] != (int32_t)z->height) return;
+    int i = open_pass_with_depth(z->rb);
+    if (i < 0 || (G.fbos[i].color == t->name && G.fbos[i].face == c[0].face && G.fbos[i].level == c[0].level)) return;
+    gl_pass_discard(6);
+    ++G.pass.replaced_depth;
+    target_load_logged(1, z->width, z->height);
+}
+
+#define COPY_VS_HASH 0xA55C00EF40EB67AEull   /* position dp4 c10..c13, two uv sets (ToE 0x00F4BD88) */
+#define COPY_PS_HASH 0x47DFA9AAA7BCEC7Full   /* texture 0 times texture 1, alpha of texture 0 (ToE 0x00F62B68) */
+/* The engine's copy quad over the whole of a texture target, after apply_raster: no blending, no test, no mask. */
+static int gl_quad_replaces(h5r_device *d, const h5r_draw *draw, const h5r_target *c, const h5r_port_block *port)
+{
+    const gl_raster *r = &G.raster;
+    if (!draw->vs || !draw->ps || draw->vs->hash != COPY_VS_HASH || draw->ps->hash != COPY_PS_HASH) return 0;
+    if (!c->img || c->img->is_backbuffer || c->img->samples || draw->primitive != 4 || draw->count != 6 ||
+        !draw->indexed || draw->parts > 1 || draw->alpha_func || draw->up_vertex_order) return 0;
+    if (r->blend || r->color_mask != 15u || r->cull != 1 || r->depth_test || r->stencil_test || r->scissor_test ||
+        r->viewport[0] || r->viewport[1] || r->viewport[2] != G.target_w || r->viewport[3] != G.target_h) return 0;
+    const h5r_decl *decl = (const h5r_decl *)d->st.decl;
+    const h5r_buffer *vb = (const h5r_buffer *)d->st.streams[0], *ib = (const h5r_buffer *)d->st.indices;
+    const uint8_t *vertices = (const uint8_t *)draw->up_vertices, *indices = (const uint8_t *)draw->up_indices;
+    uint64_t bytes = draw->up_vertex_bytes;
+    uint32_t stride = draw->up_stride, at = 0;
+    int wide = draw->up_index32;
+    if (!vertices) {
+        if (!vb || !vb->shadow || d->st.stream_offset[0] > vb->size) return 0;
+        vertices = (const uint8_t *)GPTR(vb->shadow) + d->st.stream_offset[0];
+        bytes = vb->size - d->st.stream_offset[0];
+        stride = d->st.stream_stride[0];
+    }
+    if (!indices) {
+        wide = ib && ib->format == 102;
+        if (!ib || !ib->backend || !ib->shadow || ((uint64_t)draw->start + 6u) * (wide ? 4u : 2u) > ib->size) return 0;
+        indices = (const uint8_t *)GPTR(ib->shadow) + (size_t)draw->start * (wide ? 4u : 2u);
+    }
+    int found = 0;
+    for (int i = 0; decl && i < decl->count; ++i)
+        if (decl->el[i].usage == 0 && decl->el[i].usage_index == 0) {
+            found = decl->el[i].stream == 0 && decl->el[i].type == 2;   /* FLOAT3 */
+            at = decl->el[i].offset;
+        }
+    if (!found) return 0;
+    float v[6][4];
+    for (int i = 0; i < 6; ++i) {
+        uint32_t index;
+        if (wide) memcpy(&index, indices + 4 * i, 4);
+        else { uint16_t s; memcpy(&s, indices + 2 * i, 2); index = s; }
+        int64_t vertex = (int64_t)index + draw->base_vertex;
+        if (vertex < 0 || (uint64_t)vertex * stride + at + 12u > bytes) return 0;
+        float p[3];
+        memcpy(p, vertices + (uint64_t)vertex * stride + at, sizeof p);
+        for (int k = 0; k < 4; ++k) {
+            const float *m = d->st.vs_f[10 + k];
+            v[i][k] = p[0] * m[0] + p[1] * m[1] + p[2] * m[2] + m[3];
+        }
+        v[i][0] += port->flip[1] * v[i][3];
+        v[i][1] = v[i][1] * port->flip[0] + port->flip[2] * v[i][3];
+    }
+    return h5r_gl_quad_covers((const float (*)[4])v, G.target_w, G.target_h);
 }
 
 /* ------------------------------------------------------------- frame fences */
@@ -1530,6 +2132,7 @@ static void frames_close(void)
 /* ------------------------------------------------------------- buffers */
 static int buf_version_new(gl_buf *g)
 {
+    if (!g->count) gles_geometry_producer.invalid = 1;
     if (g->count == GL_BUF_VERSIONS) return -1;
     gl_buf_version *v = &g->v[g->count];
     const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT;
@@ -1582,60 +2185,9 @@ static void buffers_trim(void)
     }
 }
 
-/* Reserve `size` bytes in the index ring (a mirror of one dynamic index buffer). */
-static uint32_t ib_reserve(uint32_t size)
-{
-    gl_ring *r = &G.ib;
-    if (!r->name && !ring_create(r, GL_ELEMENT_ARRAY_BUFFER, 2u << 20, 16u, 4u)) return UINT32_MAX;
-    if (!r->ptr || size > r->chunk_size) return UINT32_MAX;
-    uint32_t aligned = (size + r->align - 1u) / r->align * r->align;
-    uint32_t at = (r->used + r->align - 1u) / r->align * r->align;
-    if (at + aligned > (r->chunk + 1u) * r->chunk_size) { if (!ring_next_chunk(r)) return UINT32_MAX; at = r->used; }
-    r->used = at + aligned;
-    return at;
-}
-
-static int ib_ring_live(const gl_buf *g)
-{
-    if (!g->ib_live || !G.ib.chunk_size) return 0;
-    uint32_t chunk = g->ib_at / G.ib.chunk_size;
-    /* Epoch match only means this slot has not been recycled. A draw can still
-     * read the mirror after the chunk was left, and that leave fence does not
-     * cover the later draw. The shadow or the buffer's own name is the fallback. */
-    return chunk == G.ib.chunk && g->ib_epoch == G.ib_epoch[chunk];
-}
-
-static int ib_ring_write(gl_buf *g, uint32_t offset, uint32_t size, const void *data, int mode)
-{
-    if (!h5r_gles_direct_ib || !g->index || !g->dynamic) return 0;
-    if (mode == H5R_WRITE_PLAIN) { g->ib_live = 0; return 0; }
-    if (mode == H5R_WRITE_DISCARD || !ib_ring_live(g)) {
-        uint32_t at = ib_reserve(g->size);
-        if (at == UINT32_MAX) { g->ib_live = 0; return 0; }
-        g->ib_live = 1;
-        g->ib_at = at;
-        g->ib_epoch = G.ib_epoch[at / G.ib.chunk_size];
-        g->ib_lo = 0;
-        g->ib_hi = 0;
-    }
-    if (!data || !size || offset >= g->size) return 1;
-    if (size > g->size - offset) size = g->size - offset;
-    if (size >= (1u << 20)) void_blocking_begin();
-    memcpy(G.ib.ptr + g->ib_at + offset, data, size);
-    if (size >= (1u << 20)) void_blocking_end();
-    if (!g->ib_hi && !g->ib_lo) { g->ib_lo = offset; g->ib_hi = offset + size; }
-    else if (offset > g->ib_hi || offset + size < g->ib_lo) {
-        /* Track only contiguous coverage; gaps must use the canonical shadow. */
-        g->ib_lo = offset; g->ib_hi = offset + size;
-    } else {
-        if (offset < g->ib_lo) g->ib_lo = offset;
-        if (offset + size > g->ib_hi) g->ib_hi = offset + size;
-    }
-    return 1;
-}
-
 static void *gl_buffer_create(h5r_device *d, h5r_buffer *b)
 {
+    gles_geometry_producer.invalid = 1;
     (void)d;
     own_thread();
     gl_buf *g = (gl_buf *)calloc(1, sizeof *g);
@@ -1681,7 +2233,6 @@ static void gl_buffer_write(h5r_device *d, h5r_buffer *b, uint32_t offset, uint3
     if (g && h5q_validation_failed(g->validation)) return;
     if (!g) return;
     own_thread();
-    if (ib_ring_write(g, offset, size, data, mode)) return;
     if (g->persistent) {
         gl_buf_version *c = &g->v[g->cur];
         if (mode == H5R_WRITE_DISCARD) {
@@ -1774,6 +2325,7 @@ static void h5gl_timing_dispatch(GLuint object, GLenum stage, int link)
 
 static GLuint compile(GLenum type, const char *src)
 {
+    h5gl_geometry_dirty = 1;
     src = program_source(type, src);
     if (!src) return 0;
     GLuint sh = glCreateShader(type);
@@ -1837,6 +2389,21 @@ static gl_stage *stage_get(int pixel, const h5r_lib_shader *lib, uint64_t varian
     return s;
 }
 
+const char *h5r_gl_programs_kept(uint64_t *driver, uint64_t *amount)
+{
+    if (!h5pc.enabled || h5pc.failures || h5pc.stores != h5pc.misses) return NULL;
+    DIR *const dir = opendir(h5pc.dir);
+    if (!dir) return NULL;
+    *driver = h5pc.driver.a ^ h5pc.driver.b;
+    *amount = 0;
+    for (struct dirent *entry; (entry = readdir(dir));) {
+        const size_t length = strlen(entry->d_name);
+        *amount += !strncmp(entry->d_name, "h5r-", 4) && length > 4 && !strcmp(entry->d_name + length - 4, ".bin");
+    }
+    closedir(dir);
+    return h5pc.dir;
+}
+
 static gl_program *program_get(h5r_device *d, const h5r_draw *draw)
 {
     uint8_t modes[16];
@@ -1853,7 +2420,9 @@ static gl_program *program_get(h5r_device *d, const h5r_draw *draw)
     gl_program *p = (gl_program *)calloc(1, sizeof *p);
     if (!p) return NULL;
     p->vs_uid = vs->uid; p->ps_uid = ps->uid;
+    uint64_t build_start = void_perf_now_ns();
     GLuint prog;
+    h5gl_geometry_dirty = 1;
     h5pc_hash key = h5pc_key(vs->source, ps->source);
     if (void_verbose) h5gl_timing_context(key.a, key.b, G.frame);
     prog = h5pc_load(key);
@@ -1881,6 +2450,7 @@ static gl_program *program_get(h5r_device *d, const h5r_draw *draw)
     }
     if (prog) h5pc_store(key, prog);
     }
+    void_perf_add(VOID_PERF_PROGRAM_LINK, void_perf_now_ns() - build_start, 0);
     p->name = prog;
     p->next = G.programs[slot];
     G.programs[slot] = p;
@@ -1890,6 +2460,7 @@ static gl_program *program_get(h5r_device *d, const h5r_draw *draw)
 /* ------------------------------------------------------------- uniforms */
 static void upload_block(int binding, const void *data, uint32_t size)
 {
+    if (binding < 2) G.constant_bound[binding] = NULL;
     if (!size) return;
     if (size <= sizeof G.last_block[0] && size == G.last_block_size[binding] && !memcmp(G.last_block[binding], data, size)) return;
     uint32_t at = ring_put(&G.uniforms, data, size);
@@ -1897,6 +2468,85 @@ static void upload_block(int binding, const void *data, uint32_t size)
     AUDIT_GL(bind_buffer, "glBindBufferRange", 0, glBindBufferRange(GL_UNIFORM_BUFFER, (GLuint)binding, G.uniforms.name, (GLintptr)at, size));
     if (size <= sizeof G.last_block[0]) { memcpy(G.last_block[binding], data, size); G.last_block_size[binding] = size; }
     else G.last_block_size[binding] = 0;
+}
+
+/* Native COM method thunks have stable D3D9 slots in all editions. Hook their
+ * dispatch entries, keeping the original host method and its stdcall epilogue.
+ * This also covers callers that cached a method VA before the first draw. */
+#define CONSTANT_HOOK(name, slot, mask) \
+static void name(void) { \
+    h5r_device *d = (h5r_device *)void_com_host(THIS_); \
+    if (d->constants_tracked && (!d->recording || (slot) == 16)) { \
+        if ((mask) & 1) ++d->constant_generation[0]; \
+        if ((mask) & 2) ++d->constant_generation[1]; \
+    } \
+    d->com.cls->methods[slot](); \
+}
+CONSTANT_HOOK(gles_constants_vs_f, 94, 1)
+CONSTANT_HOOK(gles_constants_vs_i, 96, 1)
+CONSTANT_HOOK(gles_constants_vs_b, 98, 1)
+CONSTANT_HOOK(gles_constants_ps_f, 109, 2)
+CONSTANT_HOOK(gles_constants_ps_i, 111, 2)
+CONSTANT_HOOK(gles_constants_ps_b, 113, 2)
+static void gles_constants_tss(void)
+{
+    h5r_device *d = (h5r_device *)void_com_host(THIS_);
+    uint32_t state = ARG(2);
+    if (d->constants_tracked && !d->recording && ((state >= 7 && state <= 10) || state == 22 || state == 23)) {
+        ++d->constant_generation[0]; ++d->constant_generation[1];
+    }
+    d->com.cls->methods[67]();
+}
+CONSTANT_HOOK(gles_constants_reset, 16, 3)
+#undef CONSTANT_HOOK
+
+static int gles_constant_hooks(h5r_device *d)
+{
+    static uint32_t installed;
+    if (d->constants_tracked) return 1;
+    if (!d->com.cls || d->com.cls->count != 119 || !d->com.cls->vtable) return 0;
+    uint32_t vtable = d->com.cls->vtable;
+    if (installed != vtable) {
+        static const struct { unsigned slot; void_fn fn; } hooks[] = {
+            {94, gles_constants_vs_f}, {96, gles_constants_vs_i}, {98, gles_constants_vs_b},
+            {109, gles_constants_ps_f}, {111, gles_constants_ps_i}, {113, gles_constants_ps_b},
+            {67, gles_constants_tss}, {16, gles_constants_reset}
+        };
+        for (unsigned i = 0; i < sizeof hooks / sizeof *hooks; ++i)
+            void_dispatch_add(MEM32(vtable + 4u * hooks[i].slot), hooks[i].fn);
+        installed = vtable;
+    }
+    ++d->constant_generation[0]; ++d->constant_generation[1];
+    d->constants_tracked = 1;
+    return 1;
+}
+
+static void upload_shader_block(h5r_device *d, gl_program *p, const h5r_lib_shader *shader, unsigned binding)
+{
+    static uint8_t constants[256 * 16 + 64 * 16];
+    if (!G.constant_cache || !d->constants_tracked) {
+        upload_block((int)binding, constants, h5r_pack_constants(shader, &d->st, constants, sizeof constants));
+        return;
+    }
+    /* A chunk advance or new device expires all cached ranges. No cache hit
+     * can revive an old chunk whose leave fence predates this draw. */
+    if (p->constants[binding].size && p->constants[binding].epoch == G.uniform_epoch &&
+        p->constants[binding].generation == d->constant_generation[binding]) {
+        if (G.constant_bound[binding] == p) return;
+    } else {
+        uint32_t size = h5r_pack_constants(shader, &d->st, constants, sizeof constants);
+        if (!size) return;
+        uint32_t at = ring_put(&G.uniforms, constants, size);
+        if (at == UINT32_MAX) return;
+        p->constants[binding].size = size;
+        p->constants[binding].offset = at;
+        p->constants[binding].epoch = G.uniform_epoch;
+        p->constants[binding].generation = d->constant_generation[binding];
+    }
+    AUDIT_GL(bind_buffer, "glBindBufferRange", 0, glBindBufferRange(GL_UNIFORM_BUFFER, binding,
+        G.uniforms.name, p->constants[binding].offset, p->constants[binding].size));
+    G.last_block_size[binding] = 0;
+    G.constant_bound[binding] = p;
 }
 
 /* ------------------------------------------------------------- vertex input */
@@ -1924,13 +2574,161 @@ static int gl_vertex_format(uint8_t type, GLint *size, GLenum *gltype, GLboolean
     }
 }
 
-/* Every input location of the vertex half from its declaration element; `up` the UP data's ring offset. */
-static void setup_vertices(h5r_device *d, const h5r_draw *draw, int32_t base_shift, uint32_t up)
+/* ------------------------------------------------- kept vertices of gathered draws */
+static uint32_t kept_serials;     /* never starts again: entries outlive a context */
+
+/* `size` bytes that stay, at a multiple of `unit`; UINT32_MAX when the next chunk is still read or there is no memory. */
+static uint32_t kept_take(uint32_t size, uint32_t unit)
+{
+    gl_kept *k = &G.kept;
+    gl_ring *r = &k->ring;
+    if (!r->name) {
+        if (!ring_create(r, GL_ARRAY_BUFFER, KEPT_CHUNK, KEPT_CHUNKS, 16) || !r->ptr) { k->enabled = 0; return UINT32_MAX; }
+        k->serial[0] = ++kept_serials;
+        k->evict = -1;
+        LOGGL("kept vertices of gathered draws: a buffer of %u KiB", r->size >> 10);
+    }
+    if (size + unit + 16u > r->chunk_size) return UINT32_MAX;
+    uint32_t at = (r->used + unit - 1u) / unit * unit;
+    if (at + size > (r->chunk + 1u) * r->chunk_size) {
+        uint32_t next = (r->chunk + 1u) % r->chunks;
+        k->evict = (int)next;
+        if (k->serial[next] && k->used[next] > G.completed) return UINT32_MAX;
+        k->evict = -1;
+        k->serial[next] = ++kept_serials;
+        r->chunk = next;
+        r->used = next * r->chunk_size;
+        at = (r->used + unit - 1u) / unit * unit;
+    }
+    r->used = at + ((size + 15u) & ~15u);
+    k->used[r->chunk] = G.frame;
+    return at;
+}
+
+/* The draw's vertices and indices from the kept buffer: `*vertex` is a multiple of the stride. They are placed when
+ * no page under them was written for two frames and read as long as that stays so. 0: they go through the ring. */
+static int kept_place(h5r_device *d, const h5r_draw *draw, uint32_t *vertex, uint32_t *index)
+{
+    gl_kept *k = &G.kept;
+    h5r_gather *e = draw->gathered;
+    const h5r_buffer *vb = (const h5r_buffer *)d->st.streams[0];
+    if (!k->enabled || !e->runs || !vb || vb->serial != e->buffer || !vb->page_stamps) return 0;
+    uint32_t stamp = h5r_gather_newest(e, vb->page_stamps);
+    if (!(e->copy_serial && e->copy_serial == k->serial[e->copy_chunk] && e->copy_stamp == stamp && (int)e->copy_chunk != k->evict)) {
+        if (stamp != e->stamp) { e->stamp = stamp; e->stamp_frame = d->frame; return 0; }
+        if (d->frame - e->stamp_frame < 2u) return 0;
+        uint32_t bytes = (draw->up_vertex_bytes + 15u) & ~15u;
+        uint32_t at = kept_take(bytes + draw->up_index_bytes, draw->up_stride);
+        if (at == UINT32_MAX) return 0;
+        /* Indices follow the vertices, on a boundary of four bytes whatever the stride is. */
+        uint32_t list = (at + draw->up_vertex_bytes + 3u) & ~3u;
+        h5r_gather_copy(k->ring.ptr + at, draw->up_vertices, draw->up_vertex_order, draw->up_vertex_bytes / draw->up_stride, draw->up_stride);
+        memcpy(k->ring.ptr + list, draw->up_indices, draw->up_index_bytes);
+        e->copy_serial = k->serial[k->ring.chunk];
+        e->copy_chunk = k->ring.chunk;
+        e->copy_stamp = stamp;
+        e->copy_vertex = at;
+        e->copy_index = list;
+    } else {
+        /* the draw layer counted them as uploaded */
+        d->upload_bytes -= draw->up_vertex_bytes + draw->up_index_bytes;
+        d->upload_stream -= draw->up_vertex_bytes + draw->up_index_bytes;
+        d->upload_sparse_vertices -= draw->up_vertex_bytes;
+        d->upload_sparse_indices -= draw->up_index_bytes;
+        ++d->gather_placed_draws;
+        if (h5r_pool_mode >= 2) {          /* debug.homm5.h5r_pool = 2: the copy against the guest's vertices of now */
+            for (uint32_t i = 0; i < e->unique; ++i)
+                if (memcmp(k->ring.ptr + e->copy_vertex + (size_t)i * e->stride, draw->up_vertices + (size_t)e->order[i] * e->stride, e->stride)) {
+                    ++d->pool_mismatch;
+                    LOGGL("pool mismatch: kept vertex %u of %u differs from the guest's (frame %u)", i, e->unique, d->frame);
+                    break;
+                }
+        }
+    }
+    k->used[e->copy_chunk] = G.frame;
+    *vertex = e->copy_vertex;
+    *index = e->copy_index;
+    return 1;
+}
+
+/* The renumbered indices of a mesh whose vertices are new in every frame, from the kept buffer. 0: through the ring. */
+static int shape_place(h5r_device *d, const h5r_draw *draw, uint32_t *index)
+{
+    gl_kept *k = &G.kept;
+    h5r_shape *e = draw->shape;
+    if (!k->enabled) return 0;
+    if (!(e->copy_serial && e->copy_serial == k->serial[e->copy_chunk] && (int)e->copy_chunk != k->evict)) {
+        uint32_t at = kept_take(draw->up_index_bytes, 16u);
+        if (at == UINT32_MAX) return 0;
+        memcpy(k->ring.ptr + at, draw->up_indices, draw->up_index_bytes);
+        e->copy_serial = k->serial[k->ring.chunk];
+        e->copy_chunk = k->ring.chunk;
+        e->copy_index = at;
+    } else {
+        d->upload_bytes -= draw->up_index_bytes;      /* the draw layer counted them as uploaded */
+        d->upload_stream -= draw->up_index_bytes;
+        d->upload_sparse_indices -= draw->up_index_bytes;
+        if (h5r_pool_mode >= 2 && memcmp(k->ring.ptr + e->copy_index, draw->up_indices, draw->up_index_bytes)) {
+            ++d->pool_mismatch;
+            LOGGL("pool mismatch: the kept indices of a moving mesh differ (frame %u)", d->frame);
+        }
+    }
+    k->used[e->copy_chunk] = G.frame;
+    *index = e->copy_index;
+    return 1;
+}
+
+/* The draw's vertices in the stream ring. A gathered list is drawn by the shadow's pass and again by the picture's: when
+ * its vertices are still the ones gathered in this frame, the second draw reads the first one's copy. A chunk the ring
+ * has left waits for the end of its frame (fence_frame) with the worker, for a fence before this draw without one: then
+ * the copy must lie in the current chunk. Never in the next one: the draw's indices may enter it. */
+static uint32_t ring_vertices(h5r_device *d, const h5r_draw *draw)
+{
+    const h5r_buffer *vb = (const h5r_buffer *)d->st.streams[0];
+    h5r_ring_copy *c = !G.twice || !vb || !vb->page_stamps ? NULL : draw->gathered ? &draw->gathered->ring : draw->shape ? &draw->shape->ring : NULL;
+    uint64_t first = 0;
+    uint32_t stamp = 0;
+    if (c && draw->gathered && !draw->gathered->runs) c = NULL;
+    if (c) {
+        first = (uint64_t)((const uint8_t *)draw->up_vertices - (const uint8_t *)GPTR(vb->shadow));
+        stamp = draw->gathered ? h5r_gather_newest(draw->gathered, vb->page_stamps)
+                               : h5r_gather_newest_of(vb->page_stamps, vb->size, first, first + (uint64_t)draw->shape->span * draw->up_stride - 1u);
+        const gl_ring *r = &G.stream;
+        if (c->turn && c->turn == r->turn[c->chunk] && (h5q_active ? c->chunk != (r->chunk + 1u) % r->chunks : c->chunk == r->chunk) &&
+            c->frame == (uint32_t)G.frame && c->stamp == stamp && c->first == first && c->buffer == vb->serial && c->stride == draw->up_stride) {
+            d->upload_bytes -= draw->up_vertex_bytes;     /* the draw layer counted them as uploaded */
+            d->upload_stream -= draw->up_vertex_bytes;
+            d->upload_sparse_vertices -= draw->up_vertex_bytes;
+            ++d->gather_twice_draws;
+            if (h5r_pool_mode >= 2 && G.stream.ptr)
+                for (uint32_t i = 0; i < draw->up_vertex_bytes / draw->up_stride; ++i)
+                    if (memcmp(G.stream.ptr + c->at + (size_t)i * draw->up_stride,
+                               (const uint8_t *)draw->up_vertices + (size_t)draw->up_vertex_order[i] * draw->up_stride, draw->up_stride)) {
+                        ++d->pool_mismatch;
+                        LOGGL("pool mismatch: vertex %u of an earlier pass differs from the guest's (frame %u)", i, d->frame);
+                        break;
+                    }
+            if (c->chunk != r->chunk) {                   /* read after it was left: busy again, until this chunk's fence */
+                G.stream.cover[c->chunk] = (uint8_t)r->chunk;
+                G.stream.fence_frame[c->chunk] = G.frame;
+            }
+            return c->at;
+        }
+        c->turn = 0;
+    }
+    uint32_t at = ring_put_ordered(&G.stream, draw->up_vertices, draw->up_vertex_bytes, draw->up_vertex_order, draw->up_stride,
+                                   G.base_vertex ? draw->up_stride : 0);
+    if (c && at != UINT32_MAX) *c = (h5r_ring_copy){G.stream.turn[G.stream.chunk], G.stream.chunk, (uint32_t)G.frame, at, stamp, vb->serial, draw->up_stride, first};
+    return at;
+}
+
+/* Every input location of the vertex half from its declaration element; `up` the UP data's offset in `up_buffer`. */
+static void setup_vertices(h5r_device *d, const h5r_draw *draw, int32_t base_shift, GLuint up_buffer, uint32_t up)
 {
     uint32_t wanted = 0;
     uint32_t inputs = draw->vs ? draw->vs->input_mask : H5R_FF_INPUTS;
-    for (uint32_t loc = 0; loc < 16; ++loc) {
-        if (!(inputs & (1u << loc))) continue;
+    for (uint32_t loc = 0; inputs && loc < 16; ++loc, inputs >>= 1) {
+        if (!(inputs & 1u)) continue;
         const d3d_vertex_element *e = h5r_input_element(d, draw->vs, loc);
         if (!e) continue;
         GLint size; GLenum type; GLboolean norm;
@@ -1940,7 +2738,7 @@ static void setup_vertices(h5r_device *d, const h5r_draw *draw, int32_t base_shi
         uintptr_t offset;
         if (draw->up_vertices) {
             if (e->stream) continue;
-            buffer = G.stream.name;
+            buffer = up_buffer;
             stride = draw->up_stride;
             offset = up + e->offset;
         } else {
@@ -1962,8 +2760,8 @@ static void setup_vertices(h5r_device *d, const h5r_draw *draw, int32_t base_shi
         }
     }
     uint32_t change = wanted ^ G.enabled_attribs;
-    for (uint32_t loc = 0; loc < 16; ++loc) {
-        if (!(change & (1u << loc))) continue;
+    for (uint32_t loc = 0; change && loc < 16; ++loc, change >>= 1) {
+        if (!(change & 1u)) continue;
         if (wanted & (1u << loc)) glEnableVertexAttribArray(loc);
         else { glDisableVertexAttribArray(loc); glVertexAttrib4f(loc, 0, 0, 0, 1); }
     }
@@ -2021,10 +2819,11 @@ static void bind_textures(h5r_device *d, const h5r_draw *draw, const h5r_target 
 {
     uint32_t ps_mask = draw->ps ? draw->ps->samplers : 0xFFu;
     uint32_t vs_mask = draw->vs ? draw->vs->samplers & 15u : 0;
-    for (uint32_t i = 0; i < 20; ++i) {
-        uint32_t stage = i < 16 ? i : 16 + (i - 16);
+    uint32_t remaining = (ps_mask & 0xFFFFu) | (vs_mask << 16);
+    for (uint32_t i = 0; remaining; ++i, remaining >>= 1) {
+        if (!(remaining & 1u)) continue;
+        uint32_t stage = i;
         int pixel = i < 16;
-        if (pixel ? !(ps_mask & (1u << i)) : !(vs_mask & (1u << (i - 16)))) continue;
         GLuint unit = 4 + i;
         h5r_image *img = h5r_stage_image(d, stage);
         gl_tex *g = img ? (gl_tex *)img->backend : NULL;
@@ -2038,7 +2837,6 @@ static void bind_textures(h5r_device *d, const h5r_draw *draw, const h5r_target 
             bind_unit_texture(unit, want, G.dummy[want_kind > 2 ? 0 : want_kind]);
             continue;
         }
-        if (h5r_upload_coalescing) g->sampled_frame = (uint64_t)G.frame + 1u;
         bind_unit_texture(unit, g->target, g->name);
         uint32_t states[14];
         GLuint sampler = sampler_for(h5r_stage_states(d, stage, states), img->levels);
@@ -2175,7 +2973,7 @@ static void apply_raster(h5r_device *d, const gl_tex *depth)
 
 /* ------------------------------------------------------------- clear, draw */
 static void clear_rects(uint32_t flags, const int32_t *rects, uint32_t count, uint32_t color, float z, uint32_t stencil,
-    int has_color, int has_depth)
+    int has_color, int has_depth, uint32_t discard_allowed)
 {
     if (!has_color) flags &= ~1u;
     if (!has_depth) flags &= ~6u;
@@ -2199,6 +2997,9 @@ static void clear_rects(uint32_t flags, const int32_t *rects, uint32_t count, ui
         if (x1 <= x0 || y1 <= y0) continue;
         if (x0 == 0 && y0 == 0 && x1 == (int32_t)G.target_w && y1 == (int32_t)G.target_h) glDisable(GL_SCISSOR_TEST);
         else { glEnable(GL_SCISSOR_TEST); glScissor(x0, y0, x1 - x0, y1 - y0); }
+        uint32_t full = h5r_gl_full_clear(flags & discard_allowed, has_color, has_depth,
+            x0, y0, x1, y1, G.target_w, G.target_h);
+        if (void_verbose && G.pass.active) h5r_gl_pass_clear(&G.pass.current, flags, full);
         AUDIT_GL(clear, "glClear", 0, glClear(bits));
     }
     gl_check("clear");
@@ -2209,7 +3010,10 @@ static void gl_clear(h5r_device *d, uint32_t count, const int32_t *rects, uint32
 {
     own_thread();
     h5r_target c[4], zt;
+    gl_depth_replaced(d, count, flags);
     bind_targets(d, c, &zt);
+    if (flags & 1) G.color_fresh = 0;
+    if (flags & 2 && zt.img) gl_dead_depth((gl_tex *)zt.img->backend, 1);
     int32_t x0 = (int32_t)d->st.viewport[0], y0 = (int32_t)d->st.viewport[1];
     int32_t x1 = x0 + (int32_t)d->st.viewport[2], y1 = y0 + (int32_t)d->st.viewport[3];
     if (d->st.rs[174]) {
@@ -2231,7 +3035,10 @@ static void gl_clear(h5r_device *d, uint32_t count, const int32_t *rects, uint32
         ++n;
     }
     for (uint32_t i = 0; i < n; ++i) h5r_scale_edges(d, &clipped[4 * i]);
-    clear_rects(flags, clipped, n, color, z, stencil, c[0].img != NULL, zt.img != NULL);
+    /* A larger attached depth surface has pixels outside this FBO's area.
+     * Those pixels survive this clear and must not be invalidated. */
+    uint32_t discard_allowed = 1u | (zt.img && zt.img->width == G.target_w && zt.img->height == G.target_h ? 6u : 0u);
+    clear_rects(flags, clipped, n, color, z, stencil, c[0].img != NULL, zt.img != NULL, discard_allowed);
 }
 
 static void gl_fill(h5r_device *d, const h5r_target *dst, const uint32_t *rect, uint32_t color)
@@ -2243,7 +3050,7 @@ static void gl_fill(h5r_device *d, const h5r_target *dst, const uint32_t *rect, 
     if (G.cur_fbo != fbo) { AUDIT_GL(framebuffer, "glBindFramebuffer", fbo, glBindFramebuffer(GL_FRAMEBUFFER, fbo)); G.cur_fbo = fbo; }
     G.target_w = w; G.target_h = h;
     int32_t r[4] = { (int32_t)rect[0], (int32_t)rect[1], (int32_t)rect[2], (int32_t)rect[3] };
-    clear_rects(1, r, 1, color, 1.0f, 0, 1, 0);
+    clear_rects(1, r, 1, color, 1.0f, 0, 1, 0, 1);
 }
 
 static GLenum gl_prim(uint32_t type)
@@ -2257,33 +3064,51 @@ static GLenum gl_prim(uint32_t type)
 static void gl_draw(h5r_device *d, const h5r_draw *draw)
 {
     own_thread();
+    if (G.constant_cache && !d->constants_tracked) gles_constant_hooks(d);
     h5r_target c[4], zt;
     bind_targets(d, c, &zt);
     gl_program *p = program_get(d, draw);
     if (!p) return;
+    gles_loading.sparse += draw->geometry_class == 2;
+    int measure = h5r_gles_geometry_sample && draw->geometry_class;
+    if (h5r_gles_geometry_sample) {
+        gles_geometry_producer.prepare_ns += draw->geometry_prepare_ns;
+        if (!h5r_gles_compact_pool) gles_geometry_producer.sample_ns += draw->geometry_prepare_ns;
+        /* A capacity/validation fallback during a gather trial is incomparable. */
+        if (h5r_gles_compact_pool && draw->geometry_class == 2 && !draw->up_vertices)
+            gles_geometry_producer.invalid = 1;
+    }
     hold_ring_fences = 1;
     if (G.cur_program != p->name) { AUDIT_GL(program, "glUseProgram", 0, glUseProgram(p->name)); G.cur_program = p->name; }
     uint32_t up = 0, up_index = 0;
-    if (draw->up_vertices || draw->up_indices) {
-        if (draw->up_vertices) up = ring_put_ordered(&G.stream, draw->up_vertices, draw->up_vertex_bytes,
-            draw->up_vertex_order, draw->up_stride);
-        if (up != UINT32_MAX && draw->up_indices) up_index = ring_put(&G.stream, draw->up_indices, draw->up_index_bytes);
+    int32_t up_base = 0;          /* the first streamed vertex in strides, when the attributes start at offset 0 */
+    GLuint up_buffer = G.stream.name, index_buffer = 0;       /* 0: the same */
+    int kept = 0;
+    uint64_t copy_start = measure ? h5r_gles_geometry_cpu_ns() : 0;
+    if (draw->gathered && kept_place(d, draw, &up, &up_index)) { kept = 1; up_buffer = G.kept.ring.name; }
+    else if (draw->up_vertices || draw->up_indices) {
+        if (draw->up_vertices) up = ring_vertices(d, draw);
+        if (draw->up_index_placed) up_index = draw->up_index_at;
+        else if (up != UINT32_MAX && draw->shape && shape_place(d, draw, &up_index)) index_buffer = G.kept.ring.name;
+        else if (up != UINT32_MAX && draw->up_indices) up_index = ring_put(&G.stream, draw->up_indices, draw->up_index_bytes);
         if (up == UINT32_MAX || up_index == UINT32_MAX) {
             static int logged;
             if (logged++ < 8) LOGGL("draw of %u vertex and %u index bytes is larger than a stream chunk: skipped",
                 draw->up_vertex_bytes, draw->up_index_bytes);
             held_fence_flush();
+            gles_geometry_producer.invalid = 1;
             return;
         }
     }
-    if (gl_audit.frames && draw->up_vertices) {
+    if (measure) gles_geometry_producer.prepare_ns += h5r_gles_geometry_cpu_ns() - copy_start;
+    if (G.base_vertex && draw->up_vertices && draw->up_stride) { up_base = (int32_t)(up / draw->up_stride); up = 0; }
+    if (gl_audit.frames && draw->up_vertices && !kept) {
         ++gl_audit.counts[GL_AUDIT_stream_vertex];
         gl_audit.amounts[GL_AUDIT_stream_vertex] += draw->up_vertex_bytes;
     }
-    setup_vertices(d, draw, 0, up);
-    static uint8_t constants[256 * 16 + 64 * 16];
-    if (draw->vs) upload_block(0, constants, h5r_pack_constants(draw->vs, &d->st, constants, sizeof constants));
-    if (draw->ps) upload_block(1, constants, h5r_pack_constants(draw->ps, &d->st, constants, sizeof constants));
+    setup_vertices(d, draw, 0, up_buffer, up);
+    if (draw->vs) upload_shader_block(d, p, draw->vs, 0);
+    if (draw->ps) upload_shader_block(d, p, draw->ps, 1);
     if (!draw->vs || !draw->ps) {
         static h5r_ff_uniforms ff;
         h5r_ff_uniforms_fill(d, draw, &ff);
@@ -2296,6 +3121,15 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
     gl_tex *zt_gl = zt.img ? (gl_tex *)zt.img->backend : NULL;
     apply_raster(d, zt_gl);
     GLenum prim = gl_prim(draw->primitive);
+    if (G.raster.depth_test || G.raster.stencil_test) gl_dead_depth(zt_gl, 0);
+    if (G.color_fresh) {
+        G.color_fresh = 0;
+        if (G.target_load_new && gl_quad_replaces(d, draw, &c[0], &port)) {
+            gl_pass_discard(1);
+            ++G.pass.replaced_color;
+            target_load_logged(2, G.target_w, G.target_h);
+        }
+    }
     /* a battle transition's layers: one quad a part, each with its own blur step and edges */
     int parts = draw->parts > 1 ? draw->parts : 1;
     uint32_t per = draw->count / (uint32_t)parts;
@@ -2306,44 +3140,11 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
         int32_t base = draw->base_vertex;
         uint32_t isize;
         if (draw->up_indices) {
-            ebo = G.stream.name;
+            ebo = index_buffer ? index_buffer : up_buffer;
             type = draw->up_index32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
             isize = draw->up_index32 ? 4u : 2u;
             offset = up_index;
-            base = draw->base_vertex;          /* 0 for UP data; the pool's streamed indices keep theirs */
-        } else if (h5r_gles_direct_ib && d->st.indices &&
-                   (((h5r_buffer *)d->st.indices)->usage & D3DUSAGE_DYNAMIC)) {
-            h5r_buffer *ib = (h5r_buffer *)d->st.indices;
-            gl_buf *g = ib ? (gl_buf *)ib->backend : NULL;
-            if (!g) { held_fence_flush(); return; }
-            isize = ib->format == 102 ? 4u : 2u;
-            if ((uint64_t)per > UINT64_MAX / isize || (uint64_t)per * isize > UINT64_MAX / (uint32_t)parts
-                || (uint64_t)draw->start > UINT64_MAX / isize) { held_fence_flush(); return; }
-            uint64_t span = (uint64_t)per * isize * (uint32_t)parts;
-            uint64_t from = (uint64_t)draw->start * isize;
-            if (span > UINT32_MAX || from > UINT32_MAX) { held_fence_flush(); return; }
-            uint32_t bytes = (uint32_t)span;
-            int covered = ib_ring_live(g) && from >= g->ib_lo && from + span <= g->ib_hi;
-            if (covered) {
-                ebo = G.ib.name;
-                type = isize == 4u ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-                offset = g->ib_at + from;
-                base = draw->base_vertex;
-            } else if (ib->shadow && (uint64_t)from + bytes <= ib->size) {
-                /* The mirror missed this draw. Copy just these indices, leaving the mirror's
-                   base alone so a later lock still owns its slot. */
-                uint32_t at = ring_put(&G.stream, (const uint8_t *)GPTR(ib->shadow) + from, bytes);
-                if (at == UINT32_MAX) { held_fence_flush(); return; }
-                ebo = G.stream.name;
-                type = isize == 4u ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-                offset = at;
-                base = draw->base_vertex;
-            } else {
-                buf_mark_used(g);
-                ebo = g->name;
-                type = isize == 4u ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-                offset = (uintptr_t)draw->start * isize;
-            }
+            base = draw->base_vertex + up_base;   /* base_vertex: 0 for UP data; the pool's streamed indices keep theirs */
         } else {
             h5r_buffer *ib = (h5r_buffer *)d->st.indices;
             gl_buf *g = ib ? (gl_buf *)ib->backend : NULL;
@@ -2358,10 +3159,11 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
         for (int part = 0; part < parts; ++part) {
             if (part) { h5r_port_block_part(draw, part, &port); upload_block(3, &port, sizeof port); }
             const void *at = (const void *)(offset + (uintptr_t)part * per * isize);
+            if (measure) { h5q_geometry_draw_kind = draw->geometry_class; h5q_geometry_draw_span = draw->pool_index_span; }
             /* GL takes raw indices, before base_vertex. The verified pool range is
              * [lo, hi] on resident draws and [0, unique - 1] after a gather. */
             uint64_t end = (uint64_t)draw->min_index + draw->num_vertices;
-            if ((draw->pool_index_span || (G.stream_fast && draw->up_vertices)) &&
+            if (draw->range_valid &&
                 (!base || G.gles_minor >= 2) && draw->num_vertices && end <= (uint64_t)UINT32_MAX + 1u) {
                 if (base) AUDIT_GL(draw, "glDrawRangeElementsBaseVertex", (GLsizei)per,
                     glDrawRangeElementsBaseVertex(prim, draw->min_index, (GLuint)(end - 1u), (GLsizei)per, type, at, base));
@@ -2370,15 +3172,22 @@ static void gl_draw(h5r_device *d, const h5r_draw *draw)
             }
             else if (base) AUDIT_GL(draw, "glDrawElementsBaseVertex", (GLsizei)per, glDrawElementsBaseVertex(prim, (GLsizei)per, type, at, base));
             else AUDIT_GL(draw, "glDrawElements", (GLsizei)per, glDrawElements(prim, (GLsizei)per, type, at));
+            if (measure) h5q_geometry_draw_kind = 0;
         }
     } else {
-        GLint first = draw->up_vertices ? 0 : (GLint)draw->start;
+        GLint first = draw->up_vertices ? up_base : (GLint)draw->start;
         for (int part = 0; part < parts; ++part) {
             if (part) { h5r_port_block_part(draw, part, &port); upload_block(3, &port, sizeof port); }
             AUDIT_GL(draw, "glDrawArrays", (GLsizei)per, glDrawArrays(prim, first + (GLint)(part * per), (GLsizei)per));
         }
     }
+    if (void_verbose && G.pass.active) {
+        h5r_gl_pass_use(&G.pass.current, (c[0].img ? 1u : 0u) |
+            (zt.img && d->st.rs[7] ? 2u : 0u) | (zt.img && d->st.rs[52] ? 4u : 0u));
+        ++G.pass.current.draws;
+    }
     held_fence_flush();
+    ++d->backend_draws;
     if (h5r_trace_frame) gl_check("draw");
 }
 
@@ -2387,8 +3196,6 @@ static int gl_blit(h5r_device *d, const h5r_target *src, const uint32_t *sr, con
 {
     (void)d;
     own_thread();
-    h5r_image_flush_uploads(src->img);
-    h5r_image_flush_uploads(dst->img);
     gl_tex *s = (gl_tex *)src->img->backend, *t = (gl_tex *)dst->img->backend;
     if (!s || !t || s->compressed || t->compressed || s->depth != t->depth) return 0;
     if (s->depth && (s->samples || t->samples)) return 0;   /* multisampled depth: no scaled blits */
@@ -2399,6 +3206,7 @@ static int gl_blit(h5r_device *d, const h5r_target *src, const uint32_t *sr, con
     AUDIT_GL(framebuffer, "glBindFramebuffer", tf, glBindFramebuffer(GL_DRAW_FRAMEBUFFER, tf));
     glDisable(GL_SCISSOR_TEST);
     int same = sr[2] - sr[0] == dr[2] - dr[0] && sr[3] - sr[1] == dr[3] - dr[1];
+    if (void_verbose) ++G.pass.blits;
     AUDIT_GL(blit, "glBlitFramebuffer", 0, glBlitFramebuffer((GLint)sr[0], (GLint)sr[1], (GLint)sr[2], (GLint)sr[3], (GLint)dr[0], (GLint)dr[1], (GLint)dr[2], (GLint)dr[3],
         s->depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : GL_COLOR_BUFFER_BIT,
         s->depth || same || !linear ? GL_NEAREST : GL_LINEAR));
@@ -2412,10 +3220,10 @@ static int gl_blit(h5r_device *d, const h5r_target *src, const uint32_t *sr, con
 static int gl_image_read(h5r_device *d, h5r_image *img, uint32_t face, uint32_t level, const uint32_t *rect, void *out, uint32_t pitch)
 {
     (void)d;
-    h5r_image_flush_uploads(img);
     gl_tex *t = (gl_tex *)img->backend;
     if (!t || !t->name || t->compressed || t->depth) return 0;
     own_thread();
+    if (void_verbose) ++G.pass.reads;
     GLenum target = t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D;
     if (t->target == GL_TEXTURE_3D) return 0;
     AUDIT_GL(framebuffer, "glBindFramebuffer", G.read_fbo, glBindFramebuffer(GL_FRAMEBUFFER, G.read_fbo));
@@ -2437,6 +3245,7 @@ static int gl_image_read(h5r_device *d, h5r_image *img, uint32_t face, uint32_t 
 /* ------------------------------------------------------------- present */
 static GLuint link_program(const char *vs_src, const char *fs_src)
 {
+    h5gl_geometry_dirty = 1;
     vs_src = program_source(GL_VERTEX_SHADER, vs_src);
     fs_src = program_source(GL_FRAGMENT_SHADER, fs_src);
     h5pc_hash key = h5pc_key(vs_src, fs_src);
@@ -2616,7 +3425,7 @@ static void black_guard_switch(h5r_device *d)
 static void gl_present(h5r_device *d)
 {
     own_thread();
-    h5r_flush_uploads();
+    uint64_t geometry_workload = d->frame_prims + 64ull * d->frame_draws;
     /* Cache bookkeeping stays on the renderer producer; GL calls use h5q. */
     static time_t cache_report_at;
     time_t cache_now = time(NULL);
@@ -2625,27 +3434,57 @@ static void gl_present(h5r_device *d)
      * swap stall is not buried in those replies and swap N stays in flight. */
     if (h5q_active) h5q_retire_open_swap();
     follow_window();
+    gles_loading_frame(d);
     h5r_image *shown = h5r_present_image(d);
     if (G.surface == EGL_NO_SURFACE || !shown || !shown->backend) {
+        gles_geometry_frame(geometry_workload > UINT32_MAX ? UINT32_MAX : (uint32_t)geometry_workload);
         frames_close();
         AUDIT_GL(flush, "glFlush", 0, glFlush());
         void_blocking_begin();
         usleep(16000);
         void_blocking_end();
+        gl_pass_report();
         gl_audit_frame(0);
         return;
     }
-    EGLint sw = ANativeWindow_getWidth(G.window), sh = ANativeWindow_getHeight(G.window);
+    static EGLint window_w, window_h;           /* the last answer for this window */
+    if (!void_android_window_size_due || void_android_window_size_due(G.window_serial) || window_w <= 0 || window_h <= 0) {
+        window_w = ANativeWindow_getWidth(G.window); window_h = ANativeWindow_getHeight(G.window);
+        if (void_android_display_presented) void_android_display_presented(G.window_serial, window_w, window_h);
+    }
+    const EGLint sw = window_w, sh = window_h;
     gl_tex *bb = (gl_tex *)shown->backend;
+    /* Discard the same final depth as before, while its last interval is still
+     * bound. Creating the plain FBO first can store it; reopening it afterwards
+     * cannot undo that store and may create another implicit MSAA interval. */
+    if (G.early_depth_discard && d->auto_depth && d->auto_depth->has_gpu &&
+        d->backbuffer && shown == &d->backbuffer->img) {
+        gl_tex *z = (gl_tex *)d->auto_depth->img.backend;
+        int discarded = 0;
+        for (int i = 0; z && i < G.fbo_count; ++i) {
+            if (h5r_gl_final_depth(G.cur_fbo, G.fbos[i].fbo, G.fbos[i].color, bb->name,
+                G.fbos[i].depth_rb, z->rb, G.fbos[i].face, G.fbos[i].level)) {
+                gl_pass_discard(6);
+                discarded = 1;
+                break;
+            }
+        }
+        if (void_verbose) {
+            G.pass.early_discards += discarded;
+            G.pass.skipped_reopens += !discarded;
+        }
+    }
     GLuint src = fbo_for(bb->name, GL_TEXTURE_2D, 0, 0, 0, 0);
-    /* depth is not needed after the frame: tilers skip writing it back */
-    if (d->auto_depth && d->auto_depth->has_gpu && shown == &d->backbuffer->img) {
+    if (!G.early_depth_discard && d->auto_depth && d->auto_depth->has_gpu &&
+        d->backbuffer && shown == &d->backbuffer->img) {
         gl_tex *z = (gl_tex *)d->auto_depth->img.backend;
         GLuint with_depth = fbo_for(bb->name, GL_TEXTURE_2D, 0, 0, z->rb, z->samples == bb->samples ? bb->samples : 0);
         AUDIT_GL(framebuffer, "glBindFramebuffer", with_depth, glBindFramebuffer(GL_FRAMEBUFFER, with_depth));
-        const GLenum discard = GL_DEPTH_STENCIL_ATTACHMENT;
-        AUDIT_GL(invalidate, "glInvalidateFramebuffer", 0, glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &discard));
+        gl_pass_discard(6);
     }
+    /* The sampler also fences/flushes: discard final depth before it can
+     * close the tile interval, in either attachment-policy mode. */
+    gles_geometry_frame(geometry_workload > UINT32_MAX ? UINT32_MAX : (uint32_t)geometry_workload);
     int32_t x, y, w, h;
     h5r_fit(bb->width, bb->height, (uint32_t)sw, (uint32_t)sh, &x, &y, &w, &h);
     AUDIT_GL(framebuffer, "glBindFramebuffer", src, glBindFramebuffer(GL_READ_FRAMEBUFFER, src));
@@ -2654,12 +3493,32 @@ static void gl_present(h5r_device *d)
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     if (w != sw || h != sh) { glClearColor(0, 0, 0, 1); AUDIT_GL(clear, "glClear", 0, glClear(GL_COLOR_BUFFER_BIT)); }
     /* the image is stored top-down; the window's rows go up: flip once */
-    if (!gamma_present(d, bb, x, y, w, h))
+    if (!gamma_present(d, bb, x, y, w, h)) {
+        if (void_verbose) ++G.pass.blits;
         AUDIT_GL(blit, "glBlitFramebuffer", 0, glBlitFramebuffer(0, 0, (GLint)bb->width, (GLint)bb->height, x, y + h, x + w, y, GL_COLOR_BUFFER_BIT,
             abs(w - (int32_t)bb->width) <= 1 && abs(h - (int32_t)bb->height) <= 1 ? GL_NEAREST : GL_LINEAR));
+    }
     route_present(x, y, w, h, sw, sh);
-    int black = 0;
-    if (h5r_gl_black_due(&G.black_guard, d->frame_draws) && d->frame_draws && w > 0 && h > 0) {
+    int black = 0, black_late = 0;
+    static int black_waits = -1; /* 1: the marker black-guard-original, the frame waits for its own sample */
+    if (black_waits < 0) {
+        black_waits = gles_pool_marker("black-guard-original");
+        LOGGL("black-frame guard original=%d", black_waits);
+    }
+    if (!black_waits) {
+        if (!G.black_guard.done && (G.black_guard.started || d->frame_draws)) {
+            gl_black_probe args = { x, y, w, h, 0, G.black_guard.frames + 1 >= 600 };
+            args.start = !args.stop && h5r_gl_black_due(&G.black_guard, d->frame_draws) && d->frame_draws && w > 0 && h > 0;
+            black_late = 1;
+            black = atomic_exchange(&gl_black_late, -1);
+            if (black == -2) { black_waits = 1; black = -1; LOGGL("black-frame guard: the window cannot be copied; its samples wait"); }
+            if (h5q_active) {
+                gl_black_probe *p = h5q_begin(gl_black_probe_run, sizeof *p);
+                *p = args;
+                h5q_end(p, 0);
+            } else gl_black_probe_run(&args);
+        }
+    } else if (h5r_gl_black_due(&G.black_guard, d->frame_draws) && d->frame_draws && w > 0 && h > 0) {
         gl_black_read args = { x, y, w, h, &black };
         if (h5q_active) {
             gl_black_read *p = h5q_begin(gl_black_read_run, sizeof *p);
@@ -2667,7 +3526,8 @@ static void gl_present(h5r_device *d)
             h5q_end(p, 1);
         } else gl_black_read_run(&args);
     }
-    int swap = d->pp[13] != 0x80000000u && void_port_vsync_paced();
+    /* A slot's image waits in the queue: at interval 0 the next one would replace it. */
+    int swap = h5r_slots_queue() || (d->pp[13] != 0x80000000u && void_port_vsync_paced());
     if (swap != G.swap_applied && eglSwapInterval(G.display, swap)) G.swap_applied = swap;
     frames_close();
     if (!(G.frame & 63)) buffers_trim();
@@ -2675,19 +3535,23 @@ static void gl_present(h5r_device *d)
         /* Queues swap N and returns. Its EGL error is applied at present N+1. */
         AUDIT_GL_RESULT(EGLBoolean, swap, "eglSwapBuffers", 0, eglSwapBuffers(G.display, G.surface));
         gl_audit_frame(1);
-        if (h5r_gl_black_present(&G.black_guard, d->frame_draws, black)) black_guard_switch(d);
+        if (black_late ? h5r_gl_black_late(&G.black_guard, d->frame_draws, black) : h5r_gl_black_present(&G.black_guard, d->frame_draws, black)) black_guard_switch(d);
     } else
     {
+        const h5r_frame_slot frame = h5r_slots_current();
+        gl_slots_before_swap(G.display, G.surface, &frame);
         void_blocking_begin();
         EGLBoolean swapped = AUDIT_GL_RESULT(EGLBoolean, swap, "eglSwapBuffers", 0, eglSwapBuffers(G.display, G.surface));
         void_blocking_end();
         if (swapped) {
             h5r_renderer_presented();
-            if (h5r_gl_black_present(&G.black_guard, d->frame_draws, black)) black_guard_switch(d);
+            if (black_late ? h5r_gl_black_late(&G.black_guard, d->frame_draws, black) : h5r_gl_black_present(&G.black_guard, d->frame_draws, black)) black_guard_switch(d);
         }
         else if (eglGetError() == EGL_CONTEXT_LOST) h5r_renderer_failed(1, "eglSwapBuffers: EGL_CONTEXT_LOST");
+        if (swapped) gl_slots_after_swap(G.display, G.surface, &frame);
         gl_audit_frame(swapped);
     }
+    gl_pass_report();
     G.cur_fbo = (GLuint)-1;
     G.raster_valid = 0;
     gl_check("present");
@@ -2700,7 +3564,10 @@ static void *gl_query_create(h5r_device *d, uint32_t type)
     own_thread();
     gl_query *q = (gl_query *)calloc(1, sizeof *q);
     q->type = type;
-    if (h5q_active && type == 8) q->event = h5q_event_new();
+    if (h5q_active && type == 8) {
+        q->event = h5q_event_new();
+        if (!q->event) h5r_renderer_failed(0, "OpenGL ES event query allocation failed");
+    }
     if (type == 9) glGenQueries(1, &q->name);
     return q;
 }
@@ -2713,7 +3580,7 @@ static void gl_query_issue(h5r_device *d, h5r_query *hq, uint32_t flags)
     if (q->type == 8) {
         if (flags & 1u) {
             if (q->event) {
-                h5q_event_issue(q->event);
+                AUDIT_GL(flush, "event query flush", 0, h5q_event_issue(q->event));
                 ++d->query_event_flushes;
                 G.occlusion_needs_flush = 0;
                 q->ended = 1;
@@ -2749,7 +3616,9 @@ static int gl_query_result(h5r_device *d, h5r_query *hq, uint32_t *value)
     own_thread();
     if (q->type == 8) {
         if (q->event) {
-            if (!h5q_event_ready(q->event)) return 0;
+            int ready = h5q_event_ready(q->event);
+            if (ready < 0) h5r_renderer_failed(1, "OpenGL ES event query could not establish completion");
+            if (!ready) return 0;
             *value = 1;
             return 1;
         }
@@ -2757,6 +3626,10 @@ static int gl_query_result(h5r_device *d, h5r_query *hq, uint32_t *value)
             /* The fence was submitted at Issue(END). */
             GLenum r = AUDIT_GL_RESULT(GLenum, wait, "glClientWaitSync", 0, glClientWaitSync(q->fence, 0, 0));
             if (r == GL_TIMEOUT_EXPIRED) return 0;
+            if (r == GL_WAIT_FAILED && !h5q_finish_valid())
+                h5r_renderer_failed(1, "OpenGL ES event fence wait and finish failed");
+        } else if (!h5q_finish_valid()) {
+            h5r_renderer_failed(1, "OpenGL ES event fence creation and finish failed");
         }
         *value = 1;
         return 1;
@@ -2777,6 +3650,34 @@ static int gl_query_result(h5r_device *d, h5r_query *hq, uint32_t *value)
     /* GLES reports only "any samples": the viewport's pixel count stands for visible */
     *value = any ? d->st.viewport[2] * d->st.viewport[3] : 0;
     return 1;
+}
+
+int h5r_gles_query_wait_prepare(h5r_query *hq, h5r_query_wait *wait)
+{
+    *wait = (h5r_query_wait){0};
+    if (!h5q_active || !h5q_event_block_enabled || hq->type != 8 ||
+        hq->dev->be != &h5r_gles_backend || !hq->backend) return 0;
+    h5q_event *e = ((gl_query *)hq->backend)->event;
+    if (!e || !e->issued) return 0;
+    uint64_t generation = e->issued; /* Producer fields only while machine-owned. */
+    /* Queue-delayed handover must sleep too. Only an explicit capacity refusal
+     * retains the old demand commands + 50 us backoff. */
+    if (atomic_load_explicit(&e->watch_generation, memory_order_acquire) != generation &&
+        atomic_load_explicit(&e->watch_refused_generation, memory_order_acquire) == generation) return 0;
+    atomic_fetch_add_explicit(&e->refs, 1, memory_order_relaxed);
+    *wait = (h5r_query_wait){e, generation};
+    return 1;
+}
+
+void h5r_gles_query_wait(h5r_query_wait *wait)
+{
+    h5q_event *e = wait->event;
+    if (!e) return;
+    /* No query/backend pointers or mutable producer generation cross the wait. */
+    h5q_event_wait_status(&e->completed, &e->failed, &e->watch_generation,
+        &e->watch_refused_generation, wait->generation);
+    h5q_event_release(e);
+    wait->event = NULL;
 }
 
 static void gl_query_destroy(h5r_device *d, h5r_query *hq)
@@ -2829,7 +3730,22 @@ static int filter_pass(h5r_device *d, gl_tex *src, h5r_image *dst, int kind, flo
     uint32_t w, h;
     GLuint fbo = target_fbo(&t, NULL, &w, &h);
     if (G.cur_fbo != fbo) { AUDIT_GL(framebuffer, "glBindFramebuffer", fbo, glBindFramebuffer(GL_FRAMEBUFFER, fbo)); G.cur_fbo = fbo; ++d->frame_passes; }
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return 0;
+    int i;
+    for (i = 0; i < G.fbo_count && G.fbos[i].fbo != fbo; ++i) {}
+    if (G.filter_fbo_check_every_pass || i == G.fbo_count || !G.fbos[i].filter_ok) {
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            if (i < G.fbo_count) G.fbos[i].filter_ok = 0;
+            return 0;
+        }
+        if (i < G.fbo_count) G.fbos[i].filter_ok = 1;
+    }
+    /* UIFILTER1_DISCARD: only this complete overwrite; UI blend targets retain their colour. */
+#ifndef H5R_FILTER_DISCARD
+#define H5R_FILTER_DISCARD 1
+#endif
+#if H5R_FILTER_DISCARD
+    gl_pass_discard(1);
+#endif
     if (!G.filter_sampler) {
         glGenSamplers(1, &G.filter_sampler);
         glSamplerParameteri(G.filter_sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -2849,6 +3765,10 @@ static int filter_pass(h5r_device *d, gl_tex *src, h5r_image *dst, int kind, flo
     glUniform1i(G.filter_loc[kind][0], 31);
     glUniform2f(G.filter_loc[kind][1], (float)w, (float)h);
     glUniform1f(G.filter_loc[kind][2], con);
+    if (void_verbose && G.pass.active) {
+        h5r_gl_pass_use(&G.pass.current, 1);
+        ++G.pass.current.draws;
+    }
     AUDIT_GL(draw, "glDrawArrays", 4, glDrawArrays(GL_TRIANGLE_STRIP, 0, 4));
     glBindSampler(31, 0);
     G.sampler_unit[31] = 0;
@@ -2858,9 +3778,6 @@ static int filter_pass(h5r_device *d, gl_tex *src, h5r_image *dst, int kind, flo
 static int gl_filter(h5r_device *d, h5r_image *src, h5r_image *dst, h5r_image *tmp, int mode, float con)
 {
     own_thread();
-    h5r_image_flush_uploads(src);
-    h5r_image_flush_uploads(dst);
-    if (tmp) h5r_image_flush_uploads(tmp);
     gl_tex *s = (gl_tex *)src->backend, *t = (gl_tex *)dst->backend, *m = tmp ? (gl_tex *)tmp->backend : NULL;
     if (!s || !t || s->depth || t->depth || s->compressed || mode < 1 || mode > 3) return 0;
     int kind = mode == 3 ? 3 : mode - 1;
@@ -2883,14 +3800,13 @@ static void gl_mem_report(h5r_device *d, char *out, size_t cap)
     }
     for (gl_buf *g = G.copies; g; g = g->next_copies) ++copies;
     snprintf(out, cap, "GL: %u programs of %u stages, %d samplers, %d framebuffers, %u buffers with copies, rings %u MiB",
-        programs, stages, G.sampler_count, G.fbo_count, copies, (G.uniforms.size + G.stream.size + G.ib.size) >> 20);
+        programs, stages, G.sampler_count, G.fbo_count, copies, (G.uniforms.size + G.stream.size) >> 20);
 }
 
 static void gl_finish(h5r_device *d)
 {
     (void)d;
     own_thread();
-    h5r_flush_uploads();
     AUDIT_GL(finish, "glFinish", 0, glFinish());
 }
 

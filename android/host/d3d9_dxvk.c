@@ -291,8 +291,13 @@ static uint32_t dxvk_guest_call(uint32_t guest, unsigned kind, unsigned slot, co
         return dxvk_present(object, kind, slot, args);
     case SLOT_BEGIN_SCENE:
         /* H5's normal frame has presented and released its old batches here (as dev_BeginScene). */
-        if (main_device && g_cur_func == 0x00A3FB70u && !shadow.in_scene && !shadow.recording)
+        if (main_device && g_cur_func == 0x00A3FB70u && !shadow.in_scene && !shadow.recording) {
             void_touch_render_frame_pump();
+            /* gfx_recreate releases object; do not call its old bridge handle. */
+            if (shadow.com.guest != guest || g_d3d_device != &shadow)
+                return g_d3d_device && g_d3d_device->in_scene ? D3D_OK : D3DERR_INVALIDCALL;
+            if (shadow.in_scene) return D3D_OK;
+        }
         break;
     default:
         break;

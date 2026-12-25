@@ -29,7 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from code_identity import (Mismatch, check_contract as check_entries, compare_function, compare_regions,  # noqa: E402
-                           direct_target, host_addresses, image, instruction_text, merge)
+                           direct_target, host_addresses, image, instruction_text, merge, _same_instruction)
 
 KERNEL = ROOT / "android/host/particle_spawn_native.c"
 KERNEL_RELATIVE = "android/host/particle_spawn_native.c"
@@ -117,6 +117,11 @@ FRAME_STAMP = "00F482AC"
 LIVE_CALLEES = ("00B109B0", "00475280", "00B10670", "008C61D0")
 LIVE_ALLOCATOR = "00878FD0"
 NOT_ADDRESSES = {}
+# The small-block allocator's words the kernel's native growths and deletes use: paired along the fast paths at the
+# heads of the allocation and of the free operator delete ends in (offsets below the limit). They are the same
+# instructions in every edition but the owner flag's offset in the thread block (PS_HEAP_OWNER).
+HEAP_HEADS = {LIVE_ALLOCATOR: 0x4F, "008790B0": 0x7F}
+HEAP_OWNER = ("cmp dword ptr [eax + 4], 0", "cmp dword ptr [eax + 8], 0")
 
 
 def _spawn(edition):
@@ -163,6 +168,27 @@ def _check_regions(details, regions, edition, what):
     for (offsets, _, toe_text, legacy_text), (toe_side, legacy_side) in zip(regions, details):
         if toe_side["text"] != toe_text or legacy_side["text"] != legacy_text:
             raise Mismatch(f"{edition} {what}: region {offsets} changed: {toe_side['text']} / {legacy_side['text']}")
+
+
+def _heap_words(toe, other, addresses):
+    """The allocator's words, paired along the fast paths at the heads of its two functions."""
+    values = {}
+    for (name, limit), b in zip(HEAP_HEADS.items(), addresses):
+        a = int(name, 16)
+        heads = [[i for i in img.instructions(start) if i.address - start < limit]
+                 for img, start in ((toe, a), (other, b))]
+        if [i.size for i in heads[0]] != [i.size for i in heads[1]]:
+            raise Mismatch(f"{name}/{b:08X}: the fast path is other code")
+        owners, outside = 0, {}
+        for x, y in zip(*heads):
+            texts = (f"{x.mnemonic} {x.op_str}", f"{y.mnemonic} {y.op_str}")
+            if texts == HEAP_OWNER:
+                owners += 1
+                continue
+            _same_instruction(toe, x, other, y, lambda t: t - a + b if a <= t < a + limit else None, values, outside)
+        if owners != 1:
+            raise Mismatch(f"{name}/{b:08X}: {owners} owner checks in the fast path")
+    return values
 
 
 def prove(edition):
@@ -243,6 +269,9 @@ def prove(edition):
         raise Mismatch(f"{edition}: the effect allocator is not one call after push 0xc8: {allocators}")
     merge(targets, {int(LIVE_ALLOCATOR, 16): allocators[1][0]}, "branch target")
     verdicts[LIVE_ALLOCATOR] = "other code (0x00B0FF00's building path's allocator, push 0xc8)"
+    heap = _heap_words(toe, other, [targets[int(name, 16)] for name in HEAP_HEADS])
+    merge(values, heap, "relocated value")
+    verdicts["the allocator's fast paths"] = f"the same but the owner flag's offset, {len(heap)} words"
     pairs = {}
     for table in (functions, values, targets):
         merge(pairs, table, "address")

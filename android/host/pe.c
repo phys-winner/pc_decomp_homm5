@@ -211,7 +211,7 @@ static uint32_t thunk_for(const char *dll, const char *name, uint32_t ordinal, i
             va = void_thunk(missing_import, name);
         }
         ++missing_count;
-        void_log("[void] import %s has no host implementation (traps if called)", key);
+        VLOG("[void] import %s has no host implementation (traps if called)", key);
     } else {
         return 0;
     }

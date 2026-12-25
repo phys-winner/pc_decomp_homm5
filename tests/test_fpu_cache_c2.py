@@ -76,7 +76,7 @@ def c2_block_fixture(name, source):
         signatures += ["uint32_t recomp_parity8(uint8_t v) {", "uint32_t recomp_flags_pack("]
     helpers = "\n".join(body(header, "static inline " + sig) for sig in signatures)
     names = ("_fpu_cmp", "HI8", "LO8", "CMP_B", "FK_NARROW", "FPU_CMP")
-    macros = "\n".join(line for line in header.splitlines() if any(
+    macros = "\n".join(line for line in [line for line in header.splitlines() if 'lift32_compare' not in line] if any(
         line.startswith("#define " + n + "(") or line.startswith("#define " + n + " ") for n in names))
     fixture = HARNESS.replace("/* ACTUAL_FLAG_ENUM */", flag_enum).replace("/* ACTUAL_FPU_HELPERS */", helpers + "\n" + macros)
     local_helpers = HELPERS
@@ -121,7 +121,7 @@ def c2_pose_fixture(source):
     fixture = fixture.replace("goto L_007CC7C0;", " ".join("if(0)goto " + label + ";" for label in labels))
     header = (ROOT / "android/runtime/recomp_types.h").read_text()
     names = ("_fpu_cmp", "HI8", "LO8", "CMP_B", "CMP_EQ", "CMP_NE", "TEST_Z", "FK_NARROW", "FPU_CMP", "RECOMP_PF")
-    helpers = "\n".join(line for line in header.splitlines() if any(
+    helpers = "\n".join(line for line in [line for line in header.splitlines() if 'lift32_compare' not in line] if any(
         line.startswith("#define " + n + "(") or line.startswith("#define " + n + " ") for n in names))
     helpers += "\n" + body(header, "static inline uint32_t recomp_parity8(uint8_t v) {")
     helpers += "\n" + body(header, "static inline uint32_t recomp_flags_pack(")

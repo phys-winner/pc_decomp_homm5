@@ -6,6 +6,11 @@
 #include <stdio.h>
 #include "native_mode.h"
 
+#define NULL_CHUNKLESS 0x00E8D7BCu
+#define NULL_CRC_SAVER 0x00E93664u
+#define NULL_TRACKER 0x00E1A534u
+#include "null_runs.h"
+
 extern void sub_00C059B0(void);
 extern void sub_00609AD0(void);
 extern void sub_00879240(void);
@@ -150,6 +155,12 @@ void void_grid_native_visit(void)
     if ((int32_t)eax > 0) {
         int more;
         do {
+            if ((int32_t)edi > 0 && (int32_t)ecx >= 0 && void_null_archive(ebx)) {
+                /* Runs end with the row: rows[] places every row on its own. */
+                const uint32_t row = ecx / edi, column = ecx % edi;
+                const int32_t in_row = (int32_t)(edi - column), left = (int32_t)(MEM32(esp + 0x10) * edi - ecx);
+                ecx += void_null_run(ebx, MEM32(GRID(esi)->rows + row * 4u) + column * 4u, left < in_row ? left : in_row);
+            }
             int64_t index = (int32_t)ecx;
             int32_t width = (int32_t)edi;
             eax = width ? (uint32_t)(index / width) : 0;
@@ -188,10 +199,10 @@ void void_grid_native_visit(void)
     RECOMP_EXIT_P(0xFFu);
 }
 
+/* <data>/grid-original = 1 runs the lifted body (A/B and rollback). */
 void void_grid_native_dispatch(void)
 {
     static void_native_mode_cache cache = VOID_NATIVE_MODE_CACHE_INIT;
-    int mode = void_native_mode_get(&cache, "native-grid", "[grid-native] mode=%d (cached for this process)");
-    if (mode) void_grid_native_visit();
-    else sub_00C059B0();
+    if (void_native_mode_get(&cache, "grid-original", "[grid-native] original=%d (cached for this process)")) sub_00C059B0();
+    else void_grid_native_visit();
 }

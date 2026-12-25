@@ -1,4 +1,4 @@
-"""Live GLES ring: stream is 8 x 4 MiB, uniforms and direct IB stay 16 segments.
+"""Live GLES ring: stream is 8 x 4 MiB, uniforms stay 16 segments.
 
 Fence and wait counts are compared on the same bytes. A next-chunk that wraps
 with modulo 16 while only 8 chunks exist must leave the allocation.
@@ -14,15 +14,17 @@ class GlesRingChunkTests(unittest.TestCase):
         text = GLES.read_text(encoding="utf-8")
         self.assertIn("ring_create(&G.stream, GL_ARRAY_BUFFER, 2u * H5R_STREAM_CHUNK, 8u, 16);", text)
         self.assertIn("ring_create(&G.uniforms, GL_UNIFORM_BUFFER, RING_CHUNK, RING_CHUNKS,", text)
-        self.assertIn("ring_create(r, GL_ELEMENT_ARRAY_BUFFER, 2u << 20, 16u, 4u)", text)
         self.assertIn("enum { H5R_STREAM_CHUNK = 2u << 20", (ROOT / "android/render/h5r_internal.h").read_text(encoding="utf-8"))
         live = text[text.index("static int ring_create("):text.index("static int gles_submit_enabled(")]
-        bad = live.replace("% r->chunks", "% 16u", 1)
+        bad = live.replace("next = (chunk + 1) % r->chunks", "next = (chunk + 1) % 16u", 1)
         for old, new in (
             ("ring_create", "ring_create_bad"),
             ("ring_next_chunk", "ring_next_chunk_bad"),
             ("ring_worker_reuse", "ring_worker_reuse_bad"),
             ("ring_put_ordered", "ring_put_ordered_bad"),
+            ("ring_take", "ring_take_bad"),
+            ("index_copy", "index_copy_bad"),
+            ("h5r_gles_place_indices", "h5r_gles_place_indices_bad"),
             ("ring_put(", "ring_put_bad("),
             ("held_leave_n", "held_leave_n_bad"),
             ("held_leave", "held_leave_bad"),
@@ -30,6 +32,12 @@ class GlesRingChunkTests(unittest.TestCase):
             ("ring_leave_held", "ring_leave_held_bad"),
             ("held_fence_flush", "held_fence_flush_bad"),
             ("HELD_LEAVES", "HELD_LEAVES_BAD"),
+            ("ring_left", "ring_left_bad"),
+            ("ring_number", "ring_number_bad"),
+            ("ring_waited", "ring_waited_bad"),
+            ("ring_waits", "ring_waits_bad"),
+            ("ring_fences", "ring_fences_bad"),
+            ("RING_FENCE_FROM", "RING_FENCE_FROM_BAD"),
             ("base_scratch", "base_scratch_bad"),
         ):
             bad = bad.replace(old, new)
@@ -40,6 +48,10 @@ class GlesRingChunkTests(unittest.TestCase):
 #include <stdlib.h>
 #include <string.h>
 typedef unsigned GLenum;
+#define own_thread() ((void)0)
+/* h5r_gather.h needs clang; its copy is checked by test_h5r_gather.py. */
+static void h5r_gather_copy(uint8_t *dst,const uint8_t *src,const uint32_t *order,uint32_t n,uint32_t stride)
+{ for(uint32_t i=0;i<n;++i) memcpy(dst+(size_t)i*stride,src+(size_t)order[i]*stride,stride); }
 typedef unsigned GLuint;
 typedef unsigned GLbitfield;
 typedef unsigned char GLboolean;
@@ -60,18 +72,26 @@ typedef struct gl_ring {
     uint8_t *ptr;
     GLsync fence[RING_CHUNKS];
     uint64_t fence_frame[RING_CHUNKS];
+    uint32_t turn[RING_CHUNKS];
+    uint64_t leave_frame; uint32_t leaves, fenced; uint8_t cover[RING_CHUNKS];
 } gl_ring;
+static uint32_t ring_turns;
 static struct {
     uint64_t frame;
     h5r_buffer_storage_fn buffer_storage;
-    gl_ring uniforms, stream, ib;
-    uint64_t ib_epoch[RING_CHUNKS];
+    gl_ring uniforms, stream;
     uint32_t last_block_size[4];
+    uint64_t uniform_epoch; void *constant_bound[2];
 } G;
 static int h5q_active;
 static uint64_t h5q_completed;
 #define atomic_load_explicit(p, order) (*(p))
 #define glFinish() assert(0)
+/* the worker's side of the ring: this probe runs without a worker (test_gles_ring_fence.py has it) */
+#define h5q_ring_fence(ring, chunk) assert(0)
+#define h5q_ring_wait(ring, chunk) assert(0)
+#define h5q_now_ns() 0u
+#define LOGGL(...) ((void)0)
 static gl_ring *spy_ring;
 static unsigned n_fence, n_wait, n_delete, storage_calls;
 static unsigned long long storage_bytes;
@@ -146,7 +166,7 @@ static void count_warm(gl_ring *r, uint32_t (*put)(gl_ring *, const void *, uint
     assert(!oob && !overwrite);
 }
 int main(void) {
-    enum { STREAM = 32u << 20, UNIFORM = 16u << 20, IB = 32u << 20 };
+    enum { STREAM = 32u << 20, UNIFORM = 16u << 20 };
     uint8_t *mem = (uint8_t *)malloc((size_t)STREAM + (4u << 20));
     uint8_t *oldmem = (uint8_t *)malloc(STREAM);
     uint8_t *guard = mem + STREAM;
@@ -162,8 +182,6 @@ int main(void) {
     G.stream.ptr = mem;
     assert(ring_create(&G.uniforms, GL_UNIFORM_BUFFER, 1u << 20, 16u, 256));
     assert(G.uniforms.size == UNIFORM && G.uniforms.chunks == 16);
-    assert(ring_create(&G.ib, GL_ELEMENT_ARRAY_BUFFER, 2u << 20, 16u, 4));
-    assert(G.ib.size == IB && G.ib.chunks == 16);
     gl_ring rejected = {0};
     assert(!ring_create(&rejected, GL_ARRAY_BUFFER, 4u << 20, 0, 16));
     assert(!ring_create(&rejected, GL_ARRAY_BUFFER, 4u << 20, 17u, 16));
@@ -175,10 +193,6 @@ int main(void) {
     spy_ring = &G.stream; G.stream.chunk = 0;
     ring_next_chunk(&G.stream);
     assert(G.last_block_size[0] == 4 && G.stream.chunk == 1);
-    uint64_t epoch = G.ib_epoch[1];
-    spy_ring = &G.ib; G.ib.ptr = oldmem; G.ib.chunk = 0;
-    ring_next_chunk(&G.ib);
-    assert(G.ib_epoch[1] == epoch + 1);
     /* Recreate clean rings for the byte run. */
     memset(&G.stream, 0, sizeof G.stream);
     assert(ring_create(&G.stream, GL_ARRAY_BUFFER, 4u << 20, 8u, 16));

@@ -333,23 +333,10 @@ class ThreadRepinTest(unittest.TestCase):
                              r"void_guest_affinity_changed\(\);")
 
     def test_acquisition_reasserts_existing_guest_affinity(self):
-        source=(ROOT/"android/host/threads.c").read_text(encoding="utf8")
-        signatures=["long void_cpu_max_freq(","static void big_cores_init(void)\n{","static void core_pool_update_locked(",
-                    "static void core_refresh_once(","static void *core_monitor(","static void core_learn_locked(uint64_t now)\n{",
-                    "static void core_summary_locked(uint64_t now)\n{","static unsigned long long core_mask_bits(const cpu_set_t *mask)\n{",
-                    "uint64_t void_big_cores_mask(",
-                    "void void_pin_renewal_lazy(","static int pin_still_fresh(",
-                    "void void_guest_affinity_changed(","static void pin_guest_thread(void)\n{",
-                    "static void machine_acquire(","static void machine_release(",
-                    "void void_machine_enter(","void void_machine_leave(",
-                    "void void_blocking_begin(","void void_blocking_end(","int void_machine_is_owned("]
-        # Include the opening brace to distinguish pinning's forward declaration.
-        functions="\n".join(body(source,s) for s in signatures)
-        queue=(ROOT/"android/render/h5r_gles_submit.h").read_text(encoding="utf8")
-        functions += "\n" + body(queue,"static void h5q_reassert_game(")
+        from test_core_recovery import harness
         for edition in ("toe", "vanilla", "hof"):
-            compile_probe("thread_repin_"+edition,HARNESS.replace("/* PRODUCTION */",functions),{},
-                          extra_flags=() if edition=="toe" else ("/DHOMM5_LEGACY_UI",))
+            compile_probe("thread_repin_" + edition, harness(), {},
+                          extra_flags=() if edition == "toe" else ("/DHOMM5_LEGACY_UI",))
 
 
 if __name__=="__main__":unittest.main()

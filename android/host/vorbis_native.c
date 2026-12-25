@@ -6,7 +6,7 @@
 #pragma STDC FP_CONTRACT OFF
 #include "../../reference/vorbis/mdct_inverse.h"
 
-extern void sub_1103A40A(void);
+extern void sub_1103A40A(void), sub_1103B97F(void), sub_1103C18C(void), sub_1103AFC7(void), sub_11038572(void), sub_11036705(void);
 
 static enum { UNSET, NATIVE, LIFTED, CHECK } mode;
 static unsigned long long blocks, mismatched;
@@ -70,7 +70,11 @@ void vorbis_mdct_route(void)
     }
     int log2n = guest_word(lookup + 4);
     if (mode == LIFTED || log2n < 6 || log2n > 13 || n != (1 << log2n) ||
-        g_fp_top != 0 || g_fpu_tw != 0xffff) {
+        g_fp_top != 0
+#ifndef RECOMP_X87_LEAN
+        || g_fpu_tw != 0xffff
+#endif
+        ) {
         sub_1103A40A();
         return;
     }
@@ -92,4 +96,54 @@ void vorbis_mdct_route(void)
     /* The transformed return does not publish the dead local flags. */
     lift32_clear_c1();
     g_esp = sp + 4;
+}
+
+/* ---- the rest of the decoder (vorbis_decode.h). <data>/vorbis_decode_off: the lifted bodies, as before. */
+#include "vorbis_decode.h"
+
+static int decode_native(void)
+{
+    static int state;            /* 0 not asked, 1 native, 2 lifted */
+    if (!state) {
+        state = flag_present("vorbis_decode_off") || flag_present("vorbis_native_off") ? 2 : 1;
+        void_log("[vorbis] decoder %s cw=0x%04x", state == 1 ? "native" : "lifted", g_fpu_cw);
+    }
+    return state == 1 && g_fp_top == 0
+#ifndef RECOMP_X87_LEAN
+        && g_fpu_tw == 0xffff
+#endif
+        ;
+}
+
+static void decode_return(uint32_t sp, uint32_t result)
+{
+    g_eax = result;
+    lift32_clear_c1();
+    g_esp = sp + 4;
+}
+
+void vorbis_residue_route(void)
+{
+    const uint32_t sp = g_esp;
+    if (decode_native() && vd_residue(sp)) decode_return(sp, 0); else sub_1103B97F();
+}
+void vorbis_floor_route(void)
+{
+    const uint32_t sp = g_esp;
+    if (decode_native()) decode_return(sp, vd_floor(sp)); else sub_1103C18C();
+}
+void vorbis_mapping_route(void)
+{
+    const uint32_t sp = g_esp;
+    if (decode_native() && vd_mapping(sp)) decode_return(sp, 0); else sub_1103AFC7();
+}
+void vorbis_blockin_route(void)
+{
+    if (!decode_native() || !vd_blockin(g_esp, sub_11038572)) sub_11038572();
+}
+void vorbis_read_route(void)
+{
+    const uint32_t sp = g_esp;
+    uint32_t result;
+    if (decode_native() && vd_read(sp, &result)) decode_return(sp, result); else sub_11036705();
 }

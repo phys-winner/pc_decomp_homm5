@@ -23,18 +23,6 @@ static uint32_t safe_root;
    current one may still hold an inset parent rectangle. */
 static int safe_mode = 1, safe_mode_pending = 1, safe_applied;
 static uint32_t viewport_scratch;
-/* Save/load body column moved below its title by scale_load_title: the anchor
-   pass must accept that Y as placed, or it lays the column back every pump and
-   the Load button jumps away from the finger between delivery and commit. */
-static struct { uint32_t window, placement, root; float extra; } load_column[64];
-static unsigned load_column_count;
-static float scale_load_column_extra(uint32_t child, uint32_t placement, uint32_t root)
-{
-    for (unsigned i = 0; i < load_column_count; ++i)
-        if (load_column[i].window == child && load_column[i].placement == placement &&
-            load_column[i].root == root) return load_column[i].extra;
-    return 0;
-}
 static struct {
     uint32_t screen, root, type;
     float width, height, actual_x, actual_y;
@@ -185,8 +173,6 @@ static uint32_t scale_modal_widget(uint32_t root)
 }
 
 static void scale_resource_text(uint32_t window, unsigned depth, unsigned *remaining, int inside);
-static void scale_scenario_title(uint32_t root);
-static void scale_load_title(uint32_t root, float width, float height);
 static int scale_relayout_layer(const scale_layer *layer);
 static int scale_prepare_layer(const scale_layer *layer);
 static void scale_cinematic_text(uint32_t window, unsigned depth, unsigned *remaining);
@@ -269,8 +255,6 @@ static void scale_draw_in_canvas(void_fn draw, float width, float height, uint32
         scale_resource_text(window, 0, &remaining, full ? 6 : 0);
         if (text_epoch) *text_epoch = canvas_epoch;
     }
-    if (owner && owner->type == 0x00E3E5C4u && scale_draw_live(owner, window))
-        scale_scenario_title(window);
     if (owner && (owner->type == 0x00E3261Cu || owner->type == 0x00E3DD4Cu ||
                   owner->type == 0x00E3D1ECu) && scale_draw_live(owner, window)) {
         unsigned remaining = 4096;
@@ -286,23 +270,6 @@ static void scale_draw_in_canvas(void_fn draw, float width, float height, uint32
     --drawing_layer;
     MEMF(0x00F74BE0u) = saved_w;
     MEMF(0x00F74BE4u) = saved_h;
-}
-
-/* Run the save/load header pass on the retained layer's own canvas before
-   every draw. Native relayout may have restored its descriptors this frame.
-   Initial draw preparation repeats the pass after its own relayout below. */
-static void scale_load_layer_title(uint32_t root, float width, float height)
-{
-    if (scale_percent <= 100) return;
-    float saved_w = MEMF(0x00F74BE0u), saved_h = MEMF(0x00F74BE4u);
-    void_regs saved;
-    void_regs_save(&saved);
-    MEMF(0x00F74BE0u) = width; MEMF(0x00F74BE4u) = height;
-    ++preparing_layer;
-    scale_load_title(root, width, height);
-    --preparing_layer;
-    MEMF(0x00F74BE0u) = saved_w; MEMF(0x00F74BE4u) = saved_h;
-    void_regs_load(&saved);
 }
 
 static void scale_layer_draw(void)
@@ -334,14 +301,12 @@ static void scale_layer_draw(void)
                 if (cap < layer->percent) layer->ready = 0;
                 layer->cap = cap;
             }
-            scale_load_layer_title(layer->root - 0xF8, layer->width, layer->height);
             scale_draw_in_canvas(draw, layer->width, layer->height, layer->root - 0xF8,
                                  layer, &layer->text_epoch);
             return;
         }
         if (layer->modal.window == g_ecx && scale_layer_live(layer) &&
             scale_modal_widget(layer->root) == layer->modal.widget) {
-            scale_load_layer_title(layer->modal.widget, layer->modal.width, layer->modal.height);
             scale_draw_in_canvas(draw, layer->modal.width, layer->modal.height, layer->modal.widget,
                                  layer, &layer->modal_text_epoch);
             return;
@@ -815,9 +780,101 @@ static int scale_element(uint32_t window, uint32_t placement, float frame[4], in
     return (int)root; /* Also identify the actual owner: never inset an unrelated modal/root. */
 }
 
+/* A shown window centred on both axes, where the original layout puts it. */
+static int scale_centred_rect(uint32_t placement, const float parent[4], float rect[4])
+{
+    if (!placement || !MEM8(placement + 0x70) || MEM32(placement + 0x94) != 1 || MEM32(placement + 0x9C) != 1) return 0;
+    for (int axis = 0; axis < 2; ++axis) {
+        float size = MEMF(placement + 0xA4 + 4 * axis);
+        rect[axis] = scale_native_position(1, parent[axis], parent[axis + 2] - parent[axis],
+                                           MEMF(placement + 0x88 + 4 * axis), 0, size);
+        rect[axis + 2] = rect[axis] + size;
+        if (!(size >= 1) || !isfinite(rect[axis]) || !isfinite(rect[axis + 2])) return 0;
+    }
+    return 1;
+}
+
+static int scale_holds(const float outer[4], const float inner[4])
+{
+    return inner[0] >= outer[0] - 1 && inner[1] >= outer[1] - 1 && inner[2] <= outer[2] + 1 && inner[3] <= outer[3] + 1;
+}
+
+/* The game draws a parchment and its title, frames and lists as separate sibling windows. They
+   share one centre, so the original layout never moves them against each other. Anchoring and
+   clamping each of them alone did: the parchment stopped at the screen's edge while its content
+   went on. Every centred window therefore takes the shift of its sheet, the largest shown centred
+   sibling that holds it. A sheet larger than the view (the 1024x768 ones) keeps its near edge
+   there, or moves as far as its content needs. A modal box over a sheet is not its content. */
+static struct { uint32_t owner, begin, end, modal; float parent[4]; unsigned count;
+                struct { uint32_t window; float rect[4]; } row[256]; } sheet_rows;
+
+/* The shown centred windows of one parent. Read once for all of them: a pump asks for every window of
+   the screen in every frame. Forgotten before each pump, after each guest call and in the layout hook. */
+static int scale_sheet_rows(uint32_t owner, uint32_t root, const float parent[4])
+{
+    uint32_t begin = scale_read32(owner + 0xA4), end = scale_read32(owner + 0xA8);
+    if (!owner || !begin || end < begin || (end - begin) % 4 || end - begin > 4096 || !void_vm_readable(begin, end - begin)) return 0;
+    if (sheet_rows.owner == owner && sheet_rows.begin == begin && sheet_rows.end == end &&
+        !memcmp(sheet_rows.parent, parent, sizeof sheet_rows.parent)) return 1;
+    uint32_t modal = scale_modal_widget(root + 0xF8);
+    for (unsigned depth = 0; modal && depth < 64 && scale_read32(modal + 0x28) != owner; ++depth)
+        modal = scale_read32(modal + 0x28);
+    sheet_rows.owner = owner; sheet_rows.begin = begin; sheet_rows.end = end; sheet_rows.modal = modal;
+    memcpy(sheet_rows.parent, parent, sizeof sheet_rows.parent);
+    sheet_rows.count = 0;
+    for (uint32_t at = begin; at < end && sheet_rows.count < sizeof sheet_rows.row / sizeof *sheet_rows.row; at += 4) {
+        uint32_t child = MEM32(at);
+        if (!child || child == modal || !scale_centred_rect(scale_placement(child), parent, sheet_rows.row[sheet_rows.count].rect)) continue;
+        sheet_rows.row[sheet_rows.count++].window = child;
+    }
+    return 1;
+}
+
+static void scale_sheet_shift(uint32_t window, uint32_t root, uint32_t placement, const float parent[4],
+                              const float frame[4], const float view[2], float shift[2])
+{
+    float own[4], sheet[4];
+    if (!scale_centred_rect(placement, parent, own) || !scale_sheet_rows(scale_read32(window + 0x28), root, parent) ||
+        window == sheet_rows.modal) return;
+    memcpy(sheet, own, sizeof sheet);
+    for (unsigned i = 0; i < sheet_rows.count; ++i) {
+        const float *rect = sheet_rows.row[i].rect;
+        if (sheet_rows.row[i].window != window && scale_holds(rect, own) &&
+            (rect[2] - rect[0]) * (rect[3] - rect[1]) > (sheet[2] - sheet[0]) * (sheet[3] - sheet[1])) memcpy(sheet, rect, sizeof sheet);
+    }
+    for (int axis = 0; axis < 2; ++axis) {
+        float size = sheet[axis + 2] - sheet[axis], moved;
+        if (size <= view[axis]) {
+            moved = scale_anchor_shift(1, sheet[axis], size, frame[axis], frame[axis + 2], view[axis]);
+            if (sheet[axis + 2] + moved > view[axis] && sheet[axis] + moved >= 1) moved = floorf(view[axis] - sheet[axis + 2]);
+        } else {
+            float low = INFINITY, high = -INFINITY;
+            for (unsigned i = 0; i < sheet_rows.count; ++i) {
+                const float *rect = sheet_rows.row[i].rect;
+                if (!scale_holds(sheet, rect) || rect[axis + 2] - rect[axis] > view[axis]) continue;
+                low = fminf(low, rect[axis]); high = fmaxf(high, rect[axis + 2]);
+            }
+            if (low > high) continue;
+            moved = -frame[axis];
+            if (high + moved > view[axis]) moved = floorf(view[axis] - high);
+            if (low + moved < 0) moved = -low;
+        }
+        shift[axis] = moved;
+    }
+}
+
+/* A full-size picture without windows of its own is a sheet; other full-size windows are the
+   screens' "Main" containers. */
+static int scale_full_sheet(uint32_t window, uint32_t placement)
+{
+    return MEM32(placement + 0x94) == 1 && MEM32(placement + 0x9C) == 1 &&
+           scale_read32(window + 0xA4) == scale_read32(window + 0xA8);
+}
+
 /* Where the original layout 0x00A50560 places an element inside the parent
-   rectangle, and the shift that anchors it on the view. */
-static void scale_place(uint32_t placement, const float parent[4], const float frame[4], float view_w, float view_h,
+   rectangle, and the shift that anchors it on the view. A window of a screen (with that
+   screen's root) keeps its place on its sheet; 0: a box placed on its own. */
+static void scale_place(uint32_t window, uint32_t root, uint32_t placement, const float parent[4], const float frame[4], float view_w, float view_h,
                         float position[2], float size[2], float shift[2])
 {
     for (int axis = 0; axis < 2; ++axis) {
@@ -830,6 +887,7 @@ static void scale_place(uint32_t placement, const float parent[4], const float f
         shift[axis] = scale_anchor_shift(mode, position[axis], size[axis], frame[axis], frame[axis + 2],
                                          axis ? view_h : view_w);
     }
+    if (window) scale_sheet_shift(window, root, placement, parent, frame, (const float[2]){view_w, view_h}, shift);
     /* Its border is part of the left-anchored ATB texture, not this text panel. */
     if (scale_read32(viewport.screen) == 0x00E1DA84u && scale_named(placement, "PredictionBox") &&
         frame[2] - frame[0] > view_w + 0.5f)
@@ -839,11 +897,11 @@ static void scale_place(uint32_t placement, const float parent[4], const float f
         shift[1] = roundf(fminf(50.0f, view_h * .1f) - position[1]);
 }
 
-static void scale_place_safe(uint32_t owner, uint32_t placement, const float parent[4], const float frame[4],
+static void scale_place_safe(uint32_t window, uint32_t owner, uint32_t placement, const float parent[4], const float frame[4],
                               float view_w, float view_h, float position[2], float size[2], float shift[2])
 {
     if (!scale_safe_owner(owner)) {
-        scale_place(placement, parent, frame, view_w, view_h, position, size, shift);
+        scale_place(window, owner, placement, parent, frame, view_w, view_h, position, size, shift);
         return;
     }
     float inner_parent[4], inner_frame[4];
@@ -852,7 +910,7 @@ static void scale_place_safe(uint32_t owner, uint32_t placement, const float par
         inner_frame[i] = frame[i] - safe_active[i % 2];
     }
     float inner_view[2] = {view_w - safe_active[0] - safe_active[2], view_h - safe_active[1] - safe_active[3]};
-    scale_place(placement, inner_parent, inner_frame, inner_view[0], inner_view[1], position, size, shift);
+    scale_place(window, owner, placement, inner_parent, inner_frame, inner_view[0], inner_view[1], position, size, shift);
     for (int axis = 0; axis < 2; ++axis) {
         /* A cutout also activates this pass at UI100. On an unreduced axis the
            root's inset parent rectangle already moves the whole interface away
@@ -881,6 +939,7 @@ static void scale_layout_window(void)
 {
     static uint32_t scratch;
     static unsigned depth;
+    sheet_rows.owner = 0;
     uint32_t window = g_ecx, rect = scale_read32(g_esp + 4), placement = 0;
     float view_w = MEMF(0x00F74BE0u), view_h = MEMF(0x00F74BE4u), parent[4], frame[4];
     float position[2], size[2], shift[2];
@@ -889,7 +948,8 @@ static void scale_layout_window(void)
     int reduced = view_w < 1023.5f || view_h < 767.5f;
     if ((!reduced && !safe_root) || !isfinite(view_w) || !isfinite(view_h) ||
         !rect || !void_vm_readable(rect, 16) || !(placement = scale_placement(window)) ||
-        !(owner = (uint32_t)scale_element(window, placement, frame, &container)) || container ||
+        !(owner = (uint32_t)scale_element(window, placement, frame, &container)) ||
+        (container && !scale_full_sheet(window, placement)) ||
         (!reduced && !scale_safe_owner(owner))) {
         sub_00A50560();
         return;
@@ -906,11 +966,7 @@ static void scale_layout_window(void)
     }
     /* A root's own children are laid out in the rectangle given (a dialog's is the screen's). */
     if (scale_is_root(scale_read32(window + 0x28))) memcpy(frame, parent, sizeof frame);
-    scale_place_safe(owner, placement, parent, frame, view_w, view_h, position, size, shift);
-    /* The game's own relayout of the save/load body column (selection, list
-       refresh) keeps it below its title too, so its hit rectangle never returns
-       to the unshifted row between this call and the next draw. */
-    if (load_column_count) shift[1] += scale_load_column_extra(window, placement, scale_read32(window + 0x28));
+    scale_place_safe(window, owner, placement, parent, frame, view_w, view_h, position, size, shift);
     if ((!shift[0] && !shift[1]) || !scratch || !void_vm_writable(scratch, 16 * 8)) {
         sub_00A50560();
         return;
@@ -1082,11 +1138,11 @@ static void scale_anchor(uint32_t parent, unsigned depth, scale_pass *pass)
         uint32_t owner = 0;
         if (!placement || !void_vm_readable(child, 0xF0) ||
             !(owner = (uint32_t)scale_element(child, placement, frame, &container))) continue;
-        if (container) {
+        if (container && !scale_full_sheet(child, placement)) {
             scale_anchor(child, depth + 1, pass);
             continue;
         }
-        scale_place_safe(owner, placement, rect, frame, pass->view_w, pass->view_h, position, size, shift);
+        scale_place_safe(child, owner, placement, rect, frame, pass->view_w, pass->view_h, position, size, shift);
         if (scale_read32(viewport.screen) == 0x00E1DA84u && MEM32(placement + 0x94) == 2) {
             if ((scale_named(placement, "ATBBar") || scale_named(placement, "PlacementBar")) &&
                 MEM32(placement + 0x9C) == 0)
@@ -1110,7 +1166,7 @@ static void scale_anchor(uint32_t parent, unsigned depth, scale_pass *pass)
         /* Every shown element is measured, also one its own code repositions (a modal, or an adventure
            dialog such as level-up that centres itself without a modal loop): otherwise fitting
            alternates between scales and aborts every pending click. */
-        if (size[0] >= 1 && size[1] >= 1) {
+        if (!container && size[0] >= 1 && size[1] >= 1) {
             /* Keep a far-edge inset too, so moving one panel cannot cover its siblings. */
             float inset_x = MEM32(placement + 0x9C) == 2 ? fmaxf(0, -MEMF(placement + 0x88)) : 0;
             float inset_y = MEM32(placement + 0x94) == 2 ? fmaxf(0, -MEMF(placement + 0x8C)) : 0;
@@ -1118,19 +1174,7 @@ static void scale_anchor(uint32_t parent, unsigned depth, scale_pass *pass)
             pass->need_h = fmaxf(pass->need_h, size[1] + inset_y);
             scale_measure_layout(pass, placement, depth, size);
         }
-        float column_extra = load_column_count ? scale_load_column_extra(child, placement, parent) : 0;
-        if (column_extra > 0) {
-            /* The save/load body column sits below its title: anchor it to that
-               same Y, so this pass and scale_load_title never disagree. */
-            shift[1] += column_extra;
-            if (scale_near(x, position[0] + shift[0]) && scale_near(y, position[1] + shift[1])) continue;
-            static unsigned column_logs;
-            if (column_logs < 24) {
-                ++column_logs;
-                VLOG("[touch] save-load-column anchor win=%08X at=%.1f,%.1f target=%.1f,%.1f extra=%.1f",
-                     child, x, y, position[0] + shift[0], position[1] + shift[1], column_extra);
-            }
-        } else if (native || placed) {
+        if (native || placed) {
             if (placed) continue;
         } else {
             /* Windows their own code places (dialogs it centres on 1024x768, tooltips,
@@ -1158,6 +1202,7 @@ static void scale_anchor(uint32_t parent, unsigned depth, scale_pass *pass)
         float moved[4] = {rect[0] + shift[0], rect[1] + shift[1], rect[2] + shift[0], rect[3] + shift[1]};
         memcpy(GPTR(viewport_scratch), moved, sizeof moved);
         void_call_guest_this(layout, child, 1, &viewport_scratch);
+        sheet_rows.owner = 0;
         ++pass->moved;
     }
 }
@@ -1234,6 +1279,82 @@ static void scale_measure_native_combat(uint32_t screen, uint32_t root, float wi
     scale_battle_frame(screen, width, height, pass.hud_top, pass.stack_top, pass.stack_bottom);
 }
 
+/* The menu scrolls hang in a corner of the screen, a full-size parchment stands in its centre. A smaller
+   canvas brings them together: the "Create" scroll of the LAN window covered the last sliders of its
+   settings. Returns the largest canvas ratio at which no corner window covers a control on such a
+   parchment that the original 100% layout keeps free. Uses only the native placements, so the answer does not depend
+   on the present scale. 8 units: the blank margin of the scroll pictures. */
+static float scale_corner_ratio(uint32_t parent, uint32_t modal, float base_w, float base_h, unsigned depth)
+{
+    static const float page[4] = {0, 0, 1024, 768};
+    struct { uint32_t mode[2]; float extent[2]; } corner[8];
+    struct { uint32_t window; float rect[4]; } centred[32];
+    unsigned corners = 0, count = 0;
+    int sheet = 0;
+    float ratio = INFINITY;
+    uint32_t begin = scale_read32(parent + 0xA4), end = scale_read32(parent + 0xA8);
+    if (!begin || end < begin || (end - begin) % 4 || end - begin > 4096 || !void_vm_readable(begin, end - begin)) return ratio;
+    for (uint32_t at = begin; at < end; at += 4) {
+        uint32_t child = MEM32(at), placement = child && child != modal ? scale_placement(child) : 0;
+        if (!placement || !MEM8(placement + 0x70)) continue;
+        uint32_t mode[2] = {MEM32(placement + 0x9C), MEM32(placement + 0x94)};
+        float size[2] = {MEMF(placement + 0xA4), MEMF(placement + 0xA8)};
+        if (mode[0] == 1 && mode[1] == 1 && size[0] >= 1023.5f && size[1] >= 767.5f) {
+            if (scale_full_sheet(child, placement)) sheet = 1;
+            else if (!depth) ratio = fminf(ratio, scale_corner_ratio(child, modal, base_w, base_h, 1));
+        } else if (scale_centred_rect(placement, page, centred[count].rect)) {
+            centred[count].window = child;
+            count += count + 1 < sizeof centred / sizeof *centred;
+        } else if ((mode[0] == 0 || mode[0] == 2) && (mode[1] == 0 || mode[1] == 2) && size[0] >= 64 && size[1] >= 32 &&
+                   corners < sizeof corner / sizeof *corner) {
+            int near = 1;
+            for (int axis = 0; axis < 2; ++axis) {
+                float position = MEMF(placement + 0x88 + 4 * axis);
+                near = near && fabsf(position) <= 64 && isfinite(size[axis]);   /* else a button placed by coordinates */
+                corner[corners].mode[axis] = mode[axis];
+                corner[corners].extent[axis] = (mode[axis] ? -position : position) + size[axis];
+            }
+            corners += near;
+        }
+    }
+    for (unsigned i = 0; corners && i < count; ++i) {
+        /* On its own only a window of nearly the screen's size is a parchment (the LAN lobby, 981x716). */
+        if (!sheet && (centred[i].rect[2] - centred[i].rect[0] < 900 || centred[i].rect[3] - centred[i].rect[1] < 700)) continue;
+        begin = scale_read32(centred[i].window + 0xA4); end = scale_read32(centred[i].window + 0xA8);
+        int leaf = !begin || end <= begin || (end - begin) % 4 || end - begin > 4096 || !void_vm_readable(begin, end - begin);
+        for (uint32_t at = leaf ? 0 : begin; at < (leaf ? 4 : end); at += 4) {
+            float rect[4], need[2][2];
+            memcpy(rect, centred[i].rect, sizeof rect);
+            if (!leaf) {
+                uint32_t child = MEM32(at), placement = child ? scale_placement(child) : 0;
+                if (!placement || !MEM8(placement + 0x70)) continue;
+                for (int axis = 0; axis < 2; ++axis) {
+                    uint32_t mode = MEM32(placement + (axis ? 0x94 : 0x9C));
+                    float origin = centred[i].rect[axis], span = centred[i].rect[axis + 2] - origin, low = MEMF(placement + 0xB0 + 4 * axis);
+                    float size = scale_size(mode, span, MEMF(placement + 0xA4 + 4 * axis), low, MEMF(placement + 0xBC + 4 * axis));
+                    rect[axis] = scale_native_position(mode, origin, span, MEMF(placement + 0x88 + 4 * axis), low, size);
+                    rect[axis + 2] = rect[axis] + size;
+                }
+            }
+            if (!(rect[2] - rect[0] >= 1) || !(rect[3] - rect[1] >= 1)) continue;
+            for (unsigned k = 0; k < corners; ++k) {
+                for (int axis = 0; axis < 2; ++axis)
+                    for (int margin = 0; margin < 2; ++margin) {
+                        /* Both windows side by side on the half of the canvas between the centre and that edge. */
+                        float full = page[axis + 2];
+                        float both = (corner[k].mode[axis] ? rect[axis + 2] : full - rect[axis]) + corner[k].extent[axis] - 8.0f * (float)margin;
+                        /* A full-size parchment keeps its near edge on the screen once it does not fit. */
+                        int kept = sheet && both <= full;
+                        need[axis][margin] = !kept ? 2.0f * both - full : axis && !corner[k].mode[axis] ? 1.0f : both;
+                    }
+                if (base_w < need[0][0] && base_h < need[1][0]) continue;   /* the original covers it too */
+                ratio = fminf(ratio, fmaxf(base_w / fmaxf(1, need[0][1]), base_h / fmaxf(1, need[1][1])));
+            }
+        }
+    }
+    return ratio;
+}
+
 /* Anchors (or only measures) the shown elements of a screen root (a CWindowScreen).
    Returns the largest scale (100..percent) they fit on the screen at, or 0 when it
    cannot tell. */
@@ -1241,6 +1362,7 @@ static int scale_fits(uint32_t root, int anchor, float width, float height, floa
 {
     scale_pass pass = {.view_w = width, .view_h = height, .anchor = anchor, .remaining = 4096, .hud_top = height, .map_bottom = height};
     if (!scale_is_root(root)) return 0;
+    sheet_rows.owner = 0;
     uint32_t type = scale_read32(viewport.screen);
     pass.hidden_dialogs = type != 0x00E230E4u && type != 0x00E1DA84u;
     /* The canvas is smaller than the 100% one; a cutout-only pass keeps the native camera frames. */
@@ -1271,6 +1393,9 @@ static int scale_fits(uint32_t root, int anchor, float width, float height, floa
     int fits = percent;
     if (pass.need_w > 0) fits = (int)fminf((float)fits, floorf(base_w * 100.0f / pass.need_w));
     if (pass.need_h > 0) fits = (int)fminf((float)fits, floorf(base_h * 100.0f / pass.need_h));
+    /* The map and the battle keep their own rules for the panels; their centred windows are dialogs over them. */
+    if (type != 0x00E230E4u && type != 0x00E1DA84u)
+        fits = (int)fminf((float)fits, floorf(100.0f * scale_corner_ratio(root, scale_modal_widget(root + 0xF8), base_w, base_h, 0)));
     return fits < 100 ? 100 : fits;
 }
 
@@ -1701,7 +1826,6 @@ static int scale_prepare_layer(const scale_layer *layer)
         .hud_top = layer->height, .map_bottom = layer->height,
         .hidden_dialogs = layer->type != 0x00E230E4u && layer->type != 0x00E1DA84u};
     scale_anchor(layer->root - 0xF8, 0, &pass);
-    if (scale_layer_live(layer)) scale_load_title(layer->root - 0xF8, layer->width, layer->height);
     if (scale_layer_live(layer)) (void)scale_town_lanes(layer->root - 0xF8, layer->width, pass.anchor);
     viewport.screen = saved_screen; safe_root = saved_safe_root;
     memcpy(safe_active, saved_edge, sizeof saved_edge);
@@ -1774,7 +1898,7 @@ static int scale_fit_modal(scale_layer *layer, int requested, float base_w, floa
 
     scale_cutout_insets(layer->screen, width, height, edge);
     float pos[2], size[2], shift[2];
-    scale_place(placement, parent, frame, width, height, pos, size, shift);
+    scale_place(0, 0, placement, parent, frame, width, height, pos, size, shift);
     for (unsigned axis = 0; axis < 2; ++axis) {
         float limit = (axis ? height : width) - edge[axis] - edge[axis + 2];
         shift[axis] = edge[axis] + scale_clamp(pos[axis] + shift[axis] - edge[axis], size[axis], limit) - pos[axis];
@@ -1961,233 +2085,6 @@ static int scale_text_refresh(uint32_t window, uint32_t placement)
         !void_dispatch_find(0x00B95AC0u)) return 0;
     void_call_guest_this(0x00B95AC0u, window, 0, NULL);
     return scale_placement(window) == placement;
-}
-
-/* Reconstruct the ordinary fitted position from the unchanged descriptor, never
-   from last frame's moved widget. This is the same placement/anchor calculation
-   as scale_anchor, including the native truncation of centred coordinates. */
-static int scale_scenario_position(uint32_t window, const float parent[4], const float frame[4],
-                                   float native[2], float fitted[2], float size[2])
-{
-    uint32_t p = scale_placement(window);
-    float shift[2];
-    if (!p) return 0;
-    scale_place(p, parent, frame, MEMF(0x00F74BE0u), MEMF(0x00F74BE4u), native, size, shift);
-    for (unsigned axis = 0; axis < 2; ++axis) {
-        fitted[axis] = native[axis] + (scale_percent > 100 ? shift[axis] : 0);
-        if (!isfinite(native[axis]) || !isfinite(fitted[axis]) ||
-            !isfinite(size[axis]) || size[axis] < 0 || size[axis] > 4096) return 0;
-    }
-    return 1;
-}
-
-/* Save/Load, campaign/dialog/replay Load use this same root-owned resource
-   family in all editions. HoF's Load header is unnamed. Identify the whole
-   layout, not a screen VA or translated title string. The stock header row
-   starts at local Y49 (HoF Y59) on the 1024x768 parchment; that passing UI100
-   row is our contour-safe reference, without examining engine/font textures.
-   A common translation cannot repair the independently clamped paper/header:
-   keep the oversized paper at its fitted origin, and translate its title and
-   complete body subtrees together. Only the decorative bottom may be clipped.
-   The external menu is outside the body column and keeps its fitted position. */
-static void scale_load_title(uint32_t root, float width, float height)
-{
-    if (scale_percent <= 100 || !isfinite(width) || !isfinite(height) || width < 1 || height < 1) return;
-    uint32_t list = scale_text_child(root, "saveslist", 0, 0);
-    uint32_t paper = list ? scale_text_child(root, "", 1024, 768) : 0;
-    uint32_t body = paper ? scale_text_child(root, "", 624, 574) : 0;
-    uint32_t title = body ? scale_text_child(root, "header", 625, 0) : 0;
-    if (body && !title) title = scale_text_child(root, "", 625, 0);
-    float parent[4], text[2];
-    if (!title || !scale_rect(root, parent) || !scale_text_extent(title, text)) return;
-    uint32_t tp = scale_placement(title), pp = scale_placement(paper), bp = scale_placement(body);
-    if (!tp || !pp || !bp || scale_read32(title + 0x28) != root || scale_read32(paper + 0x28) != root ||
-        scale_read32(body + 0x28) != root || scale_read32(list + 0x28) != root) return;
-    /* A legacy resource that retained absolute placement is a different path. */
-    if (MEM32(tp + 0x94) != 1 || MEM32(tp + 0x9C) != 1 ||
-        MEM32(bp + 0x94) != 1 || MEM32(bp + 0x9C) != 1) return;
-    float tn[2], ts[2], td[2], pn[2], ps[2], pd[2], bn[2], bs[2], bd[2];
-    scale_place(tp, parent, parent, width, height, tn, ts, td);
-    scale_place(pp, parent, parent, width, height, pn, ps, pd);
-    scale_place(bp, parent, parent, width, height, bn, bs, bd);
-    for (unsigned axis = 0; axis < 2; ++axis)
-        if (!isfinite(tn[axis]) || !isfinite(ts[axis]) || !isfinite(td[axis]) ||
-            !isfinite(pn[axis]) || !isfinite(ps[axis]) || !isfinite(pd[axis]) ||
-            !isfinite(bn[axis]) || !isfinite(bs[axis]) || !isfinite(bd[axis])) return;
-    const float original[4] = {0, 0, 1024, 768};
-    float reference[2], extent[2], unused[2], paper_reference[2];
-    scale_place(tp, original, original, 1024, 768, reference, extent, unused);
-    scale_place(pp, original, original, 1024, 768, paper_reference, extent, unused);
-    float top = pn[1] + pd[1] + fmaxf(49.0f, reference[1] - paper_reference[1]);
-    float delta = fmaxf(0, top - (tn[1] + td[1]));
-    if (!isfinite(delta) || delta > 768 || !isfinite(text[0]) || !isfinite(text[1]) ||
-        text[0] > 625 || text[1] > 128 || ts[1] < 1 || ts[1] > 128 ||
-        tn[1] >= bn[1] || !isfinite(top)) return;
-
-    uint32_t begin = scale_read32(root + 0xA4), end = scale_read32(root + 0xA8);
-    if (!begin || end < begin || (end - begin) % 4 || end - begin > 1024 ||
-        !void_vm_readable(begin, end - begin)) return;
-    struct { uint32_t window, placement, layout; float dx, dy, y; } moves[256];
-    unsigned count = 0, column = 0;
-    for (unsigned i = 0; i < load_column_count; ++i)
-        if (load_column[i].root != root) load_column[column++] = load_column[i];
-    load_column_count = column;
-    /* Every reopened Load dialog is a new root and closed ones never report
-       back: without eviction the table fills after a few opens, the column is
-       no longer recorded and the anchor pass fights this one every frame. */
-    if (load_column_count > sizeof load_column / sizeof *load_column / 2) load_column_count = 0;
-    /* The delete confirmation is a child of this root too, but scale_fit_modal
-       owns its position: shifting it here made the two fight every frame, so the
-       box was drawn one body shift lower than its buttons were hit-tested. */
-    uint32_t modal = scale_modal_widget(root + 0xF8), modal_path[64];
-    unsigned modal_depth = 0;
-    for (uint32_t at_modal = modal; at_modal && at_modal != root && modal_depth < 64;
-         at_modal = scale_read32(at_modal + 0x28))
-        modal_path[modal_depth++] = at_modal;
-    for (uint32_t at = begin; at < end; at += 4) {
-        uint32_t child = MEM32(at), p = scale_placement(child);
-        if (child == paper || !p || !MEM8(p + 0x70) || scale_read32(child + 0x28) != root) continue;
-        int modal_child = 0;
-        for (unsigned i = 0; i < modal_depth && !modal_child; ++i) modal_child = modal_path[i] == child;
-        if (modal_child) continue;
-        float native[2], size[2], shift[2];
-        scale_place(p, parent, parent, width, height, native, size, shift);
-        for (unsigned axis = 0; axis < 2; ++axis)
-            if (!isfinite(native[axis]) || !isfinite(size[axis]) || !isfinite(shift[axis]) ||
-                size[axis] < 0 || size[axis] > 4096) return;
-        /* Select from unchanged resource geometry, never last frame's Y.
-           Every following widget in this column follows, including Save's edit. */
-        float centre = native[0] + size[0] * .5f;
-        if (native[1] < tn[1] || centre < bn[0] || centre > bn[0] + bs[0]) continue;
-        float target = native[1] + shift[1] + delta;
-        if (!isfinite(target) || target < 0 ||
-            (child != body && target + fmaxf(size[1], child == title ? text[1] : 0) > height + .01f) ||
-            !void_vm_readable(child + 0x64, 8)) return;
-        if (delta > 0 && load_column_count < sizeof load_column / sizeof *load_column) {
-            load_column[load_column_count].window = child;
-            load_column[load_column_count].placement = p;
-            load_column[load_column_count].root = root;
-            load_column[load_column_count++].extra = delta;
-        }
-        if (fabsf(MEMF(child + 0x68) - target) < .01f) continue;
-        uint32_t layout = scale_read32(scale_read32(child) + 0x24);
-        if (!layout || !void_dispatch_find(layout)) return;
-        moves[count].window = child; moves[count].placement = p; moves[count].layout = layout;
-        moves[count].dx = MEMF(child + 0x64) - native[0];
-        moves[count].dy = target - native[1]; moves[count++].y = target;
-    }
-    if (count && !viewport_scratch) viewport_scratch = void_galloc(16);
-    if (count && (!viewport_scratch || !void_vm_writable(viewport_scratch, 16))) return;
-    for (unsigned i = 0; i < count; ++i) {
-        uint32_t child = moves[i].window;
-        if (scale_read32(root + 0xA4) != begin || scale_read32(root + 0xA8) != end ||
-            scale_read32(child + 0x28) != root || scale_placement(child) != moves[i].placement) return;
-        float moved[4] = {parent[0] + moves[i].dx, parent[1] + moves[i].dy,
-                          parent[2] + moves[i].dx, parent[3] + moves[i].dy};
-        memcpy(GPTR(viewport_scratch), moved, sizeof moved);
-        void_call_guest_this(moves[i].layout, child, 1, &viewport_scratch);
-        if (scale_placement(child) != moves[i].placement || !void_vm_readable(child + 0x68, 4) ||
-            fabsf(MEMF(child + 0x68) - moves[i].y) > .1f) return;
-    }
-    if (count) VLOG("[touch] save-load-title native header=%.1f body-shift=%.1f moved=%u canvas=%.1fx%.1f",
-                    top, delta, count, width, height);
-}
-
-/* Only CCustomGameCreateScreen calls this. The unnamed 630x39 SelectScenario
-   shares Main with the 981x716 parchment and 630x577 left frame. Original
-   resource title Y49 minus parchment Y4 = 45. Keep its native CML untouched.
-   If independent anchoring closes the header, move ALL following Main children
-   using their native layout, so descendants, clipping and pointer hits agree.
-   The separate menu to the right of the paper takes the available bottom slack;
-   it need not share the paper body's shift to clear this left-hand title. */
-static void scale_scenario_title(uint32_t root)
-{
-    uint32_t main = scale_text_child(root, "Main", 0, 0);
-    uint32_t title = main ? scale_text_child(main, "", 630, 39) : 0;
-    uint32_t paper = main ? scale_text_child(main, "", 981, 716) : 0;
-    uint32_t frame = main ? scale_text_child(main, "", 630, 577) : 0;
-    float size[2], parent[4], outer[4];
-    if (!title || !paper || !frame || !void_vm_writable(title + 0x64, 8) ||
-        !void_vm_readable(paper + 0x64, 8) || !void_vm_readable(frame + 0x64, 8) ||
-        !scale_rect(main, parent) || !scale_rect(root, outer) || !scale_text_extent(title, size)) return;
-    /* UI100's passing live layout stays byte-for-byte unchanged except for the
-       same title centring as before, including windows positioned by scripts. */
-    if (scale_percent <= 100) {
-        float top = MEMF(paper + 0x68) + 45.0f, bottom = MEMF(frame + 0x68);
-        if (bottom - top >= fmaxf(39.0f, size[1]) && size[0] <= 630) {
-            float x = MEMF(frame + 0x64) + (630.0f - size[0]) * .5f;
-            float y = top + (bottom - top - size[1]) * .5f;
-            if (isfinite(x) && isfinite(y)) { MEMF(title + 0x64) = x; MEMF(title + 0x68) = y; }
-            return;
-        }
-    }
-    float tn[2], tp[2], ts[2], pn[2], pp[2], ps[2], fn[2], fp[2], fs[2];
-    if (!scale_scenario_position(title, parent, outer, tn, tp, ts) ||
-        !scale_scenario_position(paper, parent, outer, pn, pp, ps) ||
-        !scale_scenario_position(frame, parent, outer, fn, fp, fs) || size[0] > fs[0]) return;
-    float top = pp[1] + 45.0f, bottom = fp[1];
-    int crowded = bottom - top < fmaxf(39.0f, size[1]);
-    /* Same stock art in all editions: the central top-edge tooth ends at Y54.
-       Reserve the native 39-unit title row (or a taller native CML) below it. */
-    if (crowded) top = pp[1] + 56.0f;
-    float shift = crowded ? fmaxf(0, top + fmaxf(39.0f, size[1]) + 2.0f - bottom) : 0;
-    bottom += shift;
-    float x = fp[0] + (fs[0] - size[0]) * .5f;
-    float y = top + fmaxf(0, bottom - (crowded ? 2.0f : 0) - top - size[1]) * .5f;
-    if (!isfinite(x) || !isfinite(y) || !isfinite(shift) || y < pp[1]) return;
-
-    uint32_t begin = scale_read32(main + 0xA4), end = scale_read32(main + 0xA8);
-    if (!begin || end < begin || (end - begin) % 4 || end - begin > 1024 ||
-        !void_vm_readable(begin, end - begin)) return;
-    struct { uint32_t window, placement, layout; float dx, dy, y; } moves[256];
-    unsigned count = 0;
-    for (uint32_t at = begin; at < end; at += 4) {
-        uint32_t child = MEM32(at), p = scale_placement(child);
-        float native[2], fitted[2], extent[2];
-        if (child == title || child == paper || !p || !MEM8(p + 0x70) ||
-            scale_read32(child + 0x28) != main) continue;
-        if (!scale_scenario_position(child, parent, outer, native, fitted, extent) ||
-            !void_vm_readable(child + 0x64, 8)) return;
-        /* Identify the body from the original row, not its already moved Y. */
-        if (native[1] < tn[1] + ts[1]) continue;
-        float target = fitted[1] + shift;
-        float centre = fitted[0] + extent[0] * .5f;
-        if (centre >= pp[0] && centre <= pp[0] + ps[0]) {
-            /* Do not detach any list/panel from its parchment to fit a mod. */
-            if (target + extent[1] > fminf(pp[1] + ps[1], MEMF(0x00F74BE4u)) + .01f) return;
-        } else {
-            /* External menu and its buttons move as one subtree. Split off
-               only the shift that would put that separate group off-screen. */
-            target = fminf(target, MEMF(0x00F74BE4u) - extent[1]);
-        }
-        if (target < 0 || !isfinite(target)) return;
-        if (fabsf(MEMF(child + 0x68) - target) < .01f) continue;
-        uint32_t layout = scale_read32(scale_read32(child) + 0x24);
-        if (!layout || !void_dispatch_find(layout)) return;
-        moves[count].window = child; moves[count].placement = p; moves[count].layout = layout;
-        moves[count].dx = MEMF(child + 0x64) - native[0];
-        moves[count].dy = target - native[1]; moves[count++].y = target;
-    }
-    if (count && !viewport_scratch) viewport_scratch = void_galloc(16);
-    if (count && (!viewport_scratch || !void_vm_writable(viewport_scratch, 16))) return;
-    for (unsigned i = 0; i < count; ++i) {
-        uint32_t child = moves[i].window;
-        if (scale_read32(main + 0xA4) != begin || scale_read32(main + 0xA8) != end ||
-            scale_read32(child + 0x28) != main || scale_placement(child) != moves[i].placement) return;
-        float moved[4] = {parent[0] + moves[i].dx, parent[1] + moves[i].dy,
-                          parent[2] + moves[i].dx, parent[3] + moves[i].dy};
-        memcpy(GPTR(viewport_scratch), moved, sizeof moved);
-        void_call_guest_this(moves[i].layout, child, 1, &viewport_scratch);
-        if (scale_placement(child) != moves[i].placement ||
-            !void_vm_readable(child + 0x68, 4) || fabsf(MEMF(child + 0x68) - moves[i].y) > .1f) return;
-    }
-    if (scale_read32(title + 0x28) != main || !void_vm_writable(title + 0x64, 8)) return;
-    if (count || fabsf(MEMF(title + 0x64) - x) >= .01f || fabsf(MEMF(title + 0x68) - y) >= .01f)
-        VLOG("[touch] scenario-title native extent=%.1fx%.1f header=%.1f..%.1f body-shift=%.1f moved=%u",
-             size[0], size[1], top, bottom, shift, count);
-    /* CMLTextView draws relative to CWindow's live position. No refresh, font
-       cache override, placement/wrap edit or virtual-canvas rebuild is needed. */
-    MEMF(title + 0x64) = x; MEMF(title + 0x68) = y;
 }
 
 /* Build only this CML at the requested font scale and reading width.

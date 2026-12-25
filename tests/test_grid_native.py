@@ -232,14 +232,14 @@ int main(int argc,char **argv) {
         {0x7FFFFFFF,2},{(int32_t)0x80000000u,1},{(int32_t)0x80000000u,-1},{0x10000,0x10000}};
     if(argc==1)for(unsigned d=0;d<sizeof dims/sizeof dims[0];d++)for(unsigned p=0;p<256;p+=7)for(unsigned y=0;y<3;y++){
         ++case_number;if(compare(dims[d][0],dims[d][1],p,y,case_number))return 1;}
-    remove("native-grid");int native_mode=argc>1&&!strcmp(argv[1],"native");
-    if(argc>1){FILE *f=fopen("native-grid","wb");assert(f);fputs(native_mode?"1\n":argv[1],f);fclose(f);}
+    remove("grid-original");int original=argc>1&&!strcmp(argv[1],"original");
+    if(argc>1){FILE *f=fopen("grid-original","wb");assert(f);fputs(original?"1\n":argv[1],f);fclose(f);}
     setup(0,0,0,0,1);original_calls=logs=0;void_grid_native_dispatch();
-    assert(original_calls==(native_mode?0:1)&&logs==1);
-    FILE *f=fopen("native-grid","wb");assert(f);fputs(native_mode?"0":"1",f);fclose(f);
-    setup(0,0,0,0,1);void_grid_native_dispatch();assert(original_calls==(native_mode?0:2)&&logs==1);
-    remove("native-grid");
-    printf("PASS %u cases: complete guest state/memory/callback frames; signed dimensions, aliases, cached mode%d\n",case_number,native_mode);
+    assert(original_calls==(original?1:0)&&logs==1);
+    FILE *f=fopen("grid-original","wb");assert(f);fputs(original?"0":"1",f);fclose(f);
+    setup(0,0,0,0,1);void_grid_native_dispatch();assert(original_calls==(original?2:0)&&logs==1);
+    remove("grid-original");
+    printf("PASS %u cases: complete guest state/memory/callback frames; signed dimensions, aliases, cached original%d\n",case_number,original);
     return 0;
 }
 '''
@@ -289,7 +289,8 @@ class GridNativeTest(unittest.TestCase):
         probe = HARNESS if trace else HARNESS.replace('#define RECOMP_TRACE', '/* Production trace disabled. */')
         files = {'recomp_types.h':header, 'host.h':'#include "recomp_types.h"\n', 'names.h':names,
                  'oracle.h':field+'\n'+oracle, 'actual.h':source, 'probe.c':probe,
-                 'native_mode.h':(ROOT/'android/host/native_mode.h').read_text()}
+                 'native_mode.h':(ROOT/'android/host/native_mode.h').read_text(),
+                 'null_runs.h':(ROOT/'android/host/null_runs.h').read_text()}
         for name, text in files.items():
             (out / name).write_text(text, encoding='utf-8')
         env, linker = environment('x64')
@@ -306,7 +307,7 @@ class GridNativeTest(unittest.TestCase):
             self.assertIn('DIFFERENTIAL FAIL', tested.stderr)
             return
         self.assertEqual(tested.returncode, 0, tested.stdout+tested.stderr)
-        enabled = command([out/'probe.exe', 'native'], out, env, check=False)
+        enabled = command([out/'probe.exe', 'original'], out, env, check=False)
         self.assertEqual(enabled.returncode, 0, enabled.stdout+enabled.stderr)
         for invalid in ('0','01','1\nextra','2','1\r\n'):
             result = command([out/'probe.exe', invalid], out, env, check=False)

@@ -30,7 +30,7 @@ def pose_cfg_fixture():
     header=(ROOT/'android/runtime/recomp_types.h').read_text()
     enum_start=header.index('enum {\n    FK_NONE');enum=header[enum_start:header.index('};',enum_start)+2]
     helpers='\n'.join(body(header,'static inline '+s) for s in ('void fp_push_impl(','double fp_pop_impl(','uint32_t recomp_parity8(uint8_t v) {'))
-    helpers+='\n'+ '\n'.join(line for line in header.splitlines() if line.startswith(('#define FPU_CMP','#define HI8','#define FK_NARROW','#define CMP_B(','#define CMP_NE','#define CMP_EQ','#define TEST_Z','#define RECOMP_PF')))
+    helpers+='\n'+ '\n'.join(line for line in [line for line in header.splitlines() if 'lift32_compare' not in line] if line.startswith(('#define FPU_CMP','#define HI8','#define FK_NARROW','#define CMP_B(','#define CMP_NE','#define CMP_EQ','#define TEST_Z','#define RECOMP_PF')))
     helpers+='\n#define _fpu_cmp void_fpu_cmp\n#define RECOMP_BACKEDGE() record_edge()\n'
     helpers+='static void record_edge(void);\n'
     local=HELPERS.replace(function(HELPERS,'static inline void h5_fpu_cache_xch('),'')

@@ -16,6 +16,9 @@
 #endif
 
 /* ------------------------------------------------------------ register file */
+#ifdef RECOMP_STATE_BLOCK
+#include "guest_state.inc"
+#else
 VOID_HIDDEN uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi, g_ebp;
 #ifdef RECOMP_X87_WINDOW
 VOID_HIDDEN double g_st_win[RECOMP_X87_SLOTS];
@@ -46,6 +49,20 @@ VOID_HIDDEN int64_t g_st_i64[8];
 VOID_HIDDEN void (*recomp_yield_hook)(void);
 VOID_HIDDEN uint32_t g_backedges;
 #define VOID_ENTER_RING 1024
+#endif
+#ifdef RECOMP_X87_ONE_MASK
+/* The roundings of the modes that have no single mask (fp_pc_one, fp_f32_one): by the control word. */
+double fp_pc_other(double v)
+{
+    return g_fpu_cw & 0x300u ? v : fp_round24(v, (unsigned)g_fpu_cw >> 10);
+}
+double fp_store_other(double v)
+{
+    unsigned rc = (unsigned)g_fpu_cw >> 10 & 3u;
+    /* Chopping is the mask itself (fp_cw_masks), not fp_round24: they differ for a NaN with only low payload bits. */
+    return rc == 3 ? fp_bits_and(v, ~0x1FFFFFFFull) : rc ? fp_round24(v, rc) : v;
+}
+#endif
 VOID_HIDDEN uint32_t g_enter_trace[VOID_ENTER_RING];
 VOID_HIDDEN uint32_t g_enter_idx;
 
@@ -228,6 +245,9 @@ void void_granny_native_init(void);
 void void_particle_native_init(void);
 void void_worldpose_native_init(void);
 void void_particle_spawn_native_init(void);
+void void_pose_native_init(void);
+void void_pick_native_init(void);
+void void_ui_quads_native_init(void);
 
 void void_dispatch_init(void)
 {
@@ -242,7 +262,10 @@ void void_dispatch_init(void)
     void_granny_native_init();      /* granny2's animation sampling (granny_native.c) */
     void_particle_native_init();    /* the particle geometry builder (particle_native.c) */
     void_worldpose_native_init();   /* GrannyBuildWorldPose 0x5004B630/0x5003ECC0 (worldpose_native.c) */
+    void_pose_native_init();        /* local poses sampled when read, bone filters (pose_native.c); after the two above */
     void_particle_spawn_native_init(); /* ToE: the particle spawn update 0x00B10030 (particle_spawn_native.c) */
+    void_pick_native_init();        /* the ray pick through the scene tree, CGScene slot 0x60 (pick_native.c) */
+    void_ui_quads_native_init();    /* the interface's quads, C2DScene slot 0x20 (ui_quads_native.c) */
 }
 
 /* Synthetic VAs. Each thunk owns 16 bytes of a reserved, inaccessible range,

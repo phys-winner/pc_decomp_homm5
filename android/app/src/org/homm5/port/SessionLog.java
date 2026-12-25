@@ -80,6 +80,65 @@ final class SessionLog {
             + " (SDK " + Build.VERSION.SDK_INT + "), " + soc + ", " + Build.SUPPORTED_ABIS[0] + "\n";
     }
 
+    /** What this start runs with, as far as Java knows it: the edition, the switches (marker files), the game
+     *  data's archives, mods and maps, the device's memory and free space. The picture and the game's own
+     *  settings follow from the engine (android/host/session_log.c). Names of files only, no paths. */
+    static void passport(Context context, String edition, File base, File data, File game, String renderer, String language,
+                         boolean creatures, boolean skipIntro) {
+        try {
+            ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+            ((ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE)).getMemoryInfo(memory);
+            StringBuilder text = new StringBuilder("[session] passport edition=" + edition + " renderer=" + renderer
+                + " language=" + (language != null ? language : "game") + " system_language=" + Locale.getDefault().toLanguageTag()
+                + " new_creatures=" + (creatures ? 1 : 0) + " skip_intro=" + (skipIntro ? 1 : 0)
+                + " ram_mb=" + (memory.totalMem >> 20) + " ram_free_mb=" + (memory.availMem >> 20)
+                + " storage_free_mb=" + (data.getUsableSpace() >> 20) + "\n");
+            text.append("[session] switches app=").append(switches(base)).append(" edition=").append(switches(data)).append('\n');
+            File mods = Games.child(game, "UserMODs"), archives = Games.child(game, "data"), maps = Games.child(game, "Maps");
+            text.append("[session] files mods=").append(names(mods, ".h5u", true)).append(" archives=")
+                .append(names(archives, ".pak", true)).append(" maps=").append(names(maps, ".h5m", false)).append('\n');
+            append(new File(data, LOG), text.toString());
+        } catch (RuntimeException e) {
+            append(new File(data, LOG), "[session] passport n/a: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /** The small files of a folder the engine or the app reads as switches: name, or name=first characters. */
+    static String switches(File folder) {
+        File[] files = folder.listFiles(file -> file.isFile() && file.length() <= 64 && !file.getName().startsWith("."));
+        if (files == null) return "n/a";
+        java.util.Arrays.sort(files);
+        StringBuilder text = new StringBuilder();
+        for (File file : files) {
+            if (text.length() > 600) break;
+            String value = "";
+            byte[] buffer = new byte[16];
+            try (InputStream in = new java.io.FileInputStream(file)) {
+                int length = in.read(buffer);
+                if (length > 0) value = new String(buffer, 0, length, StandardCharsets.US_ASCII).trim();
+            } catch (IOException ignored) {}
+            text.append(text.length() > 0 ? "," : "").append(word(file.getName()));
+            if (value.matches("[A-Za-z0-9.:-]{1,16}")) text.append(':').append(value);
+        }
+        return text.length() > 0 ? text.toString() : "none";
+    }
+
+    /** "name:MB,..." of a folder's files with this ending, or their count alone. */
+    static String names(File folder, String ending, boolean list) {
+        File[] files = folder != null ? folder.listFiles(file -> file.getName().toLowerCase(Locale.ROOT).endsWith(ending)) : null;
+        if (files == null || files.length == 0) return list ? "none" : "0";
+        if (!list) return String.valueOf(files.length);
+        java.util.Arrays.sort(files);
+        StringBuilder text = new StringBuilder();
+        for (File file : files) {
+            if (text.length() > 900) { text.append(",..."); break; }
+            text.append(text.length() > 0 ? "," : "").append(word(file.getName())).append(':').append(file.length() + (1 << 19) >> 20);
+        }
+        return text.toString();
+    }
+
+    private static String word(String name) { return name.replaceAll("[\\s,=\"]+", "_"); }
+
     /** The newest end of this game process that no log has reported yet, or null. */
     private static String previousExit(Context context) {
         if (Build.VERSION.SDK_INT < 30) return null;

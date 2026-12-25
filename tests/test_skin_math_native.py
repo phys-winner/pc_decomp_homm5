@@ -393,6 +393,7 @@ print('PASS 18 complete-builder canonical oracle comparisons')
         out=HERE/('probe-'+label);out.mkdir(exist_ok=True)
         files={'probe.c':probe,'actual.h':source,'oracle.h':oracle,'names.h':names,
                'native_mode.h':(ROOT/'android/host/native_mode.h').read_text(encoding='utf-8'),
+               'skin_math_native.h':(ROOT/'android/host/skin_math_native.h').read_text(encoding='utf-8'),
                'host.h':'#include "recomp_types.h"\n','recomp_types.h':pc_header((ROOT/'android/runtime/recomp_types.h').read_text())}
         for name,text in files.items():(out/name).write_text(text,encoding='utf-8')
         env,linker=environment('x64')
@@ -430,7 +431,7 @@ print('PASS 18 complete-builder canonical oracle comparisons')
     def test_reject_lost_fourth_lane_repacking(self):
         self.check_edition('toe',mutant=lambda s:s.replace('mmx_paddw(decoded<<16,decoded>>32)','((decoded<<16)|(decoded>>32))'))
     def test_reject_clobbered_preserved_mmx(self):
-        self.check_edition('toe',mutant=lambda s:s.replace('result.mm[5]=g_mm[5];result.mm[6]=g_mm[6];','result.mm[5]=0;result.mm[6]=0;'))
+        self.check_edition('toe',mutant=lambda s:s.replace('result.mm[5]=mm[5];result.mm[6]=mm[6];','result.mm[5]=0;result.mm[6]=0;'))
     def test_reject_lost_packed_high_lane(self):
         self.check_edition('toe',mutant=lambda s:s.replace('(packed&0xFF000000u)|(uint32_t)packed_bytes','(packed&0xFF000000u)|((uint32_t)packed_bytes&0x00FFFFFFu)'))
     def test_reject_wrong_third_weight_edx(self):

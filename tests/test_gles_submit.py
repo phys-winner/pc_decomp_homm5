@@ -116,7 +116,7 @@ int main(void) {
 '''.replace('    /* CONFIGURE */', block)
         compile_probe('gles-submit-markers', harness, {})
 
-    def test_gpu_default_and_explicit_overrides(self):
+    def test_automatic_default_and_explicit_overrides(self):
         from test_d3d_lifecycle import function
         from test_static_tls import compile_probe
         source = (ROOT/'android/render/h5r_gles.c').read_text(encoding='utf8')
@@ -124,7 +124,7 @@ int main(void) {
         harness = r'''#include <assert.h>
 #include "submit_policy.h"
 int main(void) {
-    /* The GPU policy supplies the automatic bit; explicit overrides always win. */
+    /* Explicit overrides always win over the automatic setting. */
     assert(!gles_submit_enabled(0, -1));
     assert(gles_submit_enabled(1, -1));
     assert(gles_submit_enabled(0, 1));
@@ -197,6 +197,14 @@ int main(void) {
     def test_all_driver_calls_have_a_proxy(self):
         source=(ROOT/'android/render/h5r_gles.c').read_text(encoding='utf8')
         proxies=(ROOT/'android/render/h5r_gles_submit.h').read_text(encoding='utf8')
+        # This callback is explicitly queued on the owner, before the GL aliases.
+        # Its placement and asynchronous dispatch are covered by test_gles_msaa_passes.
+        from test_d3d_lifecycle import function
+        source=source.replace(function(source, 'static void gl_pass_samples_run('), '')
+        # The black-frame guard's late sample runs on the owner as well, above the aliases (test_gl_black_guard).
+        late='static void gl_black_probe_run('
+        self.assertLess(source.index(late), source.index('#include "h5r_gles_submit.h"'))
+        source=source.replace(function(source, late), '')
         calls=set(re.findall(r'\b((?:gl|egl)[A-Z]\w*)\s*\(',source))
         wrapped=set(re.findall(r'^#define ((?:gl|egl)[A-Z]\w*) h5q_',proxies,re.M))
         self.assertTrue(calls)

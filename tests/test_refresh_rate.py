@@ -40,6 +40,8 @@ public class RefreshRateCheck extends RefreshRateCheckBase {
     void hideSystemUi() { hides++; }
     void releaseAll() { releases++; }
     void nativePause(boolean paused) { assert !paused; pauses++; }
+    int surfaceChanges;
+    void nativeSurfaceChanged() { surfaceChanges++; }
     void nativeSurface(Object value) { nativeSurfaces++; lastNativeSurface=(Surface)value; }
     /* onResume's other duties: the combat overlay (none here) and the next touch hint. */
     static class Overlay { void setRunning(boolean running) {} }

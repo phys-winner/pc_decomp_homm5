@@ -184,7 +184,8 @@ int main(void) {
     def test_checks_run_at_wake_and_swap_boundaries(self):
         source = (ROOT / "android/render/h5r_gles_submit.h").read_text(encoding="utf-8")
         worker = function(source, "static void *h5q_worker(")
-        self.assertEqual(worker.count("h5q_reassert_worker();"), 2)  # Startup, then idle wake.
+        self.assertEqual(worker.count("h5q_reassert_worker();"), 3)  # Startup and either idle-wake path.
+        self.assertIn("if (h5q_event_idle_worker(done)) { h5q_reassert_worker(); continue; }", worker)
         self.assertIn("if (quit) break;\n            h5q_reassert_worker();", worker)
         swap = function(source, "static void h5q_run_eglSwapBuffers(")
         self.assertLess(swap.index("h5q_reassert_worker();"), swap.index("p->result = eglSwapBuffers("))

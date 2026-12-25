@@ -29,6 +29,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MIN_BODY = 256
+# Keep frequently executed bodies specialized. Training profiles are normalized
+# back to the retained baseline's scale, so this is not a duration-based list.
+CONSTANT_HOT_COUNT = 100_000
+
+
+def constant_profile_hot(record, threshold=CONSTANT_HOT_COUNT):
+    return bool(record and record[2] and max(record[2]) >= threshold)
 
 _FUNC = re.compile(rb"(?m)^void (sub_([0-9A-F]{8}))\(void\) \{\r?$")
 _END = re.compile(rb"\n\}\r?\n")
@@ -583,7 +590,16 @@ def dedup_constants(text, cold, records, exclude=(), filename="tu.c", min_body=M
         if len(members) < 2:
             continue
         counts["cd_candidates"] += 1
-        kept = [member for member in members if member["name"] not in exclude]
+        kept = []
+        for member in members:
+            name = member["name"]
+            if name in exclude:
+                continue
+            if records is not None and (records.is_hot(name) if hasattr(records, "is_hot") else
+                                        constant_profile_hot(records.get(name))):
+                counts["cd_preserved_profile_hot"] += 1
+                continue
+            kept.append(member)
         if len(kept) < 2:
             counts["cd_skipped_exclude"] += 1
             continue
@@ -732,6 +748,27 @@ def parse_prof_record(raw):
     return func_hash, number, None, ""
 
 
+class ProfileRecords(dict):
+    """Keep name-level execution evidence separate from CFG-compatible records."""
+
+    def __init__(self):
+        super().__init__()
+        self.hot_names = set()
+
+    def add(self, name, record):
+        if constant_profile_hot(record):
+            self.hot_names.add(name)
+        if name not in self:
+            self[name] = record
+        elif self[name] != record:
+            # There is no unique layout to use for helper profile synthesis.
+            # Incompatible variants must never be silently summed or selected.
+            self[name] = None
+
+    def is_hot(self, name):
+        return name in self.hot_names
+
+
 def load_profile_records(profile):
     """Name -> record for every `sub_*` in an indexed profile. Zeros store no value tuple."""
     profile = Path(profile)
@@ -739,14 +776,14 @@ def load_profile_records(profile):
         return {}
     tool = str(_profdata())
     show = subprocess.Popen([tool, "show", "--text", "--all-functions", str(profile)], stdout=subprocess.PIPE)
-    records = {}
+    records = ProfileRecords()
     try:
         for name, raw in iter_profile_records(show.stdout):
             if name is None or not name.startswith("sub_"):
                 continue
             parsed = parse_prof_record(raw)
             if parsed is not None:
-                records[name] = parsed
+                records.add(name, parsed)
     finally:
         show.stdout.close()
         code = show.wait()
@@ -767,6 +804,12 @@ class ProfileIndex:
         if self._data is None:
             self._data = load_profile_records(self.path)
         return self._data.get(name, default)
+
+    def is_hot(self, name):
+        if self._data is None:
+            self._data = load_profile_records(self.path)
+        return (self._data.is_hot(name) if hasattr(self._data, "is_hot") else
+                constant_profile_hot(self._data.get(name)))
 
 
 def render_addition(addition):

@@ -50,6 +50,7 @@
     X(CmdDrawIndexed) \
     X(CmdEndQuery) \
     X(CmdEndRenderPass) \
+    X(CmdExecuteCommands) \
     X(CmdPipelineBarrier) \
     X(CmdPushConstants) \
     X(CmdResetQueryPool) \
@@ -171,6 +172,7 @@ int h5r_vk_driver_active(VkInstance instance, VkPhysicalDevice gpu, const VkPhys
 #define vkCmdDrawIndexed h5r_vk.CmdDrawIndexed
 #define vkCmdEndQuery h5r_vk.CmdEndQuery
 #define vkCmdEndRenderPass h5r_vk.CmdEndRenderPass
+#define vkCmdExecuteCommands h5r_vk.CmdExecuteCommands
 #define vkCmdPipelineBarrier h5r_vk.CmdPipelineBarrier
 #define vkCmdPushConstants h5r_vk.CmdPushConstants
 #define vkCmdResetQueryPool h5r_vk.CmdResetQueryPool

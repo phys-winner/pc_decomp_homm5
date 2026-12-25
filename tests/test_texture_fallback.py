@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from test_static_tls import ROOT, compile_probe
-from test_texconv import OUT, build_probe
+from test_texconv import build_probe
 
 sys.path.insert(0, str(ROOT / "tools"))
 from port_patches import adapt_host_source, load_contract
@@ -187,8 +187,9 @@ int main(void) {
 class TextureFallbackTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        build_probe()
-        cls.objects = [str(p) for p in (OUT / "obj").glob("*.obj") if p.stem != "texconv_probe"]
+        out = ROOT / "build/tests/texture-fallback-texconv"
+        build_probe(out)
+        cls.objects = [str(p) for p in (out / "obj").glob("*.obj") if p.stem != "texconv_probe"]
 
     def test_archive_hook_with_real_decoder_all_editions(self):
         for edition in ("toe", "vanilla", "hof"):

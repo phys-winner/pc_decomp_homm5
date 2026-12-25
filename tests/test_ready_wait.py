@@ -93,7 +93,11 @@ int clock_gettime(int clock_id, struct timespec *ts) {
     (void)clock_id; ts->tv_sec = 1700000000; ts->tv_nsec = 0; return 0;
 }
 
-typedef struct { uint32_t id; } void_thread;
+typedef struct { uint32_t id; void_object **wait_objects; int wait_count; } void_thread;
+enum { LOADER_NONE, LOADER_IDLE, LOADER_BUSY };
+/* the resource loader: tests/test_loader_turn.py */
+static void loader_state(void_thread *t, int state) { (void)t; (void)state; assert(lock_depth == 1); }
+static void loader_signaled(const void_object *o) { (void)o; assert(lock_depth == 1); }
 static __declspec(thread) void_thread self_thread;
 static volatile long next_tid = 1;
 void_thread *void_thread_self(void) {

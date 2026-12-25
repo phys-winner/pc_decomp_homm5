@@ -3,6 +3,7 @@
  * with the existing verbose switch: no clocks/statistics/logs/new commands off. */
 #ifndef H5R_GLES_TIMING_H
 #define H5R_GLES_TIMING_H
+static unsigned h5gl_geometry_dirty; /* producer: reject compilation/link frames */
 #ifndef H5GL_NOW_NS
 static uint64_t h5gl_now_ns(void)
 {

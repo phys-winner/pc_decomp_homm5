@@ -111,8 +111,21 @@ class LegacyWidescreenTest(unittest.TestCase):
                 original = Resources(stack, game, edition)
                 patched = Resources(stack, game, edition, changed)
                 before, after, names = [], [], []
+                # The LAN "Create game" parchment, the background of the screen itself, gets a window of its own as in ToE.
+                back = ['UI/MPCreate/Back.(WindowSimple).xdb', 'UI/MPCreate/Back.(WindowSimpleShared).xdb']
+                self.assertEqual(sorted(n for n in changed if n.lower() not in original.files), back)
                 for name, data in changed.items():
+                    if name in back:
+                        continue
                     a, b = copy.deepcopy(original.node(name)), ET.fromstring(data)
+                    if name == 'UI/MPCreate.(WindowScreenShared).xdb':
+                        item = b.find('Children')[-1]
+                        self.assertEqual(item.get('href'), '/' + back[0] + '#xpointer(/WindowSimple)')
+                        b.find('Children').remove(item)
+                        self.assertEqual(b.find('Background').attrib, {})
+                        self.assertEqual(ET.fromstring(changed[back[1]]).find('Background').get('href').split('#')[0].rsplit('/', 1)[1],
+                                         a.find('Background').get('href').split('#')[0].rsplit('/', 1)[1])
+                        a.find('Background').attrib.clear()
                     a.remove(a.find('Placement'))
                     b.remove(b.find('Placement'))
                     self.assertEqual(ET.tostring(a), ET.tostring(b), name)

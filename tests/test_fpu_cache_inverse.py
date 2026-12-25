@@ -33,7 +33,7 @@ def inverse_fixture(source):
     fixture = fixture.replace("goto L_007CC7C0;", "goto L_00CF60A0; if(0) goto L_00CF63A5;")
     header = (ROOT / "android/runtime/recomp_types.h").read_text(encoding="utf-8")
     names = ("_fpu_cmp", "SET_LO8", "HI8", "LO8", "CMP_B", "FK_NARROW", "FPU_CMP", "RECOMP_PF")
-    helpers = "\n".join(line for line in header.splitlines() if any(
+    helpers = "\n".join(line for line in [line for line in header.splitlines() if 'lift32_compare' not in line] if any(
         line.startswith("#define " + name + "(") or line.startswith("#define " + name + " ") for name in names))
     helpers += "\n" + body(header, "static inline uint32_t recomp_parity8(uint8_t v) {")
     helpers += "\n" + function(header, "static inline uint32_t _pop32(")

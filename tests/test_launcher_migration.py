@@ -107,7 +107,9 @@ public final class Assets {
         classes = out / "classes"
         if classes.exists():
             shutil.rmtree(classes)
-        javac(classes, [*map(Path, prepared["sources"]), APP / "LauncherHooks.java", APP / "launcher/GlesBlackConsumer.java", APP / "GameShortcuts.java", APP / "Games.java", APP / "VulkanDrivers.java", APP / "NativeLibrary.java", assets, source])
+        javac(classes, [*map(Path, prepared["sources"]), APP / "LauncherHooks.java", APP / "launcher/GlesBlackConsumer.java", APP / "launcher/VulkanRecoveryState.java",
+            *(APP / name for name in ("launcher/ReportButton.java", "ReportShare.java", "ReportProvider.java", "ReportCleaner.java", "SessionReport.java", "SessionLog.java")),
+            APP / "GameShortcuts.java", APP / "Games.java", APP / "VulkanDrivers.java", APP / "NativeLibrary.java", assets, source])
         state = out / "state"
         if state.exists():
             shutil.rmtree(state)

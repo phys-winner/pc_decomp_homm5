@@ -155,8 +155,13 @@ class NativeModeTest(unittest.TestCase):
                     self.assertIn(fallback, text, name)
                 continue
             self.assertIn('#include "native_mode.h"', text, name)
-            self.assertEqual(text.count("void_native_mode_get("), 1, name)
-            self.assertEqual(text.count("VOID_NATIVE_MODE_CACHE_INIT"), 1, name)
+            # Besides the group's own choice: hot2-curve- and vertex-batch-original, skin-vertices-original,
+            # index-warmup-original, stream-prefetch-original, scene-retire-original, scene-track-original,
+            # depth-order-no-reuse, stream-vertices-original.
+            groups = {"vertex_native.c": 3, "skin_math_native.c": 2, "index_native.c": 2, "vertex_stream_native.c": 3, "scene_native.c": 3,
+                      "depth_sort_native.c": 2}.get(name, 1)
+            self.assertEqual(text.count("void_native_mode_get("), groups, name)
+            self.assertEqual(text.count("VOID_NATIVE_MODE_CACHE_INIT"), groups, name)
             self.assertNotRegex(text, r"static int (?:mode|reference_mode)\s*=\s*-1")
 
 

@@ -11,61 +11,6 @@ from test_static_tls import ROOT, compile_probe
 import port_patches
 
 
-TITLE = r'''
-int main(void){
- for(modern_texture=0;modern_texture<2;++modern_texture){
-  for(unsigned state=0;state<5;++state){
-   setup();is_title=1;canvas=717.757019f;scale_percent=200;
-   MEMF(VX)=1595.327148f;MEMF(VY)=canvas;MEMF(PX)=600;MEMF(PY)=270;
-   window(0x12000,0x22000,"",311,0,981,716);
-   window(0x13000,0x23000,"",348,68,630,577);
-   window(0x14000,0x24000,"",531.385498f,30.782970f,630,39);
-   MEM32(0x110A8)=0x60110;MEM32(0x6010C)=0x16000;
-   window(0x16000,0x26000,"RMGFilterBtn",469,81,28,25);
-   fixture_title_build(0x14400);
-   /* Reachable glyph runs but no registered COM atlas. Both a cleared
-      release header and readable stale/non-COM headers passed fx28's guard.
-      The nonzero vtable case also defeats a vtable-only proposed repair. */
-   MEM32(0x78000)=state>=2?0x79000:0;
-   MEM32(0x78004)=state==4?0x7A000:(state&1?1:0);
-   MEM32(0x79000)=REFRESH;
-   MEM32(0x7A004)=0x20; /* Engine vbtable, not a COM object-table index. */
-   assert(void_vm_readable(0x78000,8));assert(!objects[1]);
-   float size[2];int before=refreshes;
-   scale_scenario_title(0x10000);assert(scale_text_extent(0x14000,size));
-   assert(refreshes>before&&refreshes<=before+10);
-   assert(MEMF(0x14068)>=56&&MEMF(0x14068)+size[1]<=66.01f);
-   near(MEMF(0x14064)+size[0]*.5f,348+315);
-   assert(last_font<1); /* Explicitly accept the proven fx27 fallback. */
-   near(MEMF(0x13068),68);near(MEMF(0x16068),81);
-   near(MEMF(0x230A8),577);near(MEMF(0x240A4),630);near(MEMF(0x240A8),39);
-   near(MEMF(VX),1595.327148f);near(MEMF(VY),canvas);
-   near(MEMF(0x1411C),600);near(MEMF(0x14120),270);
-   assert(MEMF(0x14084)==.75f&&MEMF(0x14088)==.5f);
-   float fitted_x=MEMF(0x14064),fitted_y=MEMF(0x14068);
-   before=refreshes;
-   for(int i=0;i<32;++i)scale_scenario_title(0x10000);
-   assert(refreshes==before);near(MEMF(0x14064),fitted_x);near(MEMF(0x14068),fitted_y);
-   /* A replaced CML must refit without inspecting its dead COM atlas. */
-   MEM32(0x14118)=0x15000;MEM32(0x15000)=0x14500;fixture_title_build(0x15000);
-   before=refreshes;scale_scenario_title(0x10000);assert(refreshes>before);
-   near(MEMF(0x14064),fitted_x);near(MEMF(0x14068),fitted_y);
-   /* UI100 restores the original font and Y52.511111 rule. */
-   scale_percent=100;canvas=768;MEMF(VX)=1707;MEMF(VY)=768;
-   MEMF(0x12064)=367;MEMF(0x12068)=4;MEMF(0x13064)=404;MEMF(0x13068)=93;
-   scale_scenario_title(0x10000);assert(scale_text_extent(0x14000,size));
-   near(last_font,1);near(MEMF(0x14068),52.511111f);
-   near(MEMF(0x14064)+size[0]*.5f,404+315);near(MEMF(0x13068),93);
-   assert(!objects[1]);
-  }
- }
- puts("PASS UI200 dead/stale/non-COM atlas headers: no COM lookup; fx27 fit, cache, CML replacement, native UI100 reset and unchanged decoration");
- return 0;
-}
-'''
-
-
-
 class Fx27DeviceFixTests(unittest.TestCase):
     def test_title_draw_scope_preserves_native_registers_all_editions(self):
         stubs = r'''
@@ -108,7 +53,7 @@ int main(void){
  assert(!memcmp(&machine,&draw_output,sizeof machine));
  near(MEMF(0x13068),68);near(MEMF(0x230A8),577);near(MEMF(0x16068),81);
  near(MEMF(VX),1707);near(MEMF(VY),768);assert(!drawing_layer&&!preparing_layer);
- puts("PASS actual scenario draw: fx27 border retained; native draw GP/flags/FP/RET state, canvas and controls preserved");
+ puts("PASS actual scenario draw: native draw GP/flags/FP/RET state, canvas and controls preserved");
 }
 '''
         for edition in ('toe', 'vanilla', 'hof'):
@@ -118,7 +63,7 @@ int main(void){
                 source = path.read_text()
                 names = ('static int scale_named(', 'static uint32_t scale_text_child(',
                     'static int scale_text_extent(', 'static int scale_text_refresh(',
-                    'static void scale_scenario_title(uint32_t root)\n', 'static int scale_draw_live(',
+                    'static int scale_draw_live(',
                     'static void scale_draw_in_canvas(')
                 actual = text_fixture.title_helpers(source) + '\n'.join(function(source, name) for name in names)
                 probe = text_fixture.PROBE.split('int main(void){', 1)[0] + main
@@ -133,7 +78,7 @@ int main(void){
                     {'title_atlas.h': text_fixture.title_atlas_fixture(edition)})
 
     # fx30 (2026-12-13): the UI200 title shrink was removed by owner decision;
-    # tests/test_scenario_title_body.py covers the native title with the body moved down.
+    # tests/test_ui_sheet_layout.py covers the title and the body on their parchment.
 
     def camera_fixture(self, edition):
         harness, source = duel_fixture.DuelCameraTests().fixture(edition)

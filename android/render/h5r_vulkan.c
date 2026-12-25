@@ -8,20 +8,27 @@
  * Vulkan's depth range and framebuffer origin already match Direct3D's:
  * shaders keep z, and the present pass needs no flip.
  *
- * Recording runs on the thread that calls Direct3D (the guest's single
- * machine serialises the calls). Each frame records two command buffers:
+ * Recording runs on the thread that calls Direct3D; the producer lease below
+ * admits one at a time. Each frame records two command buffers:
  * `pre` (uploads and layout changes of images the frame has not touched yet;
  * it executes first) and `main` (render passes in draw order). Render passes
  * begin lazily; a full clear as the first operation becomes the pass's CLEAR
  * load, which tilers resolve without reading memory. Streaming data
  * (uniforms, staging, DrawPrimitiveUP vertices) lives in persistently mapped
  * rings whose chunks remember the submission serial that used them last. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "h5r_vk_api.h"       /* every vk* call below goes to the driver the launcher chose (h5r_vk_loader.c) */
 #include "h5r_internal.h"
+#include "h5r_gather.h"
 #include "h5r_spec.h"
+#include "h5r_geometry.h"
+#include "../host/native_mode.h"
 #include "replacements/vulkan_driver.h"
 #include <android/native_window.h>
 #include <errno.h>
+#include <time.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -42,6 +49,43 @@ void *void_android_window_acquire(uint32_t *serial);
 #define DRAW_SETS_PER_SLOT 256u
 #define PERSISTENT_SETS_PER_SLOT 1024u
 enum { MSRTSS_COLOR = 1u, MSRTSS_DEPTH = 2u };
+
+/* Guest-machine blocking helpers are valid only on a registered guest thread
+ * that holds the machine; any other caller waits without them. */
+extern int void_machine_is_owned(void);
+static _Thread_local int vk_blocking_depth;
+static void vk_blocking_begin(void)
+{
+    if (void_machine_is_owned()) { void_blocking_begin(); ++vk_blocking_depth; }
+}
+static void vk_blocking_end(void)
+{
+    if (vk_blocking_depth) { --vk_blocking_depth; void_blocking_end(); }
+}
+#define void_blocking_begin vk_blocking_begin
+#define void_blocking_end vk_blocking_end
+
+/* Keep one producer across a driver wait that releases the guest machine. Another
+ * guest thread waiting for the lease must release that machine too, so the
+ * current producer can reacquire it and finish its call. Nested preparation
+ * (mips/UI images) uses the same lease without another lock operation. */
+static pthread_mutex_t vk_producer_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local unsigned vk_producer_depth;
+static void vk_producer_enter(void)
+{
+    if (vk_producer_depth++) return;
+    if (!pthread_mutex_trylock(&vk_producer_lock)) return;
+    int release = void_machine_is_owned();
+    if (release) void_blocking_begin();
+    pthread_mutex_lock(&vk_producer_lock);
+    if (release) void_blocking_end();
+}
+static void vk_producer_leave(unsigned *scope)
+{
+    (void)scope;
+    if (!--vk_producer_depth) pthread_mutex_unlock(&vk_producer_lock);
+}
+#define VKS_PRODUCER_SCOPE unsigned vk_producer_scope __attribute__((cleanup(vk_producer_leave))) = 0; vk_producer_enter()
 
 /* ---------------------------------------------------------------- memory */
 typedef struct vk_mem { VkDeviceMemory mem; VkDeviceSize offset, size; int block; uint8_t *map; } vk_mem;
@@ -72,6 +116,9 @@ typedef struct vk_tex {
     vk_mem ms_mem;
     VkImageView ms_view;
     VkImageLayout ms_layout;
+    int drop_logged;              /* the first drop at Present is in the log */
+    int stencil_set;              /* a clear, a draw or a copy gave the stencil a value since it was undefined */
+    int left_dead;                /* a Discard surface the game left: not stored */
     int ms_stale;                 /* `image` was written outside a pass: ms_image takes it back first */
     uint64_t counted;             /* bytes in h5r_mem */
 } vk_tex;
@@ -115,7 +162,7 @@ typedef struct vk_pipe_key {
     uint8_t blend, src, dst, op, asrc, adst, aop, wmask, nattr, msrtss, pad[2];
     struct { uint8_t loc, binding, format, pad; uint16_t offset, pad2; } attr[16];
     uint16_t stride[17];
-    uint32_t bindings;            /* bit per used binding (16: the constant input) */
+    uint32_t bindings;            /* bit per used binding (the constant input takes a free one) */
 } vk_pipe_key;
 
 typedef struct vk_pipe { vk_pipe_key key; uint32_t hash; VkPipeline pipe; struct vk_pipe *next; } vk_pipe;
@@ -125,6 +172,7 @@ typedef struct vk_rp_key {
     uint32_t samples;
     uint8_t cload, dload, resolve, msrtss;
     VkImageLayout cinit, cfinal, dinit, dfinal;
+    uint32_t ddrop;              /* depth and stencil are not stored: nothing reads them after this pass */
 } vk_rp_key;
 
 typedef struct vk_query { uint32_t type, index, serial; int active, split, in_pass; } vk_query;
@@ -164,9 +212,13 @@ typedef struct vk_draw_set {
  * swapchain image. The game's event queries wait for the scene batch only: with one batch the
  * acquire semaphore held the whole scene back until the display released an image (68 fps with
  * 4.9 ms a frame in GetData polls on the Adreno 650 test phone, 2026-11-20). */
+enum { LATE_PER_SLOT = 8 };     /* passes a frame that may choose their store late; later ones store as ever */
+
 typedef struct vk_slot {
     VkCommandPool pool;
     VkCommandBuffer pre, main, present;
+    VkCommandBuffer late[LATE_PER_SLOT];
+    int late_count, late_used;
     VkFence fence, present_fence;
     VkSemaphore acquire;
     VkDescriptorPool dpools[16];
@@ -182,6 +234,7 @@ typedef struct vk_target {
     vk_tex *color, *depth;
     uint32_t face;
     uint32_t w, h;
+    int discard;                  /* the depth surface was created with Discard = TRUE */
 } vk_target;
 
 typedef struct vk_state {
@@ -191,6 +244,9 @@ typedef struct vk_state {
     VkPhysicalDeviceProperties props;
     int prefer_pool_indices;
     VkPhysicalDeviceMemoryProperties memprops;
+    PFN_vkGetPhysicalDeviceMemoryProperties2 get_memory_properties2;
+    uint64_t total_ram;
+    int memory_budget;
     VkDevice dev;
     VkQueue queue;
     uint32_t queue_family;
@@ -198,6 +254,8 @@ typedef struct vk_state {
     PFN_vkCreateRenderPass2 create_render_pass2;
     PFN_vkGetPhysicalDeviceFormatProperties2 get_format_properties2;
     VkResolveModeFlags depth_resolve_modes, stencil_resolve_modes;
+    uint32_t msrtss_samples;      /* only sample counts whose startup probe passed */
+    uint32_t msaa_log_requested, msaa_log_used; /* owner-only promotion log, once per pair */
     int has_aniso, has_etc2, has_astc, has_bc;
     float max_aniso;
     uint32_t ubo_align;
@@ -227,6 +285,14 @@ typedef struct vk_state {
     /* pass state */
     int pass_active;
     vk_target pass;
+    /* the open pass is recorded into a secondary command buffer; its begin is recorded by pass_end */
+    VkCommandBuffer late_cb;
+    vk_rp_key late_key;
+    VkFramebuffer late_fb;
+    VkClearValue late_values[3];
+    uint32_t late_value_count;
+    int depth_dead, depth_dropped;   /* pass_end may leave the depth unstored; it did */
+    int discard_reused;           /* the game went on with a Discard depth it had left: from then on they are stored */
     /* caches */
     struct vk_rp { vk_rp_key key; VkRenderPass rp; } *rps;       /* grow: every pass the game's targets need */
     int rp_count, rp_cap;
@@ -264,6 +330,7 @@ typedef struct vk_state {
     VkQueryPool qpool;
     VkQueryPool tpool;            /* two timestamps a slot: the scene batch's start and end (GPU time) */
     int ts_ok;
+    uint32_t ts_bits;
     double ts_ns;                 /* nanoseconds per timestamp tick */
     uint32_t qnext[FRAMES];
     /* bound state of the main command buffer */
@@ -290,9 +357,63 @@ static int vk_persistent_sets;
 static uint32_t vk_image_epoch, vk_uniform_epoch;
 static uint64_t vk_descriptor_hits, vk_descriptor_misses, vk_descriptor_updates, vk_descriptor_binds;
 static uint32_t bound_offsets[4];
-static struct { uint32_t serial, size, offset; } uniform_last[4];
+/* The last block of each uniform lane and a CPU copy of its bytes: comparing with the mapped
+ * (write-combined, uncached) ring cost 0.5-1.4 ms a frame. Larger blocks are written without reuse. */
+enum { UBO_KEEP = 5u << 10 };
+static struct { uint32_t serial, size, offset, unused; uint8_t bytes[UBO_KEEP]; } uniform_last[4];
+static h5r_geometry_policy vk_geometry;
+static h5r_geometry_frame vk_geometry_slots[FRAMES];
+static uint64_t vk_geometry_completed_at, vk_geometry_gpu_end;
+static uint32_t vk_geometry_completed_serial;
+static unsigned vk_geometry_completed_generation;
+static int vk_geometry_gpu_valid;
+static int vk_geometry_sample, vk_geometry_gathering;
+static unsigned vk_geometry_generation;
+static uint64_t vk_geometry_prepare_start;
+static uint64_t vk_geometry_prepare_bytes;
+static int vk_geometry_frame_invalid;
 
-int h5r_vk_prefers_pool_indices(void) { return V.prefer_pool_indices; }
+static void geometry_frame_completed(h5r_geometry_frame *frame, uint32_t serial,
+    int gpu_valid, uint64_t gpu_end, uint64_t now)
+{
+    /* GPU end-to-end timestamps measure completed throughput, including CPU idle
+     * gaps between submissions. Without them use observed fence completion times. */
+    if (vk_geometry_completed_serial && serial == vk_geometry_completed_serial + 1u &&
+            frame->generation == vk_geometry_completed_generation) {
+        if (V.ts_ok) {
+            if (gpu_valid && vk_geometry_gpu_valid) {
+                uint64_t mask = V.ts_bits >= 64 ? UINT64_MAX : (UINT64_C(1) << V.ts_bits) - 1u;
+                frame->completed_ns = (uint64_t)((double)((gpu_end - vk_geometry_gpu_end) & mask) * V.ts_ns);
+            }
+        } else if (now > vk_geometry_completed_at) frame->completed_ns = now - vk_geometry_completed_at;
+    }
+    if (!frame->completed_ns) frame->invalid = 1; // Missing, reordered or cross-phase completion.
+    if (serial > vk_geometry_completed_serial) {
+        vk_geometry_completed_serial = serial;
+        vk_geometry_completed_generation = frame->generation;
+        vk_geometry_completed_at = now;
+        vk_geometry_gpu_valid = gpu_valid;
+        vk_geometry_gpu_end = gpu_end;
+    }
+}
+
+static void geometry_split(void)
+{
+    if (vk_geometry_sample) {
+        vk_geometry_slots[V.cur].invalid = 1;
+        vk_geometry_frame_invalid = 1;
+    }
+}
+
+int h5r_vk_prefers_pool_indices(void)
+{
+    VKS_PRODUCER_SCOPE;
+    if (vk_geometry_sample) {
+        vk_geometry_prepare_start = h5r_now_ns();
+        vk_geometry_prepare_bytes = V.gpu_bytes;
+    }
+    return V.prefer_pool_indices;
+}
 
 /* A lost device ends this start (the launcher's renderer failure policy, h5r_journal.c): nothing drawn
    after it would reach the screen, and the launcher offers another renderer when the loss came early. */
@@ -341,6 +462,15 @@ static int find_type(uint32_t bits, VkMemoryPropertyFlags want)
     for (uint32_t i = 0; i < V.memprops.memoryTypeCount; ++i)
         if ((bits & (1u << i)) && (V.memprops.memoryTypes[i].propertyFlags & want) == want) return (int)i;
     return -1;
+}
+
+/* DEVICE_LOCAL is a preference; coherent CPU writes are a requirement. */
+static VkMemoryPropertyFlags dynamic_memory_flags(uint32_t bits, int host_only)
+{
+    VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!host_only && find_type(bits, flags | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) >= 0)
+        flags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    return flags;
 }
 
 static void block_free_insert(vk_block *b, VkDeviceSize off, VkDeviceSize size)
@@ -424,7 +554,23 @@ static int mem_alloc(const VkMemoryRequirements *req, VkMemoryPropertyFlags want
     ai.memoryTypeIndex = (uint32_t)type;
     VkDeviceMemory mem;
     VkResult r = vkAllocateMemory(V.dev, &ai, NULL, &mem);
+    if (r == VK_ERROR_DEVICE_LOST) device_lost("vkAllocateMemory");
+    if (r != VK_SUCCESS && (want & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+            (want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+        /* A full preferred heap must not hide another eligible coherent host heap. */
+        VkMemoryRequirements remaining = *req;
+        remaining.memoryTypeBits &= ~(1u << type);
+        return mem_alloc(&remaining, want & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, linear, out);
+    }
     if (r != VK_SUCCESS) { LOGVK("vkAllocateMemory %llu bytes type %d failed: %d", (unsigned long long)ai.allocationSize, type, (int)r); return 0; }
+    if (host) {
+        static uint32_t logged_types;
+        if (!(logged_types & (1u << type))) {
+            logged_types |= 1u << type;
+            LOGVK("host-visible memory type %d heap %u flags %X (requested %X, requirements %X)", type,
+                V.memprops.memoryTypes[type].heapIndex, V.memprops.memoryTypes[type].propertyFlags, want, req->memoryTypeBits);
+        }
+    }
     V.gpu_bytes += ai.allocationSize;
     int index = -1;
     for (int i = 0; i < V.block_count; ++i) if (!V.blocks[i].live) { index = i; break; }
@@ -441,7 +587,14 @@ static int mem_alloc(const VkMemoryRequirements *req, VkMemoryPropertyFlags want
     b->dedicated = dedicated; b->live = 1;
     if (host) {
         void *p = NULL;
-        check(vkMapMemory(V.dev, mem, 0, VK_WHOLE_SIZE, 0, &p), "vkMapMemory");
+        VkResult mapped = vkMapMemory(V.dev, mem, 0, VK_WHOLE_SIZE, 0, &p);
+        check(mapped, "vkMapMemory");
+        if (mapped != VK_SUCCESS || !p) {
+            vkFreeMemory(V.dev, mem, NULL);
+            V.gpu_bytes -= b->size;
+            memset(b, 0, sizeof *b);
+            return 0;
+        }
         b->map = (uint8_t *)p;
     }
     V.used_bytes += req->size;
@@ -536,14 +689,22 @@ static void reset_bound_state(void)
 }
 
 static VkCommandBuffer pre_cb(void) { return V.slots[V.cur].pre; }
-static VkCommandBuffer main_cb(void) { return V.slots[V.cur].main; }
+/* The buffer the draws go to: the frame's, or the open pass's own one. */
+static VkCommandBuffer main_cb(void) { return V.late_cb ? V.late_cb : V.slots[V.cur].main; }
 
 static void slot_begin(void)
 {
+    h5r_geometry_frame *geometry = &vk_geometry_slots[V.cur];
+    memset(geometry, 0, sizeof *geometry);
+    geometry->generation = vk_geometry_generation;
+    geometry->gather = vk_geometry_gathering;
+    geometry->invalid = vk_geometry_frame_invalid;
     vk_slot *s = &V.slots[V.cur];
     check(vkResetCommandPool(V.dev, s->pool, 0), "vkResetCommandPool");
     for (int i = 0; i < s->dpool_count; ++i) vkResetDescriptorPool(V.dev, s->dpools[i], 0);
     s->dpool_cur = 0;
+    s->late_used = 0;
+    V.late_cb = VK_NULL_HANDLE;
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(s->pre, &bi);
@@ -582,12 +743,27 @@ static void slot_check(vk_slot *s, int block)
         if (!fence_done(&s->fence, block)) return;
         s->scene_done = 1;
         if (s->serial > V.scene_completed) V.scene_completed = s->serial;
-        if (V.ts_ok && h5r_dev) {
+        uint32_t slot = (uint32_t)(s - V.slots);
+        h5r_geometry_frame *geometry = &vk_geometry_slots[slot];
+        uint64_t gpu_end = 0;
+        int gpu_valid = 0;
+        if (V.ts_ok) {
             uint64_t ts[2];
-            uint32_t slot = (uint32_t)(s - V.slots);
-            if (vkGetQueryPoolResults(V.dev, V.tpool, slot * 2u, 2, sizeof ts, ts, sizeof ts[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
-                ts[1] > ts[0])
-                h5r_dev->gpu_ns += (uint64_t)((double)(ts[1] - ts[0]) * V.ts_ns);
+            if (vkGetQueryPoolResults(V.dev, V.tpool, slot * 2u, 2, sizeof ts, ts, sizeof ts[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                uint64_t mask = V.ts_bits >= 64 ? UINT64_MAX : (UINT64_C(1) << V.ts_bits) - 1u;
+                uint64_t ns = (uint64_t)((double)((ts[1] - ts[0]) & mask) * V.ts_ns);
+                gpu_end = ts[1]; gpu_valid = 1;
+                if (h5r_dev) h5r_dev->gpu_ns += ns;
+            } else geometry->invalid = 1;
+        }
+        unsigned decisions = vk_geometry.decisions;
+        uint64_t completed_at = h5r_now_ns();
+        geometry_frame_completed(geometry, s->serial, gpu_valid, gpu_end, completed_at);
+        h5r_geometry_observe(&vk_geometry, geometry, completed_at);
+        if (vk_geometry.decisions != decisions) {
+            char text[320];
+            h5r_geometry_text(&vk_geometry, text, sizeof text);
+            LOGVK("geometry decision: %s (%s)%s", vk_geometry.selected ? "gather" : "resident", h5r_geometry_reason(&vk_geometry), text);
         }
     }
     if (s->present_submitted) {
@@ -611,6 +787,7 @@ static void pass_end(void);
 
 static void slot_submit(VkSemaphore wait, VkSemaphore signal)
 {
+    geometry_split();              /* Reject partial frames and ring-drain waits. */
     pass_end();
     vk_slot *s = &V.slots[V.cur];
     if (V.ts_ok) vkCmdWriteTimestamp(s->main, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, V.tpool, (uint32_t)V.cur * 2u + 1u);
@@ -647,6 +824,43 @@ static void wait_serial(uint32_t serial)
 }
 
 /* =============================================================== rings */
+static uint32_t ring_budget_bytes(uint64_t ram, uint64_t available)
+{
+    uint64_t cap = !ram || ram <= (UINT64_C(4) << 30) ? 64u << 20 : 256u << 20;
+    if (ram && cap > ram / 32u) cap = ram / 32u;
+    /* Two bulk rings together use at most a quarter of the eligible heap headroom. */
+    if (cap > available / 8u) cap = available / 8u;
+    cap &= ~((UINT64_C(8) << 20) - 1u);
+    return (uint32_t)(cap < (8u << 20) ? 8u << 20 : cap);
+}
+
+static uint32_t ring_budget(uint32_t replacing)
+{
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+    VkPhysicalDeviceMemoryProperties2 props = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget };
+    if (V.memory_budget) V.get_memory_properties2(V.phys, &props);
+    uint64_t available = 0;
+    VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < V.memprops.memoryTypeCount; ++i) {
+        if ((V.memprops.memoryTypes[i].propertyFlags & required) != required) continue;
+        uint32_t heap = V.memprops.memoryTypes[i].heapIndex;
+        uint64_t size = V.memprops.memoryHeaps[heap].size;
+        uint64_t room = size;
+        if (V.memory_budget) {
+            uint64_t limit = budget.heapBudget[heap] < size ? budget.heapBudget[heap] : size;
+            room = limit > budget.heapUsage[heap] ? limit - budget.heapUsage[heap] : 0;
+        } else {
+            /* Account for our allocations when the driver cannot report total heap usage. */
+            uint64_t used = 0;
+            for (int b = 0; b < V.block_count; ++b)
+                if (V.blocks[b].live && V.memprops.memoryTypes[V.blocks[b].type].heapIndex == heap) used += V.blocks[b].size;
+            room = size > used ? size - used : 0;
+        }
+        if (room > available) available = room;
+    }
+    return ring_budget_bytes(V.total_ram, available + replacing);
+}
+
 static int ring_create(vk_ring *r, const char *name, uint32_t size, uint32_t chunk, VkBufferUsageFlags usage,
     uint32_t slack, uint32_t max_size)
 {
@@ -670,12 +884,30 @@ static int ring_create(vk_ring *r, const char *name, uint32_t size, uint32_t chu
     return 1;
 }
 
+static int ring_create_fallback(vk_ring *r, const char *name, uint32_t size, uint32_t chunk,
+    VkBufferUsageFlags usage, uint32_t slack, uint32_t cap)
+{
+    if (size > cap) size = cap;
+    size -= size % chunk;
+    for (; size >= chunk; size = (size / 2u / chunk) * chunk) {
+        if (ring_create(r, name, size, chunk, usage, slack, cap)) return 1;
+        /* Do not retry failed capacities on every wrap. */
+        cap = (size / 2u / chunk) * chunk;
+        LOGVK("%s ring allocation failed at %u MiB; trying %u MiB", name, size >> 20, cap >> 20);
+    }
+    return 0;
+}
+
 /* Drain the queue on growth so only one allocation for this ring is live at a time. */
 static int ring_grow(vk_ring *r)
 {
     if (r->size >= r->max_size) return 0;
+    /* A short lack of memory (level load) limits this attempt only, not the session. */
+    uint32_t cap = ring_budget(r->size);
+    if (cap > r->max_size) cap = r->max_size;
+    if (r->size >= cap) return 0;
     uint32_t old_size = r->size;
-    uint32_t size = old_size > r->max_size / 2u ? r->max_size : old_size * 2u;
+    uint32_t size = old_size > cap / 2u ? cap : old_size * 2u;
     flush_wait();
     vkDestroyBuffer(V.dev, r->buf, NULL);
     mem_free_now(&r->mem);
@@ -860,6 +1092,52 @@ static int msrtss_supported(const VkImageCreateInfo *ci, uint32_t samples, int d
            (p.sampleCounts & VK_SAMPLE_COUNT_1_BIT) && ci->extent.width <= p.maxExtent.width && ci->extent.height <= p.maxExtent.height;
 }
 
+static int ms_color_init(vk_tex *t, const VkImageCreateInfo *base, uint32_t samples)
+{
+    VkImageCreateInfo mi = *base;
+    mi.mipLevels = 1; mi.arrayLayers = 1; mi.flags = 0;
+    mi.samples = (VkSampleCountFlagBits)samples;
+    /* Only the resolve image is sampled or copied. Transient sample storage may use
+     * tile memory; STORE is still required when a later pass loads these samples. */
+    mi.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    VkResult created = vkCreateImage(V.dev, &mi, NULL, &t->ms_image);
+    if (created != VK_SUCCESS) {
+        check(created, "vkCreateImage (transient multisampled)");
+        mi.usage &= ~VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+        created = vkCreateImage(V.dev, &mi, NULL, &t->ms_image);
+    }
+    if (created != VK_SUCCESS) {
+        check(created, "vkCreateImage (multisampled)");
+        t->ms_image = VK_NULL_HANDLE;
+        return 0;
+    }
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(V.dev, t->ms_image, &req);
+    int lazy = (mi.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) && find_type(req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) >= 0;
+    int allocated = lazy && mem_alloc(&req,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, 0, &t->ms_mem);
+    if (!allocated && !mem_alloc(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &t->ms_mem)) goto failed;
+    VkResult bound = vkBindImageMemory(V.dev, t->ms_image, t->ms_mem.mem, t->ms_mem.offset);
+    check(bound, "vkBindImageMemory (multisampled)");
+    if (bound != VK_SUCCESS) goto failed;
+    VkImageViewCreateInfo view = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    view.image = t->ms_image; view.viewType = VK_IMAGE_VIEW_TYPE_2D; view.format = mi.format;
+    view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    view.subresourceRange.levelCount = 1; view.subresourceRange.layerCount = 1;
+    VkResult viewed = vkCreateImageView(V.dev, &view, NULL, &t->ms_view);
+    check(viewed, "vkCreateImageView (multisampled)");
+    if (viewed != VK_SUCCESS) goto failed;
+    t->samples = samples;
+    t->ms_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return 1;
+failed:
+    vkDestroyImage(V.dev, t->ms_image, NULL);
+    t->ms_image = VK_NULL_HANDLE;
+    mem_free_now(&t->ms_mem);
+    return 0;
+}
+
 static int tex_init(vk_tex *t, int kind, VkFormat format, uint32_t w, uint32_t h, uint32_t d3, uint32_t levels,
     const uint8_t sw[4], int render_target, int depth, int compressed, uint32_t samples, int resolve_only)
 {
@@ -893,11 +1171,14 @@ static int tex_init(vk_tex *t, int kind, VkFormat format, uint32_t w, uint32_t h
     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkResult r = VK_ERROR_FORMAT_NOT_SUPPORTED;
-    if (resolve_only && samples > 1 && kind == H5R_TEX_2D && t->levels == 1 &&
+    /* Keep depth per-sample: later LOAD/depth_copy consumers require it. */
+    if (!depth && format == VK_FORMAT_R8G8B8A8_UNORM && (V.msrtss_samples & samples) &&
+        resolve_only && samples > 1 && kind == H5R_TEX_2D && t->levels == 1 &&
         msrtss_supported(&ci, samples, depth, t->stencil)) {
         VkImageCreateInfo single = ci;
         single.flags |= VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
         r = vkCreateImage(V.dev, &single, NULL, &t->image);
+        check(r, "vkCreateImage (MSRTSS)");
         if (r == VK_SUCCESS) { t->msrtss = 1; t->samples = samples; }
     }
     if (!t->msrtss) {
@@ -907,16 +1188,29 @@ static int tex_init(vk_tex *t, int kind, VkFormat format, uint32_t w, uint32_t h
             t->samples = samples;
             sampled_depth = depth_sampled(format, samples);
             ci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | (sampled_depth ? VK_IMAGE_USAGE_SAMPLED_BIT : 0);
+            if (resolve_only && !sampled_depth) ci.usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
         }
         r = vkCreateImage(V.dev, &ci, NULL, &t->image);
+        check(r, "vkCreateImage");
+        if (r != VK_SUCCESS && (ci.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) {
+            ci.usage &= ~VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+            r = vkCreateImage(V.dev, &ci, NULL, &t->image);
+            check(r, "vkCreateImage (nontransient)");
+        }
     }
     if (r != VK_SUCCESS) { LOGVK("vkCreateImage %ux%u format %d usage %X failed: %d", w, h, (int)format, ci.usage, (int)r); return 0; }
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(V.dev, t->image, &req);
-    if (!mem_alloc(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &t->mem)) {
+    int lazy_depth = (ci.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) &&
+        find_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) >= 0;
+    int depth_allocated = lazy_depth && mem_alloc(&req,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, 0, &t->mem);
+    if (!depth_allocated && !mem_alloc(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &t->mem)) {
         vkDestroyImage(V.dev, t->image, NULL); t->image = VK_NULL_HANDLE; return 0;
     }
-    vkBindImageMemory(V.dev, t->image, t->mem.mem, t->mem.offset);
+    r = vkBindImageMemory(V.dev, t->image, t->mem.mem, t->mem.offset);
+    check(r, "vkBindImageMemory");
+    if (r != VK_SUCCESS) return 0;
     VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
     vi.image = t->image;
     vi.format = format;
@@ -927,10 +1221,14 @@ static int tex_init(vk_tex *t, int kind, VkFormat format, uint32_t w, uint32_t h
         vi.viewType = kind == H5R_TEX_CUBE ? VK_IMAGE_VIEW_TYPE_CUBE : kind == H5R_TEX_3D ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
         vi.components.r = vk_swizzle(sw[0]); vi.components.g = vk_swizzle(sw[1]);
         vi.components.b = vk_swizzle(sw[2]); vi.components.a = vk_swizzle(sw[3]);
-        check(vkCreateImageView(V.dev, &vi, NULL, &t->view), "vkCreateImageView");
+        r = vkCreateImageView(V.dev, &vi, NULL, &t->view);
+        check(r, "vkCreateImageView");
+        if (r != VK_SUCCESS) return 0;
     } else if (sampled_depth) {
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;       /* the depth aspect alone, for the depth pass */
-        check(vkCreateImageView(V.dev, &vi, NULL, &t->view), "vkCreateImageView (depth)");
+        r = vkCreateImageView(V.dev, &vi, NULL, &t->view);
+        check(r, "vkCreateImageView (depth)");
+        if (r != VK_SUCCESS) return 0;
     }
     if (render_target || depth) {
         VkImageViewCreateInfo ai = vi;
@@ -941,34 +1239,16 @@ static int tex_init(vk_tex *t, int kind, VkFormat format, uint32_t w, uint32_t h
         ai.subresourceRange.layerCount = 1;
         for (uint32_t f = 0; f < t->layers && f < 6; ++f) {
             ai.subresourceRange.baseArrayLayer = f;
-            check(vkCreateImageView(V.dev, &ai, NULL, &t->att[f]), "vkCreateImageView (attachment)");
+            r = vkCreateImageView(V.dev, &ai, NULL, &t->att[f]);
+            check(r, "vkCreateImageView (attachment)");
+            if (r != VK_SUCCESS) return 0;
         }
     }
     if (render_target && !depth && samples > 1 && kind == H5R_TEX_2D && !t->msrtss) {
-        VkImageCreateInfo mi = ci;
-        mi.mipLevels = 1; mi.arrayLayers = 1; mi.flags = 0;
-        mi.samples = (VkSampleCountFlagBits)samples;
-        mi.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        if (vkCreateImage(V.dev, &mi, NULL, &t->ms_image) != VK_SUCCESS) {
-            LOGVK("multisampled image %ux%u (%u samples) failed: single sample", w, h, samples);
-            t->ms_image = VK_NULL_HANDLE;
-            return 1;
+        if (!ms_color_init(t, &ci, samples)) {
+            LOGVK("multisampled color %ux%u (%u samples) unavailable: refusing mismatched attachments", w, h, samples);
+            return 0;
         }
-        VkMemoryRequirements mreq;
-        vkGetImageMemoryRequirements(V.dev, t->ms_image, &mreq);
-        if (!mem_alloc(&mreq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &t->ms_mem)) {
-            vkDestroyImage(V.dev, t->ms_image, NULL); t->ms_image = VK_NULL_HANDLE;
-            LOGVK("multisampled image memory %ux%u (%u samples) failed: single sample", w, h, samples);
-            return 1;
-        }
-        vkBindImageMemory(V.dev, t->ms_image, t->ms_mem.mem, t->ms_mem.offset);
-        VkImageViewCreateInfo mv = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
-        mv.image = t->ms_image; mv.viewType = VK_IMAGE_VIEW_TYPE_2D; mv.format = format;
-        mv.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        mv.subresourceRange.levelCount = 1; mv.subresourceRange.layerCount = 1;
-        check(vkCreateImageView(V.dev, &mv, NULL, &t->ms_view), "vkCreateImageView (multisampled)");
-        t->samples = samples;
-        t->ms_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
     return 1;
 }
@@ -992,17 +1272,47 @@ static void tex_release(vk_tex *t)
     memset(t, 0, sizeof *t);
 }
 
+/* Both attachments and every pipeline use the same supported physical count. A missing
+ * higher count returns failure to the existing paired one-sample retry. */
+static uint32_t vk_raster_samples(uint32_t requested)
+{
+    if (requested <= 1) return 1;
+    uint32_t mask = V.props.limits.framebufferColorSampleCounts & V.props.limits.framebufferDepthSampleCounts &
+        V.props.limits.framebufferStencilSampleCounts;
+    for (uint32_t count = 2; count <= 64; count *= 2) {
+        if (count < requested || !(mask & count)) continue;
+        if (count != requested && (V.msaa_log_requested != requested || V.msaa_log_used != count)) {
+            LOGVK("MSAA requested %u, used %u", requested, count);
+            V.msaa_log_requested = requested;
+            V.msaa_log_used = count;
+        }
+        return count;
+    }
+    return 0;
+}
+
+/* The startup probe paired the colour image with V.depth_format only. The games' CreateDevice asks for an
+ * automatic D24S8 (autodepth=1/75); any other pairing is untested and keeps explicit storage. */
+static int msrtss_depth_tested(const h5r_device *d)
+{
+    const d3d_format *f = d->pp[9] ? d3d_format_find(d->pp[10]) : NULL;
+    return f && f->depth && f->stencil;
+}
+
 static int vk_image_create(h5r_device *d, h5r_image *img)
 {
     if (!V.ready) return 0;
+    uint32_t samples = vk_raster_samples(img->samples);
+    if (!samples) return 0;
     vk_tex *t = (vk_tex *)calloc(1, sizeof *t);
     uint32_t bw, bh, bb;
     int compressed = h5r_gpu_block(img->gpu, &bw, &bh, &bb);
     /* Only the implicit swapchain surfaces request MSAA. The DISCARD back buffer is consumed as a
      * resolved image like GLES render-to-texture. Keep per-sample depth unless D3D marks it discardable. */
-    int resolve_only = img->samples > 1 && (img->depth_stencil ? (d->pp[12] & 2u) != 0 : d->pp[6] == 1);
+    int resolve_only = img->samples > 1 && (img->depth_stencil ? (d->pp[12] & 2u) != 0 : d->pp[6] == 1 && msrtss_depth_tested(d));
     if (!tex_init(t, img->kind, vk_format(img->gpu), img->width, img->height, img->depth, img->levels, img->swizzle,
-            img->render_target, img->depth_stencil, compressed, img->samples, resolve_only)) {
+            img->render_target, img->depth_stencil, compressed, samples, resolve_only)) {
+        tex_release(t);
         free(t);
         return 0;
     }
@@ -1181,8 +1491,7 @@ static int buf_version_new(vk_buf *b)
     if (vkCreateBuffer(V.dev, &bi, NULL, &v->buf) != VK_SUCCESS) return -1;
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(V.dev, v->buf, &req);
-    uint32_t flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    if (!vk_host_versions) flags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    VkMemoryPropertyFlags flags = dynamic_memory_flags(req.memoryTypeBits, vk_host_versions);
     if (!mem_alloc(&req, flags, 1, &v->mem)) {
         vkDestroyBuffer(V.dev, v->buf, NULL);
         return -1;
@@ -1354,9 +1663,8 @@ static VkResult render_pass_msrtss(const VkRenderPassCreateInfo *base, const vk_
     return V.create_render_pass2(V.dev, &ci, NULL, rp);
 }
 
-static VkRenderPass render_pass(const vk_rp_key *k)
+static VkResult render_pass_create(const vk_rp_key *k, VkRenderPass *rp)
 {
-    for (int i = 0; i < V.rp_count; ++i) if (!memcmp(&V.rps[i].key, k, sizeof *k)) return V.rps[i].rp;
     VkAttachmentDescription at[3];
     VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
     VkAttachmentReference dref = { 0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
@@ -1374,9 +1682,9 @@ static VkRenderPass render_pass(const vk_rp_key *k)
     }
     if (k->dfmt) {
         at[n].format = k->dfmt; at[n].samples = k->msrtss & MSRTSS_DEPTH ? VK_SAMPLE_COUNT_1_BIT : samples;
-        at[n].loadOp = (VkAttachmentLoadOp)k->dload; at[n].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        at[n].loadOp = (VkAttachmentLoadOp)k->dload; at[n].storeOp = k->ddrop ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
         at[n].stencilLoadOp = format_has_stencil(k->dfmt) ? (VkAttachmentLoadOp)k->dload : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        at[n].stencilStoreOp = format_has_stencil(k->dfmt) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        at[n].stencilStoreOp = format_has_stencil(k->dfmt) && !k->ddrop ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         at[n].initialLayout = k->dinit; at[n].finalLayout = k->dfinal;
         dref.attachment = n++;
     }
@@ -1419,9 +1727,14 @@ static VkRenderPass render_pass(const vk_rp_key *k)
     ci.attachmentCount = n; ci.pAttachments = at;
     ci.subpassCount = 1; ci.pSubpasses = &sp;
     ci.dependencyCount = 2; ci.pDependencies = dep;
+    return k->msrtss ? render_pass_msrtss(&ci, k, rp) : vkCreateRenderPass(V.dev, &ci, NULL, rp);
+}
+
+static VkRenderPass render_pass(const vk_rp_key *k)
+{
+    for (int i = 0; i < V.rp_count; ++i) if (!memcmp(&V.rps[i].key, k, sizeof *k)) return V.rps[i].rp;
     VkRenderPass rp = VK_NULL_HANDLE;
-    check(k->msrtss ? render_pass_msrtss(&ci, k, &rp) : vkCreateRenderPass(V.dev, &ci, NULL, &rp),
-        k->msrtss ? "vkCreateRenderPass2 (MSRTSS)" : "vkCreateRenderPass");
+    check(render_pass_create(k, &rp), k->msrtss ? "vkCreateRenderPass2 (MSRTSS)" : "vkCreateRenderPass");
     if (V.rp_count == V.rp_cap) {
         int cap = V.rp_cap ? V.rp_cap * 2 : 32;
         struct vk_rp *grown = (struct vk_rp *)realloc(V.rps, (size_t)cap * sizeof *grown);
@@ -1500,7 +1813,7 @@ static void target_of(const h5r_target *color, const h5r_target *depth, vk_targe
     }
     if (depth && depth->img) {
         vk_tex *z = (vk_tex *)depth->img->backend;
-        if (z && z->att[0]) t->depth = z;
+        if (z && z->att[0]) { t->depth = z; t->discard = depth->img->discard; }
     }
     uint32_t w = UINT32_MAX, h = UINT32_MAX;
     if (t->color) { w = t->color->width; h = t->color->height; }
@@ -1545,6 +1858,88 @@ static uint8_t target_msrtss(const vk_target *t)
            (t->depth && t->depth->msrtss ? MSRTSS_DEPTH : 0);
 }
 
+/* ------------------------------------------- the automatic depth at Present
+ * After Present nothing reads the automatic depth: the engine clears it before the next frame's first
+ * depth test (the OpenGL ES backend invalidates it there too, gles_present). A tile GPU otherwise writes
+ * the whole image to memory at the end of the frame's last pass and reads it back at the next one's
+ * start: 22 MB each way at 2944x1840, 87 MB with 4 samples.
+ *   - Read: Present makes the image's contents undefined, so the next pass clears it or does not care.
+ *   - Write: a pass names its store operation when it begins, before anybody knows that it is the last
+ *     one. A pass on the back buffer and the automatic depth is therefore recorded into a secondary
+ *     command buffer and pass_end records its begin: Present drops the depth, every other end stores it.
+ *   - The shadow map's depth surface is created with Discard = TRUE: Direct3D calls its contents invalid as
+ *     soon as another depth surface is bound. The pass that such a change ends drops it the same way.
+ * <data>/vk-depth-store-original = 1: store and load as before (read once per process). No GPU, vendor or
+ * driver name is looked at. tests/test_vk_depth_store.py. */
+static int depth_original(void)
+{
+    static void_native_mode_cache cache = VOID_NATIVE_MODE_CACHE_INIT;
+    return void_native_mode_get(&cache, "vk-depth-store-original", "[vk-depth-store] original=%d (cached for this process)");
+}
+
+static void depth_undefined(vk_tex *z) { z->layout = VK_IMAGE_LAYOUT_UNDEFINED; z->stencil_set = 0; }
+
+static vk_tex *automatic_depth(void)
+{
+    h5r_surface *z = h5r_dev ? h5r_dev->auto_depth : NULL;
+    return z && z->has_gpu ? (vk_tex *)z->img.backend : NULL;
+}
+
+/* A secondary command buffer for a pass of `t`, or none: the pass is then recorded as before. */
+static VkCommandBuffer late_buffer(const vk_target *t)
+{
+    vk_slot *s = &V.slots[V.cur];
+    if (!t->color || !t->depth || !(t->discard || (t->color->is_bb && t->depth == automatic_depth())) || depth_original() ||
+        s->late_used == LATE_PER_SLOT) return VK_NULL_HANDLE;
+    if (s->late_used == s->late_count) {
+        VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        ai.commandPool = s->pool; ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY; ai.commandBufferCount = 1;
+        VkResult r = vkAllocateCommandBuffers(V.dev, &ai, &s->late[s->late_count]);
+        check(r, "vkAllocateCommandBuffers (secondary)");
+        if (r != VK_SUCCESS) return VK_NULL_HANDLE;
+        ++s->late_count;
+    }
+    return s->late[s->late_used];
+}
+
+static int late_begin(const vk_target *t, const vk_rp_key *k, VkRenderPass compat, VkFramebuffer fb, const VkClearValue *values, uint32_t n)
+{
+    VkCommandBuffer cb = late_buffer(t);
+    if (!cb) return 0;
+    VkCommandBufferInheritanceInfo in = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO };
+    in.renderPass = compat; in.framebuffer = fb;
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+    bi.pInheritanceInfo = &in;
+    VkResult r = vkBeginCommandBuffer(cb, &bi);
+    check(r, "vkBeginCommandBuffer (secondary)");
+    if (r != VK_SUCCESS) return 0;
+    ++V.slots[V.cur].late_used;
+    V.late_key = *k; V.late_fb = fb; V.late_value_count = n;
+    memcpy(V.late_values, values, n * sizeof *values);
+    V.late_cb = cb;
+    reset_bound_state();          /* a secondary command buffer inherits no pipeline, set, buffer or dynamic state */
+    return 1;
+}
+
+static void late_end(void)
+{
+    VkCommandBuffer cb = V.late_cb, frame;
+    check(vkEndCommandBuffer(cb), "vkEndCommandBuffer (secondary)");
+    V.late_cb = VK_NULL_HANDLE;
+    frame = main_cb();
+    V.late_key.ddrop = V.depth_dead;
+    VkRenderPassBeginInfo bi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    bi.renderPass = render_pass(&V.late_key); bi.framebuffer = V.late_fb;
+    bi.renderArea.extent.width = V.pass.w; bi.renderArea.extent.height = V.pass.h;
+    bi.clearValueCount = V.late_value_count; bi.pClearValues = V.late_values;
+    vkCmdBeginRenderPass(frame, &bi, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    vkCmdExecuteCommands(frame, 1, &cb);
+    if (V.late_key.ddrop && h5r_dev) ++h5r_dev->frame_depth_drops;
+    V.depth_dropped = V.late_key.ddrop;
+    reset_bound_state();          /* undefined in the frame's buffer after vkCmdExecuteCommands */
+}
+
 static void pass_end(void)
 {
     if (!V.pass_active) return;
@@ -1554,14 +1949,27 @@ static void pass_end(void)
         open_query->split = 1;
         open_query = NULL;
     }
+    V.depth_dropped = 0;
+    if (V.late_cb) late_end();
     vkCmdEndRenderPass(main_cb());
     if (V.pass.color) {
         V.pass.color->layout = V.pass.color->is_bb ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         if (V.pass.color->ms_image) V.pass.color->ms_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     }
     if (V.pass.depth) V.pass.depth->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (V.depth_dropped) { depth_undefined(V.pass.depth); V.pass.depth->left_dead = V.pass.discard; }
     V.pass_active = 0;
     V.dyn_valid = 0;
+}
+
+/* The game went on to another target: a Discard surface that is no longer bound is not stored. */
+static void pass_leave(void)
+{
+    if (!V.pass_active) return;
+    h5r_surface *z = h5r_dev ? h5r_dev->ds : NULL;
+    V.depth_dead = V.pass.discard && !depth_original() && !V.discard_reused && !(z && z->has_gpu && z->img.backend == V.pass.depth);
+    pass_end();
+    V.depth_dead = 0;
 }
 
 /* Begins the pass of `t`; `clear` (1 colour, 2 depth, 4 stencil) loads those
@@ -1598,7 +2006,17 @@ static void pass_begin(const vk_target *t, uint32_t clear, const VkClearValue *c
     }
     if (t->depth) {
         k.dfmt = t->depth->format;
-        k.dload = (clear & 6) == 6 || ((clear & 2) && !format_has_stencil(k.dfmt)) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        /* Direct3D leaves such contents undefined, but a PC driver keeps them: one frame shows it, the next ones store. */
+        if (t->depth->left_dead && !(clear & 2) && !V.discard_reused) {
+            V.discard_reused = 1;
+            LOGVK("a Discard depth %ux%u is used again without a clear: these surfaces are stored from now on", t->w, t->h);
+        }
+        t->depth->left_dead = 0;
+        /* A stencil that never got a value has nothing to keep: the clear of the depth alone is the whole image's then
+           (Direct3D's Clear without D3DCLEAR_STENCIL, the shadow map's and the scene's, otherwise reads the image back). */
+        int whole = (clear & 6) == 6 || ((clear & 2) && (!format_has_stencil(k.dfmt) || (!t->depth->stencil_set && !depth_original())));
+        k.dload = whole ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        if (clear & 4) t->depth->stencil_set = 1;
         k.dinit = t->depth->layout;
         if (k.dinit != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL && k.dinit != VK_IMAGE_LAYOUT_UNDEFINED) {
             transition(main_cb(), t->depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
@@ -1621,7 +2039,7 @@ static void pass_begin(const vk_target *t, uint32_t clear, const VkClearValue *c
     bi.renderPass = rp; bi.framebuffer = fb;
     bi.renderArea.extent.width = t->w; bi.renderArea.extent.height = t->h;
     bi.clearValueCount = n; bi.pClearValues = values;
-    vkCmdBeginRenderPass(main_cb(), &bi, VK_SUBPASS_CONTENTS_INLINE);
+    if (!late_begin(t, &k, compat, fb, values, n)) vkCmdBeginRenderPass(main_cb(), &bi, VK_SUBPASS_CONTENTS_INLINE);
     if (h5r_dev) {
         ++h5r_dev->frame_passes;
         h5r_dev->frame_loads += (t->color && k.cload == VK_ATTACHMENT_LOAD_OP_LOAD) + (t->depth && k.dload == VK_ATTACHMENT_LOAD_OP_LOAD);
@@ -1644,7 +2062,7 @@ static void pass_begin(const vk_target *t, uint32_t clear, const VkClearValue *c
 static void target_select(h5r_device *d, vk_target *t)
 {
     wanted_target(d, t);
-    if (V.pass_active && !same_target(t, &V.pass)) pass_end();
+    if (V.pass_active && !same_target(t, &V.pass)) pass_leave();
 }
 
 static void clear_values(uint32_t color, float z, uint32_t stencil, VkClearValue *cc, VkClearValue *dc)
@@ -1690,6 +2108,7 @@ static void clear_target(const vk_target *t, uint32_t flags, const int32_t *rect
     uint32_t m = 0;
     if (flags & 1) { ca[m].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; ca[m].colorAttachment = 0; ca[m].clearValue = cc; ++m; }
     if (flags & 6) {
+        if (flags & 4) t->depth->stencil_set = 1;
         VkImageAspectFlags a = ((flags & 2) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
             ((flags & 4) && format_has_stencil(t->depth->format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
         if (a) { ca[m].aspectMask = a; ca[m].colorAttachment = 0; ca[m].clearValue = dc; ++m; }
@@ -1997,9 +2416,11 @@ static VkPipeline pipeline_get(const vk_pipe_key *k, const vk_module *vs, const 
     ci.layout = V.layout;
     ci.renderPass = compat_pass((VkFormat)k->cfmt, (VkFormat)k->dfmt, k->samples, k->msrtss);
     VkPipeline pipe = VK_NULL_HANDLE;
+    uint64_t build_start = void_perf_now_ns();
     void_blocking_begin();
     VkResult r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &ci, NULL, &pipe);
     void_blocking_end();
+    void_perf_add(VOID_PERF_PROGRAM_LINK, void_perf_now_ns() - build_start, 0);
     if (r != VK_SUCCESS) LOGVK("vkCreateGraphicsPipelines failed: %d (vs %s ps %s)", (int)r,
         vs->lib ? vs->lib->name : "ff", ps->lib ? ps->lib->name : "ff");
     vk_pipe *p = (vk_pipe *)calloc(1, sizeof *p);
@@ -2069,6 +2490,19 @@ static void pipeline_cache_save_mode(int background)
 }
 
 static void pipeline_cache_save(void) { pipeline_cache_save_mode(0); }
+
+const char *h5r_vk_programs_kept(uint64_t *driver, uint64_t *amount)
+{
+    size_t size = 0;
+    uint64_t mark[2];
+    if (!V.pcache || !V.cache_dir[0] || vkGetPipelineCacheData(V.dev, V.pcache, &size, NULL) != VK_SUCCESS) return NULL;
+    /* No room for this session's pipelines: a driver that hands out a header only, whatever it keeps elsewhere. */
+    if (size < 32u + 64u * (size_t)V.pipe_count) return NULL;
+    memcpy(mark, V.props.pipelineCacheUUID, sizeof mark);
+    *driver = mark[0] ^ mark[1] ^ (uint64_t)V.props.driverVersion << 32 ^ V.props.deviceID;
+    *amount = size;
+    return V.cache_dir;
+}
 
 /* ============================================================= samplers */
 static VkSampler sampler_for(const uint32_t *ss, uint32_t levels, int compare_ok)
@@ -2141,6 +2575,7 @@ static VkDescriptorSet descriptor_alloc(VkDescriptorSetLayout layout)
 }
 
 enum { UBO_CONST = 256 * 16 + 64 * 16, UBO_FF = sizeof(h5r_ff_uniforms), UBO_PORT = sizeof(h5r_port_block) };
+_Static_assert(UBO_KEEP >= UBO_CONST && UBO_KEEP >= UBO_FF && UBO_KEEP >= UBO_PORT, "every uniform block can be reused");
 
 /* Pools belong to individual fence-protected frame slots and are never reset.
  * A hit is immutable while recorded/submitted commands reference it. On a miss,
@@ -2201,9 +2636,14 @@ static uint32_t ubo_put(const void *data, uint32_t size)
 static uint32_t ubo_cached(const void *data, uint32_t size, unsigned lane)
 {
     if (vk_uniform_reuse && uniform_last[lane].serial == V.serial && uniform_last[lane].size == size &&
-        !memcmp(V.uniforms.mem.map + uniform_last[lane].offset, data, size))
+        !memcmp(uniform_last[lane].bytes, data, size))
         return uniform_last[lane].offset;
     uint32_t at = ubo_put(data, size);
+    if (size > sizeof uniform_last[lane].bytes) {
+        uniform_last[lane].serial = 0;          /* never a serial: the next block of this lane is written */
+        return at;
+    }
+    memcpy(uniform_last[lane].bytes, data, size);
     uniform_last[lane].serial = V.serial;
     uniform_last[lane].size = size;
     uniform_last[lane].offset = at;
@@ -2286,12 +2726,9 @@ static void vk_draw(h5r_device *d, const h5r_draw *draw)
         uint8_t *dst = V.stream.mem.map + up_vb;
         int large = draw->up_vertex_bytes >= (1u << 20);
         if (large) void_blocking_begin();
-        if (draw->up_vertex_order) {
-            const uint8_t *src = draw->up_vertices;
-            uint32_t stride = draw->up_stride;
-            for (uint32_t i = 0; i < draw->num_vertices; ++i)
-                memcpy(dst + (size_t)i * stride, src + (size_t)draw->up_vertex_order[i] * stride, stride);
-        } else memcpy(dst, draw->up_vertices, draw->up_vertex_bytes);
+        if (draw->up_vertex_order)
+            h5r_gather_copy(dst, draw->up_vertices, draw->up_vertex_order, draw->num_vertices, draw->up_stride);
+        else memcpy(dst, draw->up_vertices, draw->up_vertex_bytes);
         if (large) void_blocking_end();
     }
     if (draw->up_indices) {
@@ -2318,6 +2755,7 @@ static void vk_draw(h5r_device *d, const h5r_draw *draw)
     k.zwrite = k.ztest && rs[14] != 0;
     k.zfunc = compare_op(rs[23], 7);
     if (depth_ok && rs[52] && t.depth->stencil) {
+        t.depth->stencil_set = 1;
         k.stencil = 1;
         k.sfail = stencil_op(rs[53]); k.szfail = stencil_op(rs[54]); k.spass = stencil_op(rs[55]); k.sfunc = compare_op(rs[56], 7);
         if (rs[185]) {
@@ -2343,6 +2781,7 @@ static void vk_draw(h5r_device *d, const h5r_draw *draw)
     /* ---- vertex input: each declared input from its element, or a constant (0,0,0,1) */
     VkBuffer vbs[17] = { 0 };
     VkDeviceSize vb_offsets[17] = { 0 };
+    uint32_t missing = 0;                                    /* attributes that read the constant */
     for (uint32_t loc = 0; loc < 16; ++loc) {
         if (!(vs->inputs & (1u << loc))) continue;
         const d3d_vertex_element *e = h5r_input_element(d, draw->vs, loc);
@@ -2353,9 +2792,8 @@ static void vk_draw(h5r_device *d, const h5r_draw *draw)
         vk_buf *vb = b ? (vk_buf *)b->backend : NULL;
         int from_up = e && draw->up_vertices && e->stream == 0;
         if ((!vb && !from_up) || !(tbit & V.vtype_float)) {
-            k.attr[i].binding = 16; k.attr[i].format = 255; k.attr[i].offset = 0;
-            k.bindings |= 1u << 16; k.stride[16] = 0;
-            vbs[16] = V.default_vb;
+            k.attr[i].format = 255; k.attr[i].offset = 0;
+            missing |= 1u << i;
             continue;
         }
         k.attr[i].binding = (uint8_t)e->stream; k.attr[i].offset = e->offset;
@@ -2371,6 +2809,14 @@ static void vk_draw(h5r_device *d, const h5r_draw *draw)
             vbs[e->stream] = vb->v[vb->cur].buf;
             vb_offsets[e->stream] = st->stream_offset[e->stream];
         }
+    }
+    if (missing) {                                           /* Vulkan guarantees 16 bindings only (0-15): with an input missing at most 15 streams are bound */
+        uint32_t slot = 15;
+        while (k.bindings & (1u << slot)) --slot;
+        for (uint32_t i = 0; i < k.nattr; ++i)
+            if (missing & (1u << i)) k.attr[i].binding = (uint8_t)slot;
+        k.bindings |= 1u << slot; k.stride[slot] = 0;
+        vbs[slot] = V.default_vb; vb_offsets[slot] = 0;
     }
     VkPipeline pipe = pipeline_get(&k, vs, ps);
     if (!pipe) return;
@@ -2423,7 +2869,7 @@ static void vk_draw(h5r_device *d, const h5r_draw *draw)
         sig = (sig ^ (uint64_t)(uintptr_t)samplers[b]) * UINT64_C(0x9e3779b185ebca87);
     }
     /* the pass (an image read above may have ended it) */
-    if (V.pass_active && !same_target(&t, &V.pass)) pass_end();
+    if (V.pass_active && !same_target(&t, &V.pass)) pass_leave();
     if (!V.pass_active) pass_begin(&t, 0, NULL, NULL);
     VkCommandBuffer cb = main_cb();
     if (V.cur_pipe != pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); V.cur_pipe = pipe; }
@@ -2538,6 +2984,75 @@ static void vk_draw(h5r_device *d, const h5r_draw *draw)
             vkCmdDrawIndexed(cb, per, 1, draw->start + (uint32_t)part * per, base, 0);
         } else vkCmdDraw(cb, per, 1, (draw->up_vertices ? 0 : draw->start) + (uint32_t)part * per, 0);
     }
+    ++d->backend_draws;
+}
+
+/* A bounded trial scans the actual resident indices; normal resident frames do
+ * not scan them. Gathered draws already carry the validated original span. */
+static unsigned geometry_draw_class(const h5r_draw *draw, uint32_t *original_span)
+{
+    *original_span = 0;
+    uint32_t span = draw->pool_index_span;
+    if (!span) {
+        uint32_t width = draw->up_index32 ? 4u : 2u;
+        if (!draw->up_indices || !draw->count || draw->count > H5R_STREAM_CHUNK / width ||
+                (uint64_t)draw->count * width > draw->up_index_bytes) return 0;
+        uint32_t lo = UINT32_MAX, hi = 0;
+        for (uint32_t i = 0; i < draw->count; ++i) {
+            uint32_t index = width == 4 ? ((const uint32_t *)draw->up_indices)[i] : ((const uint16_t *)draw->up_indices)[i];
+            if (index < lo) lo = index;
+            if (index > hi) hi = index;
+        }
+        if (hi - lo == UINT32_MAX) return 0;
+        span = hi - lo + 1u;
+    }
+    *original_span = span;
+    return h5r_geometry_sparse(span, draw->count) ? 2u : 1u;
+}
+
+static void geometry_draw_sample(h5r_geometry_frame *frame, const h5r_draw *draw, unsigned kind,
+    uint32_t span, uint64_t prepared_ns, uint64_t record_ns)
+{
+    ++frame->workload;
+    if (!kind) return;
+    frame->prepare_ns += prepared_ns;
+    if (kind == 2) {
+        ++frame->sparse_draws;
+        frame->sparse_indices += draw->count;
+        frame->sparse_spans += span;
+        frame->sparse_ns += record_ns;
+        if (vk_geometry_gathering && !draw->up_vertex_order) frame->invalid = 1;
+    } else {
+        ++frame->dense_draws;
+        frame->dense_ns += record_ns;
+    }
+}
+
+static void vk_draw_measured(h5r_device *d, const h5r_draw *draw)
+{
+    uint64_t prepare = vk_geometry_prepare_start;
+    vk_geometry_prepare_start = 0;
+    if (!vk_geometry_sample) { vk_draw(d, draw); return; }
+    uint64_t prepared_ns = prepare ? h5r_now_ns() - prepare : 0;
+    h5r_buffer *vb = (h5r_buffer *)d->st.streams[0];
+    uint64_t classify_start = h5r_now_ns();
+    uint32_t span = 0;
+    unsigned kind = vb && vb->span_tracked && draw->indexed ? geometry_draw_class(draw, &span) : 0;
+    int slot = V.cur, pipelines = V.pipe_count;
+    uint64_t bytes = V.gpu_bytes;
+    uint32_t serial = V.serial;
+    uint64_t start = h5r_now_ns();
+    uint64_t classify_ns = start - classify_start;
+    vk_draw(d, draw);
+    uint64_t ns = h5r_now_ns() - start;
+    h5r_geometry_frame *f = &vk_geometry_slots[V.cur];
+    if (slot != V.cur || serial != V.serial || pipelines != V.pipe_count || bytes != V.gpu_bytes ||
+            (prepare && vk_geometry_prepare_bytes != bytes)) {
+        f->invalid = 1;
+        return;
+    }
+    geometry_draw_sample(f, draw, kind, span, prepared_ns, ns);
+    if (kind && !vk_geometry_gathering) f->sample_ns += classify_ns;
 }
 
 /* ============================================================== copies */
@@ -2550,6 +3065,7 @@ static int vk_blit(h5r_device *d, const h5r_target *src, const uint32_t *sr, con
     if (s->depth != t->depth) return 0;
     if (s->depth && ((s->samples > 1 && !s->msrtss) || t->samples > 1)) return 0;
     if (s->depth) {
+        t->stencil_set = 1;
         /* depth blits need the format's BLIT bits (the interface's depth copy falls back to a clear) */
         VkFormatProperties fs, ft;
         vkGetPhysicalDeviceFormatProperties(V.phys, s->format, &fs);
@@ -2878,7 +3394,16 @@ static void vk_present(h5r_device *d)
     follow_window();
     h5r_image *shown = h5r_present_image(d);
     vk_tex *show = shown ? (vk_tex *)shown->backend : NULL;
+    /* as in OpenGL ES: the automatic depth when the back buffer itself is shown (at a render scale below 1 the interface copies it) */
+    vk_tex *dead = shown && d->backbuffer && shown == &d->backbuffer->img && !depth_original() ? automatic_depth() : NULL;
+    V.depth_dead = V.pass_active && V.pass.depth && (V.pass.depth == dead || (V.pass.discard && !depth_original() && !V.discard_reused));
     pass_end();
+    V.depth_dead = 0;
+    if (dead) {
+        depth_undefined(dead);
+        if (!dead->drop_logged) LOGVK("automatic depth %ux%u, %u samples: dropped at Present", dead->width, dead->height, dead->samples ? dead->samples : 1u);
+        dead->drop_logged = 1;
+    }
     if (V.surface && V.sc_dirty) { if (V.swapchain) vkDeviceWaitIdle(V.dev); swapchain_create(); }
     vk_slot *s = &V.slots[V.cur];
     uint32_t image = UINT32_MAX;
@@ -2997,6 +3522,24 @@ static void vk_present(h5r_device *d)
     slot_next();
     if (!(d->frame & 63)) buffers_trim();
     if (V.pipes_new && (d->frame % 600) == 0) pipeline_cache_save_mode(1);
+}
+
+static void vk_present_measured(h5r_device *d)
+{
+    vk_present(d);
+    if (!V.ready) return;
+    vk_geometry_sample = h5r_geometry_begin(&vk_geometry, h5r_now_ns(), d->frame_draws);
+    vk_geometry_gathering = h5r_geometry_gather(&vk_geometry);
+    vk_geometry_generation = vk_geometry.generation;
+    vk_geometry_prepare_start = 0;
+    vk_geometry_frame_invalid = 0;
+    V.prefer_pool_indices = !vk_geometry_gathering;
+    /* vk_present has begun an empty slot. Freeze this frame's policy even when
+     * retiring a fence changes the next measurement phase during recording. */
+    h5r_geometry_frame *f = &vk_geometry_slots[V.cur];
+    memset(f, 0, sizeof *f);
+    f->generation = vk_geometry_generation;
+    f->gather = vk_geometry_gathering;
 }
 
 /* ============================================================== queries */
@@ -3187,7 +3730,9 @@ static int present_init(VkFormat format)
     if (!V.route_layout) vkCreatePipelineLayout(V.dev, &rlci, NULL, &V.route_layout);
     if (!V.gamma_lut.image) {
         static const uint8_t identity[4] = { H5R_SW_R, H5R_SW_G, H5R_SW_B, H5R_SW_A };
-        if (!tex_init(&V.gamma_lut, H5R_TEX_2D, VK_FORMAT_R8G8B8A8_UNORM, 256, 1, 1, 1, identity, 0, 0, 0, 1, 0)) return 0;
+        if (!tex_init(&V.gamma_lut, H5R_TEX_2D, VK_FORMAT_R8G8B8A8_UNORM, 256, 1, 1, 1, identity, 0, 0, 0, 1, 0)) {
+            tex_release(&V.gamma_lut); return 0;
+        }
         V.gamma_valid = 0;
     }
     VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
@@ -3441,7 +3986,9 @@ static int dummies_init(void)
     static const uint8_t identity[4] = { H5R_SW_R, H5R_SW_G, H5R_SW_B, H5R_SW_A };
     static const uint8_t black[4 * 6] = { 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255 };
     for (int k = 0; k < 3; ++k) {
-        if (!tex_init(&V.dummy[k], k, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 1, identity, 0, 0, 0, 1, 0)) return 0;
+        if (!tex_init(&V.dummy[k], k, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 1, identity, 0, 0, 0, 1, 0)) {
+            tex_release(&V.dummy[k]); return 0;
+        }
         uint32_t at = ring_alloc(&V.staging, sizeof black, 16);
         memcpy(V.staging.mem.map + at, black, sizeof black);
         transition(pre_cb(), &V.dummy[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -3493,18 +4040,26 @@ static int msrtss_extensions(int core12)
     return found == 7u;
 }
 
-/* A/B the already supported resident-vertex route on GPUs outside the default
- * whitelist. Empty/unknown preserves the driver policy; 0 is the kill switch. */
+static int memory_budget_extension(void)
+{
+    uint32_t count = 0;
+    if (vkEnumerateDeviceExtensionProperties(V.phys, NULL, &count, NULL) != VK_SUCCESS || !count) return 0;
+    VkExtensionProperties *exts = malloc(count * sizeof *exts);
+    if (!exts) return 0;
+    int found = 0;
+    if (vkEnumerateDeviceExtensionProperties(V.phys, NULL, &count, exts) == VK_SUCCESS)
+        for (uint32_t i = 0; i < count; ++i)
+            if (!strcmp(exts[i].extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) { found = 1; break; }
+    free(exts);
+    return found;
+}
+
+/* A/B the common resident-first geometry policy. Unknown values preserve auto. */
 static int pool_indices_policy(int current, const char *policy)
 {
     if (!strcmp(policy, "1")) return 1;
     if (!strcmp(policy, "0")) return 0;
     return current;
-}
-
-static int adreno_735(uint32_t vendor, const char *name)
-{
-    return vendor == 0x5143 && (!strcmp(name, "Adreno (TM) 735") || !strcmp(name, "Turnip Adreno (TM) 735"));
 }
 
 static int restart_option(const char *name, int fallback)
@@ -3516,10 +4071,20 @@ static int restart_option(const char *name, int fallback)
     return fallback;
 }
 
+#include "h5r_vk_msrtss.h"
+
 static int vk_init(h5r_device *d)
 {
     (void)d;
     memset(&V, 0, sizeof V);
+    h5r_geometry_init(&vk_geometry, 0, 0);
+    memset(vk_geometry_slots, 0, sizeof vk_geometry_slots);
+    vk_geometry_completed_at = vk_geometry_gpu_end = 0;
+    vk_geometry_completed_serial = vk_geometry_completed_generation = 0;
+    vk_geometry_gpu_valid = 0;
+    vk_geometry_sample = vk_geometry_gathering = vk_geometry_frame_invalid = 0;
+    vk_geometry_generation = 0;
+    vk_geometry_prepare_start = 0;
     memset(uniform_last, 0, sizeof uniform_last);
     vk_image_epoch = vk_uniform_epoch = 1;
     vk_descriptor_hits = vk_descriptor_misses = vk_descriptor_updates = vk_descriptor_binds = 0;
@@ -3556,14 +4121,13 @@ static int vk_init(h5r_device *d)
         h5r_start_error("the %s driver is not active (device %s)", h5r_vk_driver_name(), V.props.deviceName);
         return 0;
     }
-    /* Portable recording optimizations; retain the measured memory-type policy
-     * only on 735 until other GPUs have a comparable host/GPU timing capture. */
-    int gpu735 = adreno_735(V.props.vendorID, V.props.deviceName);
+    /* Portable recording optimizations and coherent host-visible memory selection. */
     vk_uniform_reuse = restart_option("debug.homm5.vk_ubo", 1);
     vk_early_scene = restart_option("debug.homm5.vk_early", 1);
-    vk_host_versions = restart_option("debug.homm5.vk_host", gpu735);
+    vk_host_versions = restart_option("debug.homm5.vk_host", 0);
     vk_persistent_sets = restart_option("debug.homm5.vk_sets", 1);
     LOGVK("optimizations ubo=%d early=%d host=%d sets=%d", vk_uniform_reuse, vk_early_scene, vk_host_versions, vk_persistent_sets);
+    depth_original();
     VkPhysicalDeviceFeatures have;
     vkGetPhysicalDeviceFeatures(V.phys, &have);
     uint32_t qn = 0;
@@ -3582,7 +4146,7 @@ static int vk_init(h5r_device *d)
     want.textureCompressionETC2 = have.textureCompressionETC2;
     want.textureCompressionASTC_LDR = have.textureCompressionASTC_LDR;
     want.textureCompressionBC = have.textureCompressionBC;
-    const char *dext[4] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_EXTENSION_NAME,
+    const char *dext[5] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_EXTENSION_NAME,
         VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME };
     VkDeviceCreateInfo di = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi;
@@ -3596,16 +4160,12 @@ static int vk_init(h5r_device *d)
     __system_property_get("debug.homm5.h5r_msrtss", msrtss_property);
     int disable_msrtss = !strcmp(msrtss_property, "0");
     int force_msrtss = !strcmp(msrtss_property, "1");
-    /* The loader has already validated Turnip's identity. Reuse it instead of chaining
-     * VkPhysicalDeviceDriverProperties on Vulkan 1.1 without VK_KHR_driver_properties. */
-    int turnip = h5r_vk_driver_kind() == H5R_VK_DRIVER_TURNIP;
-    if (disable_msrtss)
-        LOGVK("MSRTSS disabled by debug.homm5.h5r_msrtss=0; using explicit MSAA");
-    else if (force_msrtss)
-        LOGVK("MSRTSS forced on by debug.homm5.h5r_msrtss=1");
-    else if (turnip)
-        LOGVK("MSRTSS disabled on Mesa Turnip; using explicit MSAA");
-    if (!disable_msrtss && (!turnip || force_msrtss) &&
+    /* Bundled Turnip remains excluded by driver kind: HoF 4x was black.
+     * The retained evidence does not isolate colour, depth, LOAD or tile mode.
+     * Override 1 opts this driver into the same mandatory correctness probe. */
+    const char *msrtss_reason = disable_msrtss ? "property 0" :
+        !msrtss_policy(h5r_vk_driver_kind(), force_msrtss) ? "bundled Turnip exclusion" : "feature unavailable";
+    if (!disable_msrtss && msrtss_policy(h5r_vk_driver_kind(), force_msrtss) &&
         instance_api >= VK_API_VERSION_1_1 && V.props.apiVersion >= VK_API_VERSION_1_1 && msrtss_extensions(core12)) {
         PFN_vkGetInstanceProcAddr get = h5r_vk.GetInstanceProcAddr;
         PFN_vkGetPhysicalDeviceFeatures2 get_features2 =
@@ -3627,12 +4187,19 @@ static int vk_init(h5r_device *d)
             }
         }
     }
+    if (instance_api >= VK_API_VERSION_1_1) {
+        V.get_memory_properties2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)
+            h5r_vk.GetInstanceProcAddr(V.instance, "vkGetPhysicalDeviceMemoryProperties2");
+        V.memory_budget = V.get_memory_properties2 && memory_budget_extension();
+    }
+    if (V.memory_budget) dext[di.enabledExtensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
     void_native_worker_affinity_begin();
     r = vkCreateDevice(V.phys, &di, NULL, &V.dev);
     void_native_worker_affinity_end();
     if (r != VK_SUCCESS && di.pNext) {
-        LOGVK("vkCreateDevice with MSRTSS failed: %d, using explicit MSAA", (int)r);
+        msrtss_reason = "MSRTSS device creation failed";
         di.pNext = NULL; di.enabledExtensionCount = 1;
+        if (V.memory_budget) dext[di.enabledExtensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
         void_native_worker_affinity_begin();
         r = vkCreateDevice(V.phys, &di, NULL, &V.dev);
         void_native_worker_affinity_end();
@@ -3652,6 +4219,8 @@ static int vk_init(h5r_device *d)
         format_samples(VK_FORMAT_BC2_UNORM_BLOCK) && format_samples(VK_FORMAT_BC3_UNORM_BLOCK);
     h5r_set_bc_support(V.has_bc);
     d3d_gl_limits.max_texture = V.props.limits.maxImageDimension2D;
+    uint32_t grid_bits = V.props.limits.subPixelPrecisionBits;      /* Vulkan promises 4 */
+    h5r_ui_grid = 1u << (grid_bits < 4 ? 4 : grid_bits > 8 ? 8 : grid_bits);
     /* the swap chain's multisampling: counts every attachment of it can draw (colour, depth, stencil) */
     {
         VkSampleCountFlags ms = V.props.limits.framebufferColorSampleCounts & V.props.limits.framebufferDepthSampleCounts &
@@ -3671,6 +4240,9 @@ static int vk_init(h5r_device *d)
         vkGetPhysicalDeviceFormatProperties(V.phys, depths[i], &fp);
         if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) { V.depth_format = depths[i]; break; }
     }
+    /* Backend startup precedes Direct3D device/Reset, hence probe both sample counts the games can
+     * request here, before any game MSRTSS allocation. */
+    msrtss_initialize(msrtss_reason, force_msrtss);
     for (uint8_t type = 0; type <= 16; ++type) {
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(V.phys, vertex_format(type), &fp);
@@ -3698,17 +4270,22 @@ static int vk_init(h5r_device *d)
     vkCreateQueryPool(V.dev, &qpi, NULL, &V.qpool);
     for (int i = 0; i < FRAMES; ++i) V.qnext[i] = QUERIES_PER_SLOT;
     V.ts_ns = V.props.limits.timestampPeriod;
-    if (V.props.limits.timestampComputeAndGraphics && V.ts_ns > 0) {
+    V.ts_bits = qf[V.queue_family].timestampValidBits;
+    /* TOP/BOTTOM timestamps need this queue's timestamp support, not support
+     * for timestamps at every graphics/compute pipeline stage. */
+    if (V.ts_bits && V.ts_ns > 0) {
         VkQueryPoolCreateInfo tpi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
         tpi.queryType = VK_QUERY_TYPE_TIMESTAMP; tpi.queryCount = 2u * FRAMES;
         V.ts_ok = vkCreateQueryPool(V.dev, &tpi, NULL, &V.tpool) == VK_SUCCESS;
     }
     struct sysinfo memory;
-    int small_memory = !sysinfo(&memory) && (uint64_t)memory.totalram * memory.mem_unit <= (UINT64_C(4) << 30);
-    uint32_t ring_cap = small_memory || h5r_vk_driver_kind() == H5R_VK_DRIVER_TURNIP ? 64u << 20 : 256u << 20;
-    if (!ring_create(&V.uniforms, "uniform", 16u << 20, 1u << 20, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 64u << 10, 64u << 20) ||
-        !ring_create(&V.staging, "staging", 64u << 20, 8u << 20, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, ring_cap) ||
-        !ring_create(&V.stream, "stream", 16u * H5R_STREAM_CHUNK, H5R_STREAM_CHUNK,
+    V.total_ram = !sysinfo(&memory) ? (uint64_t)memory.totalram * memory.mem_unit : 0;
+    uint32_t ring_cap = ring_budget(0);
+    uint32_t uniform_cap = ring_cap < (64u << 20) ? ring_cap : 64u << 20;
+    LOGVK("ring budget %u MiB (memory budget extension %s)", ring_cap >> 20, V.memory_budget ? "on" : "off");
+    if (!ring_create_fallback(&V.uniforms, "uniform", 16u << 20, 1u << 20, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 64u << 10, uniform_cap) ||
+        !ring_create_fallback(&V.staging, "staging", 64u << 20, 8u << 20, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, ring_cap) ||
+        !ring_create_fallback(&V.stream, "stream", 16u * H5R_STREAM_CHUNK, H5R_STREAM_CHUNK,
                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, 0, ring_cap)) {
         LOGVK("ring buffers failed");
         h5r_start_error("Vulkan ring buffers could not be allocated");
@@ -3767,26 +4344,25 @@ static int vk_init(h5r_device *d)
     void_android_window_current(&serial, 1);
     V.window_serial = 0;
     follow_window();
-    /* Mali-G76 reserves varyings for the entire sparse index span; the existing gather compacts it. */
-    if (V.props.vendorID == 0x13B5 && !strncmp(V.props.deviceName, "Mali-G76", 8) &&
-        (!V.props.deviceName[8] || V.props.deviceName[8] == ' ')) h5r_pool_mode = 0;
-    /* Stream the short-lived indices and keep the tracked vertices resident on these system drivers. */
-    V.prefer_pool_indices = gpu735 || (h5r_vk_driver_kind() == H5R_VK_DRIVER_SYSTEM &&
-        ((V.props.vendorID == 0x5143 && (!strcmp(V.props.deviceName, "Adreno (TM) 618") ||
-                                       !strcmp(V.props.deviceName, "Adreno (TM) 650"))) ||
-         (V.props.vendorID == 0x1010 && !strcmp(V.props.deviceName, "PowerVR D-Series DXT-48-1536 MC1")) ||
-         (V.props.vendorID == 0x13B5 && !strcmp(V.props.deviceName, "Mali-G715"))));
+    /* Tracking remains available on every GPU; h5r_pool_install owns its override. */
+    V.prefer_pool_indices = 1;
     char pool_policy[PROP_VALUE_MAX] = "";
     __system_property_get("debug.homm5.vk_pool_indices", pool_policy);
     V.prefer_pool_indices = pool_indices_policy(V.prefer_pool_indices, pool_policy);
+    h5r_geometry_init(&vk_geometry, !strcmp(pool_policy, "1"), !strcmp(pool_policy, "0"));
+    vk_geometry_gathering = h5r_geometry_gather(&vk_geometry);
     LOGVK("resident pool indices: %s (policy %s)", V.prefer_pool_indices ? "on" : "off",
-        pool_policy[0] ? pool_policy : "driver default");
+        pool_policy[0] ? pool_policy : "resident default");
     V.ready = 1;
     LOGVK("%s, Vulkan %u.%u.%u, driver %08X; BC1-3 %s, ETC2 %s, ASTC %s, anisotropy %.0f, depth format %d, UBO align %u, pipeline cache %zu bytes",
         V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion), VK_API_VERSION_MINOR(V.props.apiVersion),
         VK_API_VERSION_PATCH(V.props.apiVersion), V.props.driverVersion, V.has_bc ? "yes" : "no", V.has_etc2 ? "yes" : "no",
         V.has_astc ? "yes" : "no",
         V.max_aniso, (int)V.depth_format, V.ubo_align, psize);
+    char identity[200];
+    snprintf(identity, sizeof identity, "%s, Vulkan %u.%u.%u, driver %08X", V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion),
+        VK_API_VERSION_MINOR(V.props.apiVersion), VK_API_VERSION_PATCH(V.props.apiVersion), V.props.driverVersion);
+    void_session_renderer("vulkan", identity);
     return 1;
 }
 
@@ -3794,7 +4370,8 @@ static void vk_shutdown(h5r_device *d)
 {
     (void)d;
     if (!V.dev) return;
-    vkDeviceWaitIdle(V.dev);
+    VkResult idle = vkDeviceWaitIdle(V.dev);
+    if (idle == VK_SUCCESS || idle == VK_ERROR_DEVICE_LOST) msrtss_probe_retire();
     h5r_lib_forget_modules();
     pipeline_cache_save();
     V.ready = 0;
@@ -3827,10 +4404,71 @@ static void vk_finish(h5r_device *d)
     flush_wait();
 }
 
+/* ========================================================== entry points
+ * Each operation takes the producer lease for its whole length: a driver wait
+ * inside it may release the guest machine to another thread that also draws. */
+static int vks_init(h5r_device *d) { VKS_PRODUCER_SCOPE; return vk_init(d); }
+static void vks_shutdown(h5r_device *d) { VKS_PRODUCER_SCOPE; vk_shutdown(d); }
+static int vks_image_create(h5r_device *d, h5r_image *img) { VKS_PRODUCER_SCOPE; return vk_image_create(d, img); }
+static void vks_image_destroy(h5r_device *d, h5r_image *img) { VKS_PRODUCER_SCOPE; vk_image_destroy(d, img); }
+static void vks_image_upload(h5r_device *d, h5r_image *img, uint32_t face, uint32_t level, uint32_t x, uint32_t y,
+    uint32_t w, uint32_t h, uint32_t depth, const void *data, uint32_t pitch, uint32_t slice)
+{
+    VKS_PRODUCER_SCOPE;
+    vk_image_upload(d, img, face, level, x, y, w, h, depth, data, pitch, slice);
+}
+static void vks_image_mips(h5r_device *d, h5r_image *img) { VKS_PRODUCER_SCOPE; vk_image_mips(d, img); }
+static int vks_image_read(h5r_device *d, h5r_image *img, uint32_t face, uint32_t level, const uint32_t *rect, void *out, uint32_t pitch)
+{
+    VKS_PRODUCER_SCOPE;
+    return vk_image_read(d, img, face, level, rect, out, pitch);
+}
+static void *vks_buffer_create(h5r_device *d, h5r_buffer *hb) { VKS_PRODUCER_SCOPE; return vk_buffer_create(d, hb); }
+static void vks_buffer_write(h5r_device *d, h5r_buffer *hb, uint32_t offset, uint32_t size, const void *data, int mode)
+{
+    VKS_PRODUCER_SCOPE;
+    vk_buffer_write(d, hb, offset, size, data, mode);
+}
+static void vks_buffer_destroy(h5r_device *d, h5r_buffer *hb) { VKS_PRODUCER_SCOPE; vk_buffer_destroy(d, hb); }
+static void vks_clear(h5r_device *d, uint32_t count, const int32_t *rects, uint32_t flags, uint32_t color, float z, uint32_t stencil)
+{
+    VKS_PRODUCER_SCOPE;
+    vk_clear(d, count, rects, flags, color, z, stencil);
+}
+static void vks_draw(h5r_device *d, const h5r_draw *draw) { VKS_PRODUCER_SCOPE; vk_draw_measured(d, draw); }
+static int vks_blit(h5r_device *d, const h5r_target *src, const uint32_t *sr, const h5r_target *dst, const uint32_t *dr, int linear)
+{
+    VKS_PRODUCER_SCOPE;
+    return vk_blit(d, src, sr, dst, dr, linear);
+}
+static void vks_fill(h5r_device *d, const h5r_target *dst, const uint32_t *rect, uint32_t color)
+{
+    VKS_PRODUCER_SCOPE;
+    vk_fill(d, dst, rect, color);
+}
+static int vks_filter(h5r_device *d, h5r_image *src, h5r_image *dst, h5r_image *tmp, int mode, float con)
+{
+    VKS_PRODUCER_SCOPE;
+    return vk_filter(d, src, dst, tmp, mode, con);
+}
+static void vks_present(h5r_device *d) { VKS_PRODUCER_SCOPE; vk_present_measured(d); }
+static void *vks_query_create(h5r_device *d, uint32_t type) { VKS_PRODUCER_SCOPE; return vk_query_create(d, type); }
+static void vks_query_issue(h5r_device *d, h5r_query *hq, uint32_t flags) { VKS_PRODUCER_SCOPE; vk_query_issue(d, hq, flags); }
+static int vks_query_result(h5r_device *d, h5r_query *hq, uint32_t *value) { VKS_PRODUCER_SCOPE; return vk_query_result(d, hq, value); }
+static void vks_query_destroy(h5r_device *d, h5r_query *hq) { VKS_PRODUCER_SCOPE; vk_query_destroy(d, hq); }
+static void vks_backbuffer(h5r_device *d) { VKS_PRODUCER_SCOPE; vk_backbuffer(d); }
+static void vks_mem_report(h5r_device *d, char *out, size_t cap) { VKS_PRODUCER_SCOPE; vk_mem_report(d, out, cap); }
+static int vks_depth_copy(h5r_device *d, const h5r_target *src, const uint32_t *sr, h5r_image *dst, const uint32_t *dr)
+{
+    VKS_PRODUCER_SCOPE;
+    return vk_depth_copy(d, src, sr, dst, dr);
+}
+static void vks_finish(h5r_device *d) { VKS_PRODUCER_SCOPE; vk_finish(d); }
+
 const h5r_backend h5r_vulkan_backend = {
-    "Vulkan", vk_init, vk_shutdown, vk_image_create, vk_image_destroy, vk_image_upload, vk_image_mips, vk_image_read,
-    vk_buffer_create, vk_buffer_write, vk_buffer_destroy, vk_clear, vk_draw, vk_blit, vk_fill, vk_filter, vk_present,
-    vk_query_create, vk_query_issue, vk_query_result, vk_query_destroy, vk_backbuffer, vk_mem_report, vk_depth_copy,
-    vk_finish,
+    "Vulkan", vks_init, vks_shutdown, vks_image_create, vks_image_destroy, vks_image_upload, vks_image_mips, vks_image_read,
+    vks_buffer_create, vks_buffer_write, vks_buffer_destroy, vks_clear, vks_draw, vks_blit, vks_fill, vks_filter, vks_present,
+    vks_query_create, vks_query_issue, vks_query_result, vks_query_destroy, vks_backbuffer, vks_mem_report, vks_depth_copy,
+    vks_finish,
     NULL,                         /* no submit worker: retain guest conversion / direct BC uploads */
 };

@@ -723,6 +723,7 @@ static void summary(int64_t now)
     }
     pthread_mutex_unlock(&device_lock);
 #endif
+    if (void_verbose || count != stat_underruns || stat_xruns || errors)    /* a quiet log while the sound is well */
     audio_log_message("[aaudio] last 10 s: peak %d, rms %.0f, dc %.0f %.0f, underruns %u (%u frames), device xruns %d, errors %u, "
                       "%s %u Hz, burst %d, buffer %d, FIFO low %u high %u, latency %u ms, margin %.1f ms, renders %u, "
                       "max response %.1f ms (wake %.1f, machine %.1f, start %.1f, render %.1f), urgency %s %u pokes",
@@ -734,7 +735,7 @@ static void summary(int64_t now)
                       margin_us / 1000.0, stat_renders, stat_response_us / 1000.0, stat_wake_us / 1000.0,
                       stat_machine_us / 1000.0, stat_lock_us / 1000.0, stat_render_us / 1000.0,
                       atomic_load(&urgency) ? "on" : "off", atomic_exchange(&pokes, 0));
-    if (stat_holder_wait_ns >= 10000000u) {
+    if (stat_holder_wait_ns >= (void_verbose ? 10000000u : 50000000u)) {
         char path[64], name[32] = "?";
         snprintf(path, sizeof path, "/proc/self/task/%d/comm", stat_holder_tid);
         FILE *comm = stat_holder_tid > 0 ? fopen(path, "r") : NULL;
@@ -754,7 +755,7 @@ static void summary(int64_t now)
             if (!p50 && seen * 2u >= age_count) p50 = b + 1u;
             if (!p95 && seen * 20u >= age_count * 19u) { p95 = b + 1u; break; }
         }
-        audio_log_message("[latency] last 10 s: presented age mean %.1f p50 <%u p95 <%u max %.1f ms over %u callbacks",
+        if (void_verbose) audio_log_message("[latency] last 10 s: presented age mean %.1f p50 <%u p95 <%u max %.1f ms over %u callbacks",
                           age_sum_ms / age_count, p50, p95, age_max_us / 1000.0, age_count);
     }
     memset(age_hist, 0, sizeof age_hist);

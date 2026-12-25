@@ -111,9 +111,11 @@ static int h5q_active, error, deleted, deferred;
 #define GL_TEXTURE_SWIZZLE_A 10
 #define GL_TEXTURE_MAX_LEVEL 11
 #define GL_NO_ERROR 0
+#define GL_CONTEXT_LOST 0x507
 #define AUDIT_GL(k,l,a,call) (call)
 #define LOGGL(...) ((void)0)
 static void own_thread(void) {}
+static void h5r_renderer_failed(int lost,const char *reason) {(void)lost;(void)reason;assert(!"unexpected renderer failure");abort();}
 static h5q_validation *h5q_validation_new(void) {return calloc(1,sizeof(h5q_validation));}
 static void h5q_validation_release(h5q_validation *p) {free(p);}
 static void h5q_validate(h5q_validation *p,int f,const char *label) {(void)p;(void)f;(void)label;++deferred;}

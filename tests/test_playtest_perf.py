@@ -122,9 +122,14 @@ int main(void) {
 #include <time.h>
 #include <stdio.h>
 #include <stdarg.h>
-typedef struct { unsigned frame;
+typedef struct { unsigned width, height; } h5r_surface;
+typedef struct { unsigned frame; h5r_surface *backbuffer;
 #include "counters.h"
 } h5r_device;
+#include "../../../android/host/session_log.h"
+static int void_verbose = 1;
+void void_session_frame(const void_session_frame_t *in) { (void)in; }
+void void_trail_frame(void) {}
 static uint64_t fake_now = 1000000000;
 static unsigned devices, records;
 static char last[2048];
@@ -162,7 +167,7 @@ int main(void) {
     def test_measured_override_expires_on_vote_display_and_resume(self):
         java = (ROOT / "android/app/src/org/homm5/port/PerfMonitor.java").read_text(encoding="utf-8")
         methods = "\n".join(function(java, signature) for signature in (
-            "private void resetVsync(", "void requested(", "private void send(", "private void vsyncStats(",
+            "private void resetVsync(", "void requested(", "private void send(", "private boolean vsyncStats(",
             "public void onDisplayChanged(", "void resume("))
         probe = r'''
 import java.util.Arrays;
@@ -183,7 +188,10 @@ class RefreshWindow implements DisplayListener {
         static Choreographer getInstance() { return new Choreographer(); }
         void postFrameCallback(RefreshWindow m) {}
     }
-    boolean diag, displayLineDone, mismatch, choreographing;
+    boolean diag, displayLineDone, mismatch, choreographing, resting, sampling;
+    static class Handler { void post(Runnable r) {} void removeCallbacks(Runnable r) {} }     /* resting: test_vsync_watch.py */
+    Handler handler = new Handler();
+    Runnable watch;
     int displayId, requestedMode, agreements, disagreements, intervalCount;
     long statsStart, lastVsync;
     float requestedVote, displayHz, sentHz, nativeHz;

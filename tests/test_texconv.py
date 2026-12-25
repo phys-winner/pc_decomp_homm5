@@ -37,10 +37,10 @@ def msvc_env():
     return compiler, env
 
 
-def build_probe():
+def build_probe(out=OUT):
     """texconv_probe.exe from the Android sources; objects are reused while current."""
     compiler, env = msvc_env()
-    objects = OUT / "obj"
+    objects = out / "obj"
     objects.mkdir(parents=True, exist_ok=True)
     astc = ["/DASTCENC_SSE=41", "/DASTCENC_POPCNT=1", "/DASTCENC_AVX=0", "/DASTCENC_NEON=0", "/DASTCENC_SVE=0", "/DASTCENC_F16C=0"]
     units = [(p, ["/std:c++17", "/EHsc", *astc]) for p in sorted((ROOT / "reference/astcenc").glob("*.cpp"))]
@@ -60,7 +60,7 @@ def build_probe():
                                      str(source), "/Fo" + str(obj)], env=env, text=True, capture_output=True)
             assert result.returncode == 0, result.stdout + result.stderr
         built.append(str(obj))
-    exe = OUT / "texconv_probe.exe"
+    exe = out / "texconv_probe.exe"
     result = subprocess.run([str(compiler), "/nologo", "/MT", *built, "/Fe" + str(exe)], env=env, text=True, capture_output=True,
                             cwd=objects)
     assert result.returncode == 0, result.stdout + result.stderr

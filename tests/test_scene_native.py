@@ -57,6 +57,7 @@ def adapt(source, edition):
 
 
 HARNESS = r'''
+#define SCENE_WORTH 2u
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -243,6 +244,8 @@ static int compare_case(uint32_t seed,unsigned count,int policy,int yp) {
     return 0;
 }
 int main(int argc,char **argv) {
+    /* The oracle keeps ended commands; without this marker they leave the list: test_scene_retire.py. */
+    FILE *keep=fopen("scene-retire-original","wb");assert(keep);fputs("1",keep);fclose(keep);
     for(unsigned i=0;i<160;i++) {
         ++case_number;
         if(compare_case(i*0x9E3779B9u+1u,i%33u,(int)(i%32u),(int)(i%4u)))return 1;
@@ -251,16 +254,18 @@ int main(int argc,char **argv) {
     for(unsigned n=0;n<5;n++)for(unsigned y=0;y<4;y++) {
         ++case_number;if(compare_case(0xFFFFF000u+n,n,15,(int)y))return 1;
     }
-    remove("native-scene");
-    int native_mode=argc>1&&!strcmp(argv[1],"native");
-    if(argc>1){FILE *f=fopen("native-scene","wb");assert(f);fputs(native_mode?"1\n":argv[1],f);fclose(f);}
+    /* The walk above learnt an order and now fetches ahead of it (SCENE_WORTH 2 in this harness). */
+    assert(scene_hint_owner==ROOT_VA&&scene_hint[0].node);
+    remove("scene-original");
+    int native_mode=!(argc>1&&!strcmp(argv[1],"original"));
+    if(argc>1){FILE *f=fopen("scene-original","wb");assert(f);fputs(native_mode?argv[1]:"1\n",f);fclose(f);}
     setup(7,0);oracle_calls=0;logs=0;void_scene_native_dispatch();
     assert(oracle_calls==(native_mode?0:1)&&logs==1);
-    FILE *f=fopen("native-scene","wb");assert(f);fputs(native_mode?"0":"1",f);fclose(f);
+    FILE *f=fopen("scene-original","wb");assert(f);fputs(native_mode?"1":"0",f);fclose(f);
     setup(7,0);void_scene_native_dispatch();assert(oracle_calls==(native_mode?0:2)&&logs==1);
     setup(19,24);callback_policy=16;yield_policy=0;nested_commands=void_scene_native_dispatch;
     void_scene_native_dispatch();assert(native_mode?oracle_calls==0:oracle_calls>2);assert(logs==1);
-    remove("native-scene");
+    remove("scene-original");remove("scene-retire-original");
     printf("PASS %d differential cases: full guest memory/GPR/flags/x87/MMX/XMM/TRACE/callback/yield state; cached router mode%s\n",case_number,native_mode?"1":"0");
     return 0;
 }
@@ -307,7 +312,7 @@ class SceneNativeTest(unittest.TestCase):
             self.assertIn('DIFFERENTIAL FAIL', tested.stderr)
             return
         self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
-        enabled = command([out / 'probe.exe', 'native'], out, env, check=False)
+        enabled = command([out / 'probe.exe', 'original'], out, env, check=False)
         self.assertEqual(enabled.returncode, 0, enabled.stdout + enabled.stderr)
         for invalid in ('0', '01', '1\nextra', '2', '1\r\n'):
             rejected = command([out / 'probe.exe', invalid], out, env, check=False)

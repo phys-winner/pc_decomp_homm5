@@ -69,30 +69,144 @@ public final class LauncherHooks implements PortHooks {
     static final String[] OLD_FILES = {"game-started", "game-started-vanilla", "game-started-hof", "renderer.properties",
         "renderer.properties.tmp", "renderer-probe.txt", "renderer-probe.part", "renderer-probe.stage"};
 
-    private static final java.util.regex.Pattern MIDGARD =
-        java.util.regex.Pattern.compile("\\bMali[- ]T[678][0-9]{2}\\b", java.util.regex.Pattern.CASE_INSENSITIVE);
-
     /** Called before the base reads its per-edition renderer choice, including after the probe. */
     @Override public String renderer(Context context) {
         if (context instanceof org.homm5.port.launcher.LauncherActivity && storage(context)) {
             File base = new File(android.os.Environment.getExternalStorageDirectory(), "HeroesV");
-            for (String id : Games.IDS)
+            for (String id : Games.IDS) {
+                // Do not automatically retry a driver that already lost this edition's
+                // device. The normal renderer row remains available for a manual retry.
+                if (automaticVulkanRetryBlocked(context, id)) continue;
                 org.homm5.port.launcher.GlesBlackConsumer.consume(context, id,
                     new File(new File(base, Games.userdata(id)), "gles-black"), this);
+            }
         }
         return null; // The shared launcher owns the choices, not the game's port_settings*.
     }
 
     @Override public String rendererProblem(Context context, String mode, String gpu, String driver) {
         if (!"vulkan".equals(mode)) return null;
+        // Capability/probe failures remain the shared launcher's decision. A real device
+        // loss changes only that edition's saved choice once; Vulkan stays selectable.
+        boolean recovered = false;
+        for (String id : Games.IDS)
+            recovered |= recoverSystemVulkan(new File(context.getFilesDir(), "launcher"), id,
+                recoveryBuild(context), recoverySystem(context), gpu, driver);
+        if (!recovered) return null;
         boolean ru = context.getResources().getConfiguration().getLocales().get(0).getLanguage().equals("ru");
-        if (gpu != null && MIDGARD.matcher(gpu).find())
-            return ru ? "Системный Vulkan отключён для Mali Midgard."
-                      : "System Vulkan is disabled on Mali Midgard.";
-        if (new File(context.getFilesDir(), "launcher/homm5-legacy-system-vulkan-lost").isFile())
-            return ru ? "Системный Vulkan отключён после сбоя драйвера."
-                      : "System Vulkan is disabled after a driver failure.";
-        return null;
+        android.widget.Toast.makeText(context, ru
+            ? "После сбоя Vulkan выбрана OpenGL ES только для затронутой редакции. Для повторной попытки снова выберите Vulkan."
+            : "After a Vulkan failure, OpenGL ES was selected for the affected edition. Choose Vulkan again to retry.",
+            android.widget.Toast.LENGTH_LONG).show();
+        return null; // Never disable another edition through this edition-less hook.
+    }
+
+    static String recoveryBuild(Context context) {
+        try {
+            android.content.pm.PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            return (android.os.Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode) + ":" + info.lastUpdateTime;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) { return ""; }
+    }
+
+    static String recoverySystem(Context context) {
+        String identity = android.os.Build.FINGERPRINT;
+        String name = "";
+        try {
+            Class<?> properties = Class.forName("android.os.SystemProperties");
+            name = (String)properties.getMethod("get", String.class).invoke(null, "ro.gfx.driver.0");
+            if (!name.isEmpty()) {
+                android.content.pm.PackageInfo info = context.getPackageManager().getPackageInfo(name, 0);
+                identity += "|" + name + ":" + (android.os.Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode)
+                    + ":" + info.lastUpdateTime;
+            }
+        } catch (Exception e) { identity += "|" + name; }
+        return identity;
+    }
+
+    /** Called in the edition's process before Vulkan initialization; native code adds
+     *  the actual device name, numeric driver version and probe-compatible description. */
+    static void vulkanRecoveryEnvironment(Context context) {
+        try {
+            android.system.Os.setenv("HOMM5_VK_BUILD", recoveryBuild(context), true);
+            android.system.Os.setenv("HOMM5_VK_SYSTEM", recoverySystem(context), true);
+        } catch (android.system.ErrnoException e) { android.util.Log.w("HeroesV", "Vulkan recovery scope", e); }
+    }
+
+    static Map<String, String> recoveryRecord(File file) throws java.io.IOException {
+        Map<String, String> values = new LinkedHashMap<>();
+        if (!file.isFile() || file.length() > 65536) return values;
+        try (java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(
+                new java.io.FileInputStream(file), java.nio.charset.StandardCharsets.UTF_8))) {
+            for (String line; (line = in.readLine()) != null;) {
+                int at = line.indexOf('=');
+                if (at > 0) values.put(line.substring(0, at), line.substring(at + 1).trim());
+            }
+        }
+        return values;
+    }
+
+    static boolean recoveryMatches(Map<String, String> record, String edition, String build, String system,
+            String device, String driver) {
+        return !build.isEmpty() && device != null && !device.isEmpty()
+            && edition.equals(record.get("edition")) && build.equals(record.get("build"))
+            && system.equals(record.get("system")) && device.trim().equals(record.get("device"))
+            && (driver == null ? "" : driver.trim()).equals(record.get("driver"))
+            && record.getOrDefault("driver_version", "").matches("[0-9]+")
+            && !record.getOrDefault("event", "").isEmpty();
+    }
+
+    static boolean recoverSystemVulkan(File dir, String edition, String build, String system,
+            String device, String driver) {
+        File marker = new File(dir, "homm5-system-vulkan-lost-" + edition);
+        if (!marker.isFile()) return false;
+        try {
+            Map<String, String> record = recoveryRecord(marker);
+            if (!recoveryMatches(record, edition, build, system, device, driver)) return false;
+            String handled = "homm5.vulkanHandled." + edition, event = record.get("event");
+            if (event.equals(org.homm5.port.launcher.VulkanRecoveryState.read(dir).getProperty(handled))) return false;
+            final boolean[] changed = {false};
+            boolean committed = org.homm5.port.launcher.VulkanRecoveryState.update(dir, choices -> {
+                if (event.equals(choices.getProperty(handled))) return;
+                changed[0] = "vulkan".equals(choices.getProperty("renderer." + edition));
+                if (changed[0]) choices.setProperty("renderer." + edition, "gles");
+                choices.setProperty(handled, event);
+                choices.setProperty("homm5.vulkanFailureScope." + edition, build + "\n" + system + "\n"
+                    + record.get("device") + "\n" + record.get("driver") + "\n" + record.get("driver_version"));
+            });
+            // Keep acknowledged metadata: deleting it here could remove a newer native
+            // failure event that replaced the file while the choices transaction ran.
+            return committed && changed[0];
+        } catch (java.io.IOException | IllegalArgumentException e) {
+            android.util.Log.w("HeroesV", "Vulkan failure recovery", e);
+            return false;
+        }
+    }
+
+    static boolean automaticVulkanRetryBlocked(Context context, String edition) {
+        File file = new File(context.getFilesDir(), "launcher/choices.properties");
+        if (!file.isFile()) return false;
+        try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+            java.util.Properties choices = new java.util.Properties();
+            choices.load(in);
+            String scope = choices.getProperty("homm5.vulkanFailureScope." + edition, "");
+            if (scope.isEmpty()) return false;
+            String build = recoveryBuild(context);
+            File probe = new File(context.getFilesDir(), "launcher/probe.txt");
+            if (!probe.isFile()) return false;
+            try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(
+                    new java.io.FileInputStream(probe), java.nio.charset.StandardCharsets.UTF_8))) {
+                String key = reader.readLine();
+                if (key == null || !key.startsWith(android.os.Build.FINGERPRINT + "|" + build + "|")) return false;
+            }
+            return automaticVulkanRetryBlocked(scope, build, recoverySystem(context), recoveryRecord(probe));
+        } catch (java.io.IOException | IllegalArgumentException e) { return false; }
+    }
+
+    static boolean automaticVulkanRetryBlocked(String scope, String build, String system, Map<String, String> probe) {
+        String status = probe.get("stock.status");
+        String device = probe.get("stock.device"), driver = probe.getOrDefault("stock.driver", "");
+        if ((!"ok".equals(status) && !"missing".equals(status)) || device == null || device.isEmpty()) return false;
+        return scope.startsWith(build + "\n" + system + "\n" + device + "\n" + driver + "\n");
     }
 
     /** Mesa Turnip, PanVK and adrenotools travel packed (VulkanDrivers): the launcher counts them as carried. */
@@ -115,7 +229,14 @@ public final class LauncherHooks implements PortHooks {
         return new File(new File(base, Games.userdata(distribution)), "homm5.log").getPath();
     }
 
+    /** "Send report" below the edition cards. */
+    @Override public void addLauncherActions(Activity activity, android.widget.LinearLayout parent) {
+        org.homm5.port.launcher.ReportButton.add(activity, parent);
+    }
+
     @Override public void migrate(Context context) {
+        // Old unscoped metadata must never disable another edition/build/driver.
+        new File(context.getFilesDir(), "launcher/homm5-legacy-system-vulkan-lost").delete();
         keepCurrentTask(context);
         GameShortcuts.install(context);
         SharedPreferences old = context.getSharedPreferences(OLD_PREFERENCES, Context.MODE_PRIVATE);

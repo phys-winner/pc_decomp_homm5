@@ -43,6 +43,10 @@ static uint32_t g_eax,g_ecx,g_edx,g_ebx,g_esp,g_ebp,g_esi,g_edi;
 #define RECOMP_XMM_IN() ((void)0)
 #define RECOMP_BACKEDGE_OUT() ((void)0)
 #define RECOMP_BACKEDGE_IN() ((void)0)
+#define RECOMP_X87_OUT() ((void)0)
+#define RECOMP_X87_IN() ((void)0)
+#define RECOMP_X87_RESOLVE_OUT() ((void)0)
+#define RECOMP_X87_RESOLVE_IN() ((void)0)
 #define RECOMP_FLAGS_OUT() ((void)0)
 #define RECOMP_RETADDR 0
 #define PUSH32(s,v) ((s)-=4)

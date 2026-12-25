@@ -106,7 +106,8 @@ class CoverageTests(unittest.TestCase):
                 records = routes.algorithm_entries(edition)
                 # Resource matrix/wait and both bulk terrain serializers add
                 # four selected bodies; structured terrain adds one in ToE/HoF.
-                self.assertEqual(len(records), {"toe": 295, "vanilla": 38, "hof": 40}[edition])
+                hot2 = sum(group in routes.LATE_ROUTES for group in ("vertex_stream", "index_expand", "shade_move", "cull", "depth_triangles", "depth_order", "mesh_pick"))
+                self.assertEqual(len(records), {"toe": 295, "vanilla": 38, "hof": 40}[edition] + hot2)
                 self.assertEqual(len({r["address"] for r in records}), len(records) - (edition == "toe"))
                 source = self.generated / "game" / (edition + "_catalog.c")
                 source.write_text("".join(lifted(address) for address in dict.fromkeys(r["address"] for r in records)))

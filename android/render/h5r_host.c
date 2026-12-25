@@ -227,6 +227,12 @@ JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeVulkanDriver(JNIEn
     if (f) (*env)->ReleaseStringUTFChars(env, directory, f);
 }
 
+const char *h5r_programs_kept(uint64_t *driver, uint64_t *amount)
+{
+    const int backend = h5r_active_backend();
+    return backend == H5R_BACKEND_VULKAN ? h5r_vk_programs_kept(driver, amount) : backend == H5R_BACKEND_GLES ? h5r_gl_programs_kept(driver, amount) : NULL;
+}
+
 JNIEXPORT jint JNICALL Java_org_homm5_port_GameActivity_nativeRendererActive(JNIEnv *env, jclass type)
 {
     (void)env; (void)type;

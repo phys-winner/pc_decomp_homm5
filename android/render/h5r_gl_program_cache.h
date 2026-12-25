@@ -193,6 +193,7 @@ static void h5pc_store(h5pc_hash key, GLuint program)
 
 static void h5pc_report(void)
 {
+    if (!void_verbose && !h5pc.failures) return;
     LOGGL("program cache: hits=%llu misses=%llu stores=%llu failures=%llu",
         (unsigned long long)h5pc.hits, (unsigned long long)h5pc.misses,
         (unsigned long long)h5pc.stores, (unsigned long long)h5pc.failures);

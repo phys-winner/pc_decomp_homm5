@@ -22,8 +22,8 @@ enum { H5R_FOG_OFF = 0, H5R_FOG_LINEAR, H5R_FOG_EXP, H5R_FOG_EXP2 };
 enum { H5R_FOGC_NONE = 0, H5R_FOGC_SPECULAR, H5R_FOGC_DEPTH, H5R_FOGC_RANGE, H5R_FOGC_ORTHO, H5R_FOGC_TRANSFORMED };
 /* The interface's texture filter (the Direct3D 9 layer's vpUiFilter + 1, d3d9_filter.h): 0 the sampler's
  * own (port_ui_filter 1, bilinear), 1 nearest texel, 2 bicubic, 3 FSR1 EASU, 4 the battle transition's
- * zoom blur of a layer (port_ui_blur, port_ui_rect of the port block). */
-enum { H5R_UI_OFF = 0, H5R_UI_NEAREST, H5R_UI_CUBIC, H5R_UI_EASU, H5R_UI_ZOOM };
+ * zoom blur of a layer (port_ui_blur, port_ui_rect of the port block), 5 SGSR 1 (saved value 4). */
+enum { H5R_UI_OFF = 0, H5R_UI_NEAREST, H5R_UI_CUBIC, H5R_UI_EASU, H5R_UI_ZOOM, H5R_UI_SGSR };
 /* ONE / INVSRCALPHA UI sprites already store premultiplied colour. */
 enum { H5R_UI_PREMULTIPLIED = 8 };
 

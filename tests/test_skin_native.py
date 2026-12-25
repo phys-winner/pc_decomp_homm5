@@ -245,11 +245,22 @@ recomp_func_t void_resolve(uint32_t address){(void)address;abort();}
 #include "names.h"
 #include "oracle.h"
 void SKIN_CANONICAL(void){++oracle_calls;skin_oracle();}
+/* The stream assembly (00CF9BE0) through its own selector. */
+void void_vertex_stream_dispatch(void){submit();}
 /* Keep each opaque transform callback unchanged while proving that the host
  * loop reaches the independently selected math boundary for every weight. */
 void void_skin_math_one_dispatch(void){++math_selector_calls;one_weight();}
 void void_skin_math_two_dispatch(void){++math_selector_calls;two_weights();}
 void void_skin_math_three_dispatch(void){++math_selector_calls;three_weights();}
+#include "skin_math_native.h"
+/* Opaque callback oracle: explicitly exercise the literal-call fallback. The
+ * integrated mesh oracle separately links all three real packed leaves. */
+int void_skin_math_mesh(unsigned bones,skin_math_regs *regs,uint64_t mm[8]) {
+    (void)bones;(void)regs;(void)mm;return 0;
+}
+int void_skin_math_batch(skin_mesh_regs *regs,uint32_t scratch) {
+    (void)regs;(void)scratch;return 0;
+}
 #include "actual.h"
 
 static void setup(unsigned seed,int32_t count,int empty) {
@@ -322,12 +333,12 @@ int main(int argc,char **argv) {
         policy=(i*37)&127;yp=i%3;case_number++;
         if(compare(i*0x9E3779B9u+1,counts[n],i%7==0))return 1;
     }
-    int native_mode=argc>1&&!strcmp(argv[1],"native");remove("native-skin");
-    if(argc>1){FILE *f=fopen("native-skin","wb");assert(f);fputs(native_mode?"1\n":argv[1],f);fclose(f);}
+    int native_mode=argc<=1||strcmp(argv[1],"original");remove("native-skin-original");
+    if(argc>1){FILE *f=fopen("native-skin-original","wb");assert(f);fputs(!native_mode?"1\n":!strcmp(argv[1],"native")?"0":argv[1],f);fclose(f);}
     policy=yp=0;setup(7,0,1);oracle_calls=logs=0;void_skin_native_dispatch();
     assert(oracle_calls==(native_mode?0:1)&&logs==1);discard_events();
-    FILE *f=fopen("native-skin","wb");assert(f);fputs(native_mode?"0":"1",f);fclose(f);
-    setup(7,0,1);void_skin_native_dispatch();assert(oracle_calls==(native_mode?0:2)&&logs==1);discard_events();remove("native-skin");
+    FILE *f=fopen("native-skin-original","wb");assert(f);fputs(native_mode?"1":"0",f);fclose(f);
+    setup(7,0,1);void_skin_native_dispatch();assert(oracle_calls==(native_mode?0:2)&&logs==1);discard_events();remove("native-skin-original");
     printf("PASS %d skin cases full memory/GPR/FP/MMX/callback/yield/TRACE;cached mode%d\n",case_number,native_mode);
     return 0;
 }
@@ -377,6 +388,7 @@ class SkinNativeTest(unittest.TestCase):
         out=HERE/('probe-'+label);out.mkdir(exist_ok=True)
         files={'probe.c':probe,'actual.h':source,'oracle.h':oracle,'names.h':names,
             'native_mode.h':(ROOT/'android/host/native_mode.h').read_text(encoding='utf-8'),
+            'skin_math_native.h':(ROOT/'android/host/skin_math_native.h').read_text(encoding='utf-8'),
             'host.h':'#include "recomp_types.h"\n','recomp_types.h':pc_header((ROOT/'android/runtime/recomp_types.h').read_text())}
         for name,text in files.items():(out/name).write_text(text,encoding='utf-8')
         env,linker=environment('x64')
@@ -391,7 +403,7 @@ class SkinNativeTest(unittest.TestCase):
         self.assertEqual(tested.returncode,0,tested.stdout+tested.stderr)
         enabled=command([out/'probe.exe','native'],out,env,check=False)
         self.assertEqual(enabled.returncode,0,enabled.stdout+enabled.stderr)
-        for invalid in ('0','01','1\r\n','1\nextra','2'):
+        for invalid in ('0','01','1\r\n','1\nextra','2','original'):
             rejected=command([out/'probe.exe',invalid],out,env,check=False)
             self.assertEqual(rejected.returncode,0,rejected.stdout+rejected.stderr)
         print(label+': '+tested.stdout.strip()+'; '+enabled.stdout.strip())
@@ -411,6 +423,6 @@ class SkinNativeTest(unittest.TestCase):
     def test_reject_recomputed_yield_comparison(self):
         self.check_edition('toe',mutant=lambda s:s.replace('} while(more);','} while((int32_t)esi<(int32_t)MEM32(esp+0x34));'))
     def test_reject_bypassed_math_selector(self):
-        self.check_edition('toe',mutant=lambda s:s.replace('RECOMP_CALL_P(void_skin_math_one_dispatch,','RECOMP_CALL_P(sub_00C68210,'))
+        self.check_edition('toe',mutant=lambda s:s.replace('SKIN_MATH_CALL(1,void_skin_math_one_dispatch,','SKIN_MATH_CALL(1,sub_00C68210,'))
 
 if __name__=='__main__':unittest.main()

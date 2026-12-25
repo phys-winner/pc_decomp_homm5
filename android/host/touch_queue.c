@@ -1,7 +1,12 @@
 /* UI threads only record intent; engine callbacks run on the window's guest thread. */
 #include "host.h"
 #include "touch.h"
+#include "session_log.h"
 #include <math.h>
+#include <stdatomic.h>
+
+extern _Atomic int void_input_live_pending;
+void void_input_live_frame(void);
 
 #define TOUCH_QUEUE_CAPACITY 256
 static pthread_mutex_t touch_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -9,6 +14,7 @@ static void_touch_event touch_queue[TOUCH_QUEUE_CAPACITY];
 static uint64_t touch_sequence[TOUCH_QUEUE_CAPACITY], touch_next;
 static unsigned touch_head, touch_count;
 static int touch_dropping, touch_pumping;
+_Atomic unsigned void_touch_events;     /* events queued so far (undo_snapshot_loading.c) */
 static _Thread_local unsigned loading_present_depth;
 static int pointer_mode_requested;
 
@@ -45,6 +51,7 @@ static void touch_abort_locked(int preserve_commands)
 
 void void_touch_enqueue(const void_touch_event *event)
 {
+    atomic_fetch_add_explicit(&void_touch_events, 1, memory_order_relaxed);
     pthread_mutex_lock(&touch_lock);
     if (!event || event->kind < TOUCH_BEGIN || event->kind > TOUCH_KIND_LAST ||
         !isfinite(event->x) || !isfinite(event->y) || !isfinite(event->dx) ||
@@ -141,6 +148,7 @@ void void_touch_loading_present(int entering)
 {
     if (entering) ++loading_present_depth;
     else --loading_present_depth;
+    void_session_loading(entering);
 }
 
 int void_touch_present_hold(void)
@@ -165,6 +173,13 @@ void void_touch_render_frame_pump(void)
     void_regs saved;
     void_regs_save(&saved);
     touch_pumping = 1;
+    /* Only the BeginScene seam calls this pump; the message pump must not execute
+     * developer settings while scene drawing or a loading Present is nested. */
+    if (atomic_load_explicit(&void_input_live_pending, memory_order_acquire) && !loading_present_depth) {
+        g_fp_top = 0;
+        void_input_live_frame();
+        void_regs_load(&saved);
+    }
     g_fp_top = 0;
     void_port_settings_pump();
     void_regs_load(&saved);
@@ -176,6 +191,9 @@ void void_touch_render_frame_pump(void)
     void_regs_load(&saved);
     g_fp_top = 0;
     if (!loading_present_depth) void_touch_scale_pump();
+    void_regs_load(&saved);
+    g_fp_top = 0;
+    void_session_scene_poll();
     void_regs_load(&saved);
     touch_pumping = 0;
 }

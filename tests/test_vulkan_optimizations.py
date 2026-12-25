@@ -8,7 +8,7 @@ from test_static_tls import ROOT, compile_probe
 class VulkanOptimizationTests(unittest.TestCase):
     def test_device_defaults_and_explicit_restart_kill_switches(self):
         vk = (ROOT / 'android/render/h5r_vulkan.c').read_text(encoding='utf-8')
-        live = function(vk, 'static int adreno_735(')+'\n'+function(vk, 'static int restart_option(')
+        live = function(vk, 'static int restart_option(')
         harness = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -19,16 +19,11 @@ static const char *property = "";
 static int __system_property_get(const char *name, char *out) { strcpy(out, property); return (int)strlen(out); }
 #include "live.h"
 int main(void) {
-    assert(adreno_735(0x5143, "Adreno (TM) 735"));
-    assert(adreno_735(0x5143, "Turnip Adreno (TM) 735"));
-    assert(!adreno_735(0x5143, "Adreno (TM) 650"));
-    assert(!adreno_735(0x5143, "Adreno (TM) 830"));
-    assert(!adreno_735(0x13b5, "Adreno (TM) 735"));
     assert(restart_option("test", 0) == 0 && restart_option("test", 1) == 1);
     property = "0"; assert(restart_option("test", 1) == 0);
     property = "1"; assert(restart_option("test", 0) == 1);
     property = "unexpected"; assert(restart_option("test", 1) == 1);
-    puts("PASS system/Turnip 735 identity, other-GPU preservation, explicit restart overrides"); return 0;
+    puts("PASS common defaults and explicit restart overrides"); return 0;
 }
 '''
         compile_probe('vulkan_restart_defaults', harness, {'live.h': live}, extra_flags=('/wd4100',))
@@ -57,6 +52,9 @@ int main(void) {
         vk = (ROOT / 'android/render/h5r_vulkan.c').read_text(encoding='utf-8')
         live = '\n'.join(function(vk, x) for x in (
             'static uint32_t ubo_put(', 'static uint32_t ubo_cached(', 'static void draw_bind_set('))
+        kept = re.search(r'enum \{ UBO_KEEP = [^}]*\};\nstatic struct \{[^}]*\} uniform_last\[4\];', vk)
+        self.assertIsNotNone(kept, 'uniform_last keeps a bounded CPU copy of each lane')
+        live = kept[0] + '\n' + live
         harness = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -64,10 +62,9 @@ int main(void) {
 #include <string.h>
 typedef unsigned VkCommandBuffer, VkDescriptorSet;
 #define VK_PIPELINE_BIND_POINT_GRAPHICS 0
-static struct { uint32_t serial, size, offset; } uniform_last[4];
 static uint32_t bound_offsets[4];
 static int vk_uniform_reuse = 1;
-static uint8_t bytes[8192];
+static uint8_t bytes[65536];
 static struct { uint32_t serial, ubo_align, cur_set, layout;
     struct { struct { uint8_t *map; } mem; uint32_t used; } uniforms; } V;
 static unsigned allocations, binds, wrap;
@@ -100,7 +97,20 @@ int main(void) {
     n = allocations; vk_uniform_reuse = 0;
     ubo_cached(b, sizeof b, 1); ubo_cached(b, sizeof b, 1);
     assert(allocations == n + 2);
-    vk_uniform_reuse = 1; uint32_t offs[4] = {0,256,512,768};
+    /* Reuse compares with the lane's CPU copy, never with the mapped (uncached) ring. */
+    vk_uniform_reuse = 1; ++V.serial; a[0] = 21;
+    uint32_t w = ubo_cached(a, sizeof a, 0);
+    memset(bytes + w, 0xEE, sizeof a); n = allocations;
+    assert(ubo_cached(a, sizeof a, 0) == w && allocations == n);
+    memcpy(bytes + w, a, sizeof a); a[1] = 22;
+    assert(ubo_cached(a, sizeof a, 0) != w && allocations == n + 1);
+    /* A block larger than the copy is written every time and drops the lane's last block. */
+    static uint32_t big[UBO_KEEP / 4 + 4];
+    n = allocations; uint32_t g = ubo_cached(big, sizeof big, 2);
+    assert(ubo_cached(big, sizeof big, 2) != g && allocations == n + 2);
+    n = allocations; ubo_cached(a, sizeof a, 2); ubo_cached(a, sizeof a, 2); assert(allocations == n + 1);
+    ubo_cached(big, sizeof big, 2); n = allocations; ubo_cached(a, sizeof a, 2); assert(allocations == n + 1);
+    uint32_t offs[4] = {0,256,512,768};
     draw_bind_set(1, 3, offs); draw_bind_set(1, 3, offs); assert(binds == 1);
     offs[3] += 256; draw_bind_set(1, 3, offs); assert(binds == 2);
     draw_bind_set(1, 4, offs); assert(binds == 3);
@@ -179,7 +189,7 @@ int main(void) {
 
     def test_turnip_only_6xx_requires_sysmem(self):
         loader = (ROOT / 'android/render/h5r_vk_loader.c').read_text(encoding='utf-8')
-        live = function(loader, 'static int turnip_needs_sysmem(')
+        live = function(loader, 'static int turnip_needs_sysmem(') + '\n' + function(loader, 'static int turnip_sysmem_policy(')
         harness = r'''
 #include <assert.h>
 #include <stdio.h>
@@ -193,10 +203,26 @@ int main(void) {
     assert(!turnip_needs_sysmem("Adreno (TM) 830"));
     assert(!turnip_needs_sysmem("Mali-G715"));
     assert(!turnip_needs_sysmem(""));
+    assert(!turnip_needs_sysmem("Adreno version 650"));
+    assert(!turnip_needs_sysmem("NotAdreno650"));
+    assert(!turnip_needs_sysmem("Adreno6500"));
+    assert(turnip_needs_sysmem("Adreno650v2"));
+    assert(turnip_needs_sysmem("Adreno618v1\n"));
+    assert(turnip_needs_sysmem("Adreno642Lv1"));
+    assert(!turnip_needs_sysmem("Adreno750v1"));
+    assert(!turnip_needs_sysmem("Adreno 99999999999999999999999"));
+    assert(turnip_needs_sysmem("Adreno (TM) 650 v2\n"));
+    assert(!turnip_sysmem_policy("Adreno650", "0"));
+    assert(turnip_sysmem_policy("Adreno735", "1"));
+    assert(turnip_sysmem_policy("Adreno650", ""));
+    assert(turnip_sysmem_policy("Adreno650", "unknown"));
+    assert(!turnip_sysmem_policy("", ""));
     puts("PASS Turnip sysmem confined to Adreno 6xx"); return 0;
 }
 '''
         compile_probe('vulkan_turnip_generation', harness, {'live.h': live})
+        self.assertIn('if (sysmem) setenv("TU_DEBUG", "sysmem", 0);', loader)
+        self.assertIn('existing TU_DEBUG wins', loader)
 
     def test_early_scene_keeps_acquire_on_present_and_retires_failed_acquire(self):
         vk = (ROOT / 'android/render/h5r_vulkan.c').read_text(encoding='utf-8')

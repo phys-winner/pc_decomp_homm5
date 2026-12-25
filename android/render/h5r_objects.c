@@ -10,7 +10,7 @@
  * read. Everything runs on the thread that calls Direct3D: the backends need
  * no render thread. */
 #include "h5r_internal.h"
-#include "h5r_upload_rect.h"
+#include "h5r_gather.h"
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
@@ -224,130 +224,6 @@ static uint32_t surface_storage(h5r_surface *s, int *persistent)
 }
 
 /* ------------------------------------------------------------ uploads */
-/* Pending copies belong to the texture, never to a LockRect allocation.
- * Only inline Mali GLES opts in. Other backends and the submit FIFO retain
- * their immediate paths. Each texture is linked only while it has dirty levels. */
-typedef struct h5r_pending_upload {
-    struct h5r_pending_upload *next;
-    uint32_t face, level;
-    h5r_upload_rect rows;
-} h5r_pending_upload;
-
-int h5r_upload_coalescing;
-static h5r_texture *upload_textures;
-static size_t upload_staged_bytes;
-
-static void
-texture_upload_rect_now(h5r_texture *t, uint32_t face, uint32_t level,
-    uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *data, uint32_t pitch);
-
-static size_t upload_size(h5r_texture *t, const h5r_pending_upload *p)
-{
-    if (t->img.native) return d3d_native_size(t->img.native, p->rows.rect[2], p->rows.rect[3]);
-    return (size_t)p->rows.pitch * d3d_format_rows(t->fmt, p->rows.rect[3] - p->rows.rect[1]);
-}
-
-static void texture_pending_finish(h5r_texture *t, int flush)
-{
-    if (!t->uploads) return;
-    h5r_texture **link = &upload_textures;
-    while (*link && *link != t) link = &(*link)->upload_next;
-    if (*link) *link = t->upload_next;
-    t->upload_next = NULL;
-    h5r_pending_upload *p = t->uploads;
-    t->uploads = NULL; /* detach before upload, including any backend callbacks */
-    while (p) {
-        h5r_pending_upload *next = p->next;
-        upload_staged_bytes -= upload_size(t, p);
-        uint32_t *r = p->rows.rect;
-        if (flush) texture_upload_rect_now(t, p->face, p->level, r[0], r[1], r[2] - r[0], r[3] - r[1],
-            p->rows.data, p->rows.pitch);
-        free(p->rows.data);
-        free(p);
-        p = next;
-    }
-}
-
-void h5r_texture_flush_uploads(h5r_texture *t) { texture_pending_finish(t, 1); }
-
-/* Called before a backend reads OR writes an image. Writes must follow older
- * CPU updates too, otherwise a later Present could overwrite a GPU copy/draw. */
-void h5r_image_flush_uploads(h5r_image *img)
-{
-    for (h5r_texture *t = upload_textures; t; t = t->upload_next)
-        if (&t->img == img) { h5r_texture_flush_uploads(t); return; }
-}
-
-void h5r_flush_uploads(void)
-{
-    while (upload_textures) h5r_texture_flush_uploads(upload_textures);
-}
-
-void h5r_discard_uploads(void)
-{
-    while (upload_textures) texture_pending_finish(upload_textures, 0);
-}
-
-static int texture_defer_upload(h5r_texture *t, uint32_t face, uint32_t level, uint32_t x, uint32_t y,
-    uint32_t w, uint32_t h, const uint8_t *data, uint32_t pitch)
-{
-    if (!h5r_upload_coalescing || t->rtype == D3DRTYPE_VOLUMETEXTURE) return 0;
-    uint32_t lw, lh;
-    h5r_level_size(&t->img, level, &lw, &lh, NULL);
-    uint32_t r[4] = { x, y, x + w, y + h };
-    /* Converted ETC2/ASTC slots contain a whole level, not guest-layout rows. */
-    uint32_t native_size = t->img.native ? d3d_native_size(t->img.native, lw, lh) : 0;
-    if (t->img.native && (x || y || w != lw || h != lh ||
-        native_size > d3d_format_pitch(t->fmt, lw) * d3d_format_rows(t->fmt, lh))) return 0;
-    /* Bound staging during loading; huge individual levels keep the old path. */
-    size_t incoming = native_size ? native_size : (size_t)d3d_format_pitch(t->fmt, w) * d3d_format_rows(t->fmt, h);
-    if (incoming > (8u << 20)) { h5r_texture_flush_uploads(t); return 0; }
-    if (upload_staged_bytes + incoming > (32u << 20)) h5r_flush_uploads();
-    h5r_pending_upload *p;
-    for (p = t->uploads; p; p = p->next) if (p->face == face && p->level == level) break;
-    int fresh = !p;
-    if (fresh) {
-        p = (h5r_pending_upload *)calloc(1, sizeof *p);
-        if (!p) { h5r_texture_flush_uploads(t); return 0; }
-        p->face = face; p->level = level;
-    }
-    size_t old_size = fresh ? 0 : upload_size(t, p);
-    int ok;
-    if (t->img.native) {
-        uint8_t *copy = (uint8_t *)malloc(native_size);
-        ok = copy != NULL;
-        if (copy) {
-            memcpy(copy, data, native_size);
-            free(p->rows.data); p->rows.data = copy; p->rows.pitch = pitch;
-            memcpy(p->rows.rect, r, sizeof r);
-        }
-    } else {
-        const uint8_t *full = NULL;
-        uint32_t full_pitch = d3d_format_pitch(t->fmt, lw);
-        uint32_t mem = t->sysmem ? t->sysmem[face * t->levels + level] : 0;
-        /* Only this exact system copy can supply untouched union gaps. A
-         * temporary GPU-only lock may have uninitialised bytes outside its rect. */
-        size_t offset = t->fmt->block_bytes ? (size_t)(y / 4) * pitch + (x / 4) * t->fmt->block_bytes :
-            (size_t)y * pitch + x * (t->fmt->bits / 8);
-        if (mem && data == (const uint8_t *)GPTR(mem) + offset) full = (const uint8_t *)GPTR(mem);
-        ok = h5r_upload_merge(&p->rows, r, t->fmt->block_bytes, t->fmt->bits / 8, data, pitch, full, full_pitch);
-    }
-    if (ok <= 0) {
-        if (fresh) free(p);
-        h5r_texture_flush_uploads(t);
-        /* A gap in temporary partial writes is a real flush boundary. */
-        if (ok < 0) return texture_defer_upload(t, face, level, x, y, w, h, data, pitch);
-        return 0;
-    }
-    upload_staged_bytes += upload_size(t, p) - old_size;
-    if (fresh) {
-        if (!t->uploads) { t->upload_next = upload_textures; upload_textures = t; }
-        p->next = t->uploads; t->uploads = p;
-    }
-    if (level == 0 && t->img.autogen) t->mips_dirty = 1;
-    return 1;
-}
-
 /* The GPU storage of a texture is made again for converted blocks (`native`)
  * or for its D3D format (NULL); its levels' contents are refilled by the
  * caller (the loader locks every level). */
@@ -355,7 +231,7 @@ static void texture_set_storage(h5r_texture *t, const d3d_native_format *native)
 {
     if (t->img.native == native) return;
     if (t->rtype != D3DRTYPE_TEXTURE && t->rtype != D3DRTYPE_CUBETEXTURE) return;
-    texture_pending_finish(t, 0); /* old-format bytes cannot reach replacement storage */
+    h5r_ui_cache_written(t);
     t->mips_dirty = 0;
     /* A SYSTEMMEM/SCRATCH texture still owns the format of its block slots.
      * UpdateTexture must carry that format to the GPU copy, as d3d9_resource.c did. */
@@ -390,10 +266,11 @@ static void volume_upload(h5r_texture *t, uint32_t level, const uint8_t *data, u
     free(joined);
 }
 
-static void texture_upload_rect_now(h5r_texture *t, uint32_t face, uint32_t level, uint32_t x, uint32_t y, uint32_t w,
+static void texture_upload_rect(h5r_texture *t, uint32_t face, uint32_t level, uint32_t x, uint32_t y, uint32_t w,
     uint32_t h, const uint8_t *data, uint32_t pitch)
 {
     if (!t->has_gpu || !w || !h) return;
+    h5r_ui_cache_written(t);
     h5r_device *d = t->dev;
     if (t->rtype == D3DRTYPE_VOLUMETEXTURE) { volume_upload(t, level, data, pitch); return; }
     if (t->img.native) {
@@ -425,19 +302,25 @@ static void texture_upload_rect_now(h5r_texture *t, uint32_t face, uint32_t leve
     if (level == 0 && t->img.autogen) t->mips_dirty = 1;
 }
 
-static void texture_upload_rect(h5r_texture *t, uint32_t face, uint32_t level, uint32_t x, uint32_t y, uint32_t w,
-    uint32_t h, const uint8_t *data, uint32_t pitch)
+/* Guest dirty rectangles are texels; compressed uploads need complete blocks,
+ * with the last block still clipped to the actual level dimensions. */
+static void surface_upload_bounds(uint32_t out[4], const uint32_t in[4], uint32_t w, uint32_t h, int block)
 {
-    if (!t->has_gpu || !w || !h) return;
-    if (!texture_defer_upload(t, face, level, x, y, w, h, data, pitch))
-        texture_upload_rect_now(t, face, level, x, y, w, h, data, pitch);
+    memcpy(out, in, 4 * sizeof *out);
+    if (block) {
+        out[0] &= ~3u; out[1] &= ~3u;
+        out[2] = out[2] > w ? w : (out[2] + 3u) & ~3u;
+        out[3] = out[3] > h ? h : (out[3] + 3u) & ~3u;
+    }
+    if (out[2] > w) out[2] = w;
+    if (out[3] > h) out[3] = h;
 }
 
 void h5r_surface_upload_rect(h5r_surface *s, uint32_t mem, const uint32_t *rect)
 {
     if (!s->fmt) return;
     uint32_t aligned[4];
-    h5r_upload_bounds(aligned, rect, s->width, s->height, s->fmt->block_bytes != 0);
+    surface_upload_bounds(aligned, rect, s->width, s->height, s->fmt->block_bytes != 0);
     uint32_t x0 = aligned[0], y0 = aligned[1], x1 = aligned[2], y1 = aligned[3];
     if (x1 <= x0 || y1 <= y0) return;
     uint32_t offset = s->fmt->block_bytes ? (y0 / 4) * s->pitch + (x0 / 4) * s->fmt->block_bytes
@@ -596,7 +479,6 @@ int h5r_is_texture(uint32_t guest)
 static void texture_destroy(void_com_object *o)
 {
     h5r_texture *t = (h5r_texture *)o;
-    texture_pending_finish(t, 0);
     int n = t->faces * (int)t->levels;
     for (int i = 0; i < n; ++i) {
         if (t->surfaces && t->surfaces[i]) {
@@ -609,6 +491,7 @@ static void texture_destroy(void_com_object *o)
     }
     free(t->sysmem);
     free(t->surfaces);
+    h5r_ui_cache_forget(t);
     if (h5r_dev && h5r_dev->be) h5r_xt_release_texture(h5r_dev, t);
     if (t->has_gpu && h5r_dev && h5r_dev->be) h5r_dev->be->image_destroy(h5r_dev, &t->img);
     free(t);
@@ -674,8 +557,8 @@ uint32_t h5r_texture_surface(h5r_texture *t, uint32_t face, uint32_t level)
 
 void h5r_texture_generate_mips(h5r_texture *t)
 {
-    h5r_texture_flush_uploads(t);
     if (!t->has_gpu || t->levels < 2 || t->img.native) return;
+    h5r_ui_cache_written(t);
     t->dev->be->image_mips(t->dev, &t->img);
     t->mips_dirty = 0;
 }
@@ -856,15 +739,21 @@ static void buffer_destroy(void_com_object *o)
     if (h5r_dev && h5r_dev->be && b->backend) h5r_dev->be->buffer_destroy(h5r_dev, b);
     if (b->shadow) void_gfree(b->shadow);
     free(b->dirty_pages);
+    free(b->page_stamps);
     free(b->mirror);
     free(b);
 }
+
+uint32_t h5r_buffer_page = H5R_PAGE_COARSE;
 
 uint32_t h5r_buffer_create(h5r_device *d, int index, uint32_t length, uint32_t usage, uint32_t format, uint32_t pool)
 {
     if (!length) return 0;
     h5r_buffer *b = (h5r_buffer *)calloc(1, sizeof *b);
     b->dev = d; b->index = index; b->size = length; b->usage = usage; b->format = format; b->pool = pool;
+    b->page_size = h5r_buffer_page;
+    static uint32_t serials;
+    b->serial = ++serials;
     b->shadow = void_galloc(length);
     if (!b->shadow) { free(b); return 0; }
     b->dirty_lo = 0xFFFFFFFFu;
@@ -875,38 +764,118 @@ uint32_t h5r_buffer_create(h5r_device *d, int index, uint32_t length, uint32_t u
     return guest;
 }
 
-#define BUFFER_PAGE_SIZE 4096u
+#define BUFFER_PAGE_SIZE (b->page_size)
+/* The allocation holds page words followed by one bit per nonempty word. */
+static uint32_t buffer_page_words(const h5r_buffer *b)
+{
+    return (b->page_count + 63u) / 64u;
+}
+
+static uint64_t buffer_page_mask(uint32_t first, uint32_t end, uint32_t word)
+{
+    uint32_t base = word * 64u;
+    uint64_t mask = UINT64_MAX;
+    if (first > base) mask <<= first - base;
+    if (end - base < 64u) mask &= UINT64_MAX >> (64u - (end - base));
+    return mask;
+}
+
 static void buffer_dirty_pages(h5r_buffer *b, uint32_t lo, uint32_t hi)
 {
     if (!b->dirty_pages || lo >= hi) return;
-    if (!lo && hi == b->size) { memset(b->dirty_pages, 1, b->page_count); b->dirty_page_count = b->page_count; return; }
-    uint32_t first = lo / BUFFER_PAGE_SIZE, last = (hi - 1u) / BUFFER_PAGE_SIZE;
-    for (uint32_t page = first; page <= last; ++page)
-        if (!b->dirty_pages[page]) { b->dirty_pages[page] = 1; ++b->dirty_page_count; }
+    if (b->page_stamps) {
+        uint32_t stamp = ++b->stamp;
+        for (uint32_t p = lo / H5R_STAMP_PAGE; p <= (hi - 1u) / H5R_STAMP_PAGE; ++p) b->page_stamps[p] = stamp;
+    }
+    uint32_t first = lo / BUFFER_PAGE_SIZE, end = (hi - 1u) / BUFFER_PAGE_SIZE + 1u;
+    uint32_t words = buffer_page_words(b);
+    uint64_t *summary = b->dirty_pages + words;
+    if (!lo && hi == b->size) {
+        uint32_t summaries = (words + 63u) / 64u;
+        memset(b->dirty_pages, 255, words * sizeof(uint64_t));
+        b->dirty_pages[words - 1u] = buffer_page_mask(0, b->page_count, words - 1u);
+        memset(summary, 255, summaries * sizeof(uint64_t));
+        summary[summaries - 1u] = buffer_page_mask(0, words, summaries - 1u);
+        b->dirty_page_count = b->page_count;
+        return;
+    }
+    for (uint32_t word = first / 64u; word <= (end - 1u) / 64u; ++word) {
+        uint64_t mask = buffer_page_mask(first, end, word);
+        b->dirty_page_count += (uint32_t)__builtin_popcountll(mask & ~b->dirty_pages[word]);
+        b->dirty_pages[word] |= mask;
+        summary[word / 64u] |= UINT64_C(1) << (word % 64u);
+    }
 }
 
-/* Every pending byte (no paging) to the GPU, with the lock's renaming rule. */
+/* Find the next page without walking clean words or clean pages. */
+static uint32_t buffer_next_page(const h5r_buffer *b, uint32_t page, uint32_t end)
+{
+    if (page >= end) return end;
+    uint32_t word = page / 64u, words = buffer_page_words(b);
+    uint64_t bits = b->dirty_pages[word] & (UINT64_MAX << (page % 64u));
+    if (bits) {
+        uint32_t next = word * 64u + (uint32_t)__builtin_ctzll(bits);
+        return next < end ? next : end;
+    }
+    const uint64_t *summary = b->dirty_pages + words;
+    ++word;
+    while (word < words && word * 64u < end) {
+        bits = summary[word / 64u] & (UINT64_MAX << (word % 64u));
+        if (bits) {
+            word = (word / 64u) * 64u + (uint32_t)__builtin_ctzll(bits);
+            if (word >= words || word * 64u >= end) return end;
+            uint32_t next = word * 64u + (uint32_t)__builtin_ctzll(b->dirty_pages[word]);
+            return next < end ? next : end;
+        }
+        word = (word / 64u + 1u) * 64u;
+    }
+    return end;
+}
+
+/* Consume one ascending contiguous run, including whole dirty words. */
+static uint32_t buffer_consume_run(h5r_buffer *b, uint32_t page, uint32_t end)
+{
+    uint32_t first = page;
+    uint64_t *summary = b->dirty_pages + buffer_page_words(b);
+    while (page < end) {
+        uint32_t word = page / 64u;
+        uint64_t clean = ~b->dirty_pages[word] & (UINT64_MAX << (page % 64u));
+        uint32_t stop = clean ? word * 64u + (uint32_t)__builtin_ctzll(clean) : (word + 1u) * 64u;
+        if (stop > end) stop = end;
+        if (stop == page) break;
+        b->dirty_pages[word] &= ~buffer_page_mask(page, stop, word);
+        if (!b->dirty_pages[word]) summary[word / 64u] &= ~(UINT64_C(1) << (word % 64u));
+        page = stop;
+        if (clean) break;
+    }
+    b->dirty_page_count -= page - first;
+    return page;
+}
+
+/* Every pending byte (no paging) to the GPU, with the lock's renaming rule. The pending state is
+ * taken before the upload: a backend wait may hand the guest machine to another guest thread, and
+ * what its Lock marks meanwhile stays pending for the next flush instead of being reset here. */
 static void buffer_flush_all(h5r_buffer *b)
 {
     if (b->dirty_lo >= b->dirty_hi) return;
+    uint32_t at = b->dirty_lo, size = b->dirty_hi - b->dirty_lo;
     int mode = b->discard_pending ? H5R_WRITE_DISCARD : !b->overwrite_pending ? H5R_WRITE_NOOVERWRITE : H5R_WRITE_PLAIN;
-    if (b->dirty_hi - b->dirty_lo >= (256u << 10)) {
-        static int logged;
-        if (logged++ < 24)
-            H5R_LOG("%s buffer %u KiB (usage %X pool %u) uploads %u KiB at %u, mode %d (frame %u)", b->index ? "index" : "vertex",
-                b->size >> 10, b->usage, b->pool, (b->dirty_hi - b->dirty_lo) >> 10, b->dirty_lo, mode, b->dev->frame);
-    }
-    b->dev->be->buffer_write(b->dev, b, b->dirty_lo, b->dirty_hi - b->dirty_lo,
-        (const uint8_t *)GPTR(b->shadow) + b->dirty_lo, mode);
-    b->dev->upload_bytes += b->dirty_hi - b->dirty_lo;
-    if (b->span_tracked) {
-        b->dev->upload_pool += b->dirty_hi - b->dirty_lo;
-        h5r_pool_uploaded(b, b->dirty_lo, b->dirty_hi - b->dirty_lo);
-    }
     b->dirty_lo = 0xFFFFFFFFu;
     b->dirty_hi = 0;
     b->discard_pending = 0;
     b->overwrite_pending = 0;
+    if (size >= (256u << 10)) {
+        static int logged;
+        if (logged++ < 24)
+            H5R_LOG("%s buffer %u KiB (usage %X pool %u) uploads %u KiB at %u, mode %d (frame %u)", b->index ? "index" : "vertex",
+                b->size >> 10, b->usage, b->pool, size >> 10, at, mode, b->dev->frame);
+    }
+    b->dev->be->buffer_write(b->dev, b, at, size, (const uint8_t *)GPTR(b->shadow) + at, mode);
+    b->dev->upload_bytes += size;
+    if (b->span_tracked) {
+        b->dev->upload_pool += size;
+        h5r_pool_uploaded(b, at, size);
+    }
 }
 
 void h5r_buffer_flush(h5r_buffer *b, uint32_t lo, uint32_t hi)
@@ -914,18 +883,21 @@ void h5r_buffer_flush(h5r_buffer *b, uint32_t lo, uint32_t hi)
     if (!b->dirty_pages) { buffer_flush_all(b); return; }
     if (hi > b->size) hi = b->size;
     if (lo >= hi || !b->dirty_page_count) return;
-    if (b->discard_pending) {
-        /* The DISCARD renames the buffer once; the pages follow from the copy. */
-        b->dev->be->buffer_write(b->dev, b, 0, 0, NULL, H5R_WRITE_DISCARD);
-        b->discard_pending = 0;
-    }
-    uint32_t page = lo / BUFFER_PAGE_SIZE, end = (hi - 1u) / BUFFER_PAGE_SIZE + 1u;
+    uint32_t first = lo / BUFFER_PAGE_SIZE, page = first, end = (hi - 1u) / BUFFER_PAGE_SIZE + 1u;
     while (page < end) {
-        if (!b->dirty_pages[page]) { ++page; continue; }
-        uint32_t first = page;
-        do { b->dirty_pages[page++] = 0; --b->dirty_page_count; }
-        while (page < end && b->dirty_pages[page]);
-        uint32_t start = first * BUFFER_PAGE_SIZE;
+        if (b->discard_pending) {
+            /* The DISCARD renames the buffer once; the pages follow from the copy. Taken before the
+               rename; a DISCARD locked by another guest thread during an upload's wait marked every
+               page again: rename again and restart the range. */
+            b->discard_pending = 0;
+            b->dev->be->buffer_write(b->dev, b, 0, 0, NULL, H5R_WRITE_DISCARD);
+            page = first;
+            continue;
+        }
+        page = buffer_next_page(b, page, end);
+        if (page == end) break;
+        uint32_t start = page * BUFFER_PAGE_SIZE;
+        page = buffer_consume_run(b, page, end);
         uint32_t stop = page == b->page_count ? b->size : page * BUFFER_PAGE_SIZE;
         /* A page's unchanged bytes are the GPU's own values: writing them in place is harmless. */
         b->dev->be->buffer_write(b->dev, b, start, stop - start, (const uint8_t *)GPTR(b->shadow) + start,
@@ -950,7 +922,8 @@ static void buffer_pages_start(h5r_buffer *b)
 {
     if (b->dirty_pages) return;
     uint32_t pages = b->size / BUFFER_PAGE_SIZE + (b->size % BUFFER_PAGE_SIZE != 0);
-    b->dirty_pages = (uint8_t *)calloc(pages, 1);
+    uint32_t words = (pages + 63u) / 64u;
+    b->dirty_pages = (uint64_t *)calloc(words + (words + 63u) / 64u, sizeof(uint64_t));
     if (!b->dirty_pages) return;
     b->page_count = pages;
     buffer_dirty_pages(b, b->dirty_lo, b->dirty_hi);
@@ -1001,13 +974,14 @@ COM_METHOD(buf, Lock, 5)
     if (offset > b->size) return D3DERR_INVALIDCALL;
     if (!size || size > b->size - offset) size = b->size - offset;
     if (!(flags & D3DLOCK_READONLY) && h5r_pool_locking && h5r_pool_mode > 0 && !b->index && !offset &&
-        size == b->size && (flags & (D3DLOCK_NOOVERWRITE | D3DLOCK_DISCARD)) && b->size >= 4 * BUFFER_PAGE_SIZE) {
+        size == b->size && (flags & (D3DLOCK_NOOVERWRITE | D3DLOCK_DISCARD)) && b->size >= H5R_PAGED_LEAST) {
         /* The user-geometry pool mapped by its logical allocation lock (h5r_pool.c): the allocations mark
            their own spans; a DISCARD renames the GPU copy and the whole buffer follows from the guest copy. */
         buffer_pages_start(b);
         if (b->dirty_pages) {
             if (!b->span_tracked) H5R_LOG("user-geometry pool: vertex buffer %u KiB follows its allocations", b->size >> 10);
             b->span_tracked = 1;
+            if (!b->page_stamps) b->page_stamps = (uint32_t *)calloc((b->size - 1u) / H5R_STAMP_PAGE + 1u, 4);
             if (flags & D3DLOCK_DISCARD) {
                 b->discard_pending = 1;
                 h5r_buffer_mark(b, 0, b->size);
@@ -1021,13 +995,8 @@ COM_METHOD(buf, Lock, 5)
     if (!(flags & D3DLOCK_READONLY)) {
         /* A pooled allocator locks the whole buffer with NOOVERWRITE and writes a
          * few suballocations: keep the unconsumed pages dirty (research/buffer-lock-contract.md). */
-        if (!b->dirty_pages && !offset && size == b->size && (flags & D3DLOCK_NOOVERWRITE) && b->size >= 4 * BUFFER_PAGE_SIZE) {
-            uint32_t pages = b->size / BUFFER_PAGE_SIZE + (b->size % BUFFER_PAGE_SIZE != 0);
-            b->dirty_pages = (uint8_t *)calloc(pages, 1);
-            if (b->dirty_pages) {
-                b->page_count = pages;
-                buffer_dirty_pages(b, b->dirty_lo, b->dirty_hi);
-            }
+        if (!b->dirty_pages && !offset && size == b->size && (flags & D3DLOCK_NOOVERWRITE) && b->size >= H5R_PAGED_LEAST) {
+            buffer_pages_start(b);
         }
         if (offset < b->dirty_lo) b->dirty_lo = offset;
         if (offset + size > b->dirty_hi) b->dirty_hi = offset + size;
@@ -1324,25 +1293,28 @@ COM_METHOD(qry, Issue, 2)
     return D3D_OK;
 }
 
-/* A pending poll with D3DGETDATA_FLUSH: after 8 of them the game's thread
- * sleeps 50 us with the machine released (d3d9_resource.c: query_pending_result). */
+/* After eight immediate FLUSH polls, yield the guest machine for the event
+ * notification (up to 1 ms), or retain the existing 50 us backoff. */
 static uint32_t pending(h5r_query *q, uint32_t flags)
 {
     if (!(flags & 1u)) return S_FALSE_D3D;
     if (q->polls++ < 8) return S_FALSE_D3D;
+    h5r_device *dev = q->dev;
+    /* GetData pins both objects; capture producer state before yielding. */
+    h5r_query_wait wait;
+    int event_wait = h5r_gles_query_wait_prepare(q, &wait);
     struct timespec delay = { 0, 50000 };
     uint64_t t0 = void_perf_now_ns();
     void_blocking_begin();
-    while (nanosleep(&delay, &delay) && errno == EINTR) {}
+    if (event_wait) h5r_gles_query_wait(&wait);
+    else while (nanosleep(&delay, &delay) && errno == EINTR) {}
     void_blocking_end();
-    q->dev->query_wait_ns += void_perf_now_ns() - t0;
+    dev->query_wait_ns += void_perf_now_ns() - t0;
     return S_FALSE_D3D;
 }
 
-COM_METHOD(qry, GetData, 4)
+static uint32_t query_data(h5r_query *q, uint32_t out, uint32_t size, uint32_t flags)
 {
-    h5r_query *q = QRY;
-    uint32_t out = ARG(1), size = ARG(2), flags = ARG(3);
     if (q->type == 4) {
         if (out && size >= 16) { MEM32(out) = FOURCC('C','A','C','H'); MEM32(out + 4) = 1; MEM32(out + 8) = 16; MEM32(out + 12) = 7; }
         return D3D_OK;
@@ -1362,6 +1334,20 @@ COM_METHOD(qry, GetData, 4)
     q->polls = 0;
     if (out && size >= 4) MEM32(out) = value;
     return D3D_OK;
+}
+
+COM_METHOD(qry, GetData, 4)
+{
+    h5r_query *q = QRY;
+    h5r_device *dev = q->dev;
+    /* Queue pressure can also yield inside query_result, before pending.
+     * Keep query/backend/device storage alive across every GetData yield. */
+    void_com_addref(&q->com);
+    void_com_addref(&dev->com);
+    uint32_t result = query_data(q, ARG(1), ARG(2), ARG(3));
+    void_com_release(&q->com);
+    void_com_release(&dev->com);
+    return result;
 }
 
 static const void_fn query_methods[] = { qry_QueryInterface, qry_AddRef, qry_Release, qry_GetDevice, qry_GetType,
@@ -1474,6 +1460,18 @@ static void stateblock_apply(h5r_stateblock *sb)
 {
     h5r_device *d = sb->dev;
     d3d_state *s = &sb->state;
+    if (d->constants_tracked) {
+        if (memchr(sb->rec_vs_f, 1, sizeof sb->rec_vs_f) || memchr(sb->rec_vs_i, 1, sizeof sb->rec_vs_i) ||
+            memchr(sb->rec_vs_b, 1, sizeof sb->rec_vs_b)) ++d->constant_generation[0];
+        if (memchr(sb->rec_ps_f, 1, sizeof sb->rec_ps_f) || memchr(sb->rec_ps_i, 1, sizeof sb->rec_ps_i) ||
+            memchr(sb->rec_ps_b, 1, sizeof sb->rec_ps_b)) ++d->constant_generation[1];
+        for (unsigned stage = 0; stage < 8; ++stage) {
+            const uint8_t *tss = sb->rec_tss[stage];
+            if (tss[7] || tss[8] || tss[9] || tss[10] || tss[22] || tss[23]) {
+                ++d->constant_generation[0]; ++d->constant_generation[1]; break;
+            }
+        }
+    }
     FOR_FLAGS(i, sb->rec_rs, 256) d->st.rs[i] = s->rs[i];
     FOR_FLAGS(i, &sb->rec_ss[0][0], 20 * 14) d->st.ss[i / 14][i % 14] = s->ss[i / 14][i % 14];
     FOR_FLAGS(i, &sb->rec_tss[0][0], 8 * 33) d->st.tss[i / 33][i % 33] = s->tss[i / 33][i % 33];

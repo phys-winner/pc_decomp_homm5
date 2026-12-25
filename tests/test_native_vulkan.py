@@ -1,4 +1,4 @@
-"""Execute the Mali pool policy, sparse gather and Vulkan descriptor writes."""
+"""Execute the common pool policy, sparse gather and Vulkan descriptor writes."""
 import re
 import unittest
 
@@ -6,54 +6,30 @@ from test_d3d_lifecycle import function
 from test_static_tls import ROOT, compile_probe
 
 
-class NativeVulkanTests(unittest.TestCase):
-    def test_resident_pool_policy_is_limited_to_verified_system_devices(self):
-        vk = (ROOT / "android/render/h5r_vulkan.c").read_text(encoding="utf-8")
-        policy = re.search(r'    V.prefer_pool_indices = .*?;', vk, re.S)[0]
-        adreno_735 = function(vk, "static int adreno_735(")
-        harness = r'''
-#include <assert.h>
-#include <stdint.h>
-#include <string.h>
-#define H5R_VK_DRIVER_SYSTEM 0
-static int driver;
-static int h5r_vk_driver_kind(void) { return driver; }
-static struct { struct { uint32_t vendorID; const char *deviceName; } props; int prefer_pool_indices; } V;
-/* ADRENO_735 */
-static int policy(uint32_t vendor, const char *name, int kind) {
-    V.props.vendorID = vendor; V.props.deviceName = name; driver = kind;
-    int gpu735 = adreno_735(V.props.vendorID, V.props.deviceName);
-    /* POLICY */
-    return V.prefer_pool_indices;
-}
-int main(void) {
-    assert(policy(0x13B5, "Mali-G715", 0));
-    assert(!policy(0x13B5, "Mali-G715", 1));
-    assert(!policy(0x13B5, "Mali-G76", 0));
-    assert(!policy(0x13B5, "Mali-G615", 0));
-    assert(!policy(0x5143, "Mali-G715", 0));
-    assert(!policy(0x13B5, "Mali-G715 other", 0));
-    assert(policy(0x1010, "PowerVR D-Series DXT-48-1536 MC1", 0));
-    assert(!policy(0x1010, "PowerVR D-Series DXT-48-1536 MC1", 1));
-    assert(policy(0x5143, "Adreno (TM) 650", 0));
-    assert(policy(0x5143, "Adreno (TM) 618", 0));
-    assert(!policy(0x5143, "Adreno (TM) 650", 1));
-    /* Adreno 735 streams pool indices on every driver (system or Turnip). */
-    assert(policy(0x5143, "Adreno (TM) 735", 0));
-    assert(policy(0x5143, "Adreno (TM) 735", 1));
-    assert(policy(0x5143, "Turnip Adreno (TM) 735", 1));
-    assert(!policy(0x5143, "Adreno (TM) 740", 0));
-    assert(!policy(0x13B5, "Adreno (TM) 735", 0));
-    return 0;
-}
-'''.replace("/* POLICY */", policy).replace("/* ADRENO_735 */", adreno_735)
-        compile_probe("native_vulkan_pool_policy", harness, {})
+def gather_header():
+    """h5r_gather.h for the compiler of the PC."""
+    return (ROOT / "android/render/h5r_gather.h").read_text(encoding="utf8").replace("restrict ", "") \
+        .replace("__attribute__((always_inline))", "").replace("__builtin_memcpy", "memcpy").replace("__builtin_ctzll", "low_bit")
 
-    def test_mali_g76_uses_the_existing_compact_geometry_path(self):
+
+class NativeVulkanTests(unittest.TestCase):
+    def test_resident_default_and_universal_pool_tracking(self):
         vk = (ROOT / "android/render/h5r_vulkan.c").read_text(encoding="utf-8")
-        policy = re.search(r'    if \(V\.props\.vendorID.*?h5r_pool_mode = 0;', vk, re.S)[0]
+        init = function(vk, "static int vk_init(")
+        self.assertIn("V.prefer_pool_indices = 1;", init)
+        self.assertNotIn("h5r_pool_mode = 0", vk)
+        for field in ("vendorID", "deviceName", "h5r_vk_driver_kind"):
+            self.assertNotIn(field, function(vk, "int h5r_vk_prefers_pool_indices("))
+        self.assertIn('h5r_geometry_init(&vk_geometry, !strcmp(pool_policy, "1"), !strcmp(pool_policy, "0"))', init)
+        pool = (ROOT / "android/render/h5r_pool.c").read_text(encoding="utf-8")
+        self.assertIn("int h5r_pool_mode = 1;", pool)
+        self.assertIn('"debug.homm5.h5r_pool"', pool)
+
+    def test_generic_sparse_compaction_preserves_order_and_limits(self):
+        vk = (ROOT / "android/render/h5r_vulkan.c").read_text(encoding="utf-8")
         draw = (ROOT / "android/render/h5r_draw.c").read_text(encoding="utf-8")
-        helpers = draw[draw.index("enum { STREAM_DENSE_BYTES"):draw.index("/* A draw from the user-geometry pool")]
+        helpers = '#include "h5r_gather.h"\n' + draw[draw.index("enum { STREAM_DENSE_BYTES"):draw.index("/* ---------------------------------------------------------------- kept lists of gathered draws")] + \
+            draw[draw.index("/* The smallest and largest of `count` raw indices. */"):draw.index("/* A draw from the user-geometry pool")]
         harness = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -64,22 +40,13 @@ int main(void) {
 #define H5R_STREAM_CHUNK (4u << 20)
 typedef struct { uint32_t size; } h5r_buffer;
 #define H5R_LOG(...) ((void)0)
-static struct { struct { uint32_t vendorID; const char *deviceName; } props; } V;
-static int h5r_pool_mode;
-static int policy(uint32_t vendor, const char *name) {
-    V.props.vendorID = vendor; V.props.deviceName = name; h5r_pool_mode = 1;
-    /* POLICY */
-    return h5r_pool_mode;
-}
+typedef int void_native_mode_cache;
+#define VOID_NATIVE_MODE_CACHE_INIT 0
+#include <intrin.h>
+static unsigned long low_bit(uint64_t x) { unsigned long at = 0; _BitScanForward64(&at, x); return at; }
+static int void_native_mode_get(int *c, const char *n, const char *f) { (void)c; (void)n; (void)f; return 0; }
 #include "gather.h"
 int main(void) {
-    assert(!policy(0x13B5, "Mali-G76"));
-    assert(!policy(0x13B5, "Mali-G76 MC4"));
-    assert(!policy(0x13B5, "Mali-G76 MP10"));
-    assert(policy(0x13B5, "Mali-G615") == 1);
-    assert(policy(0x13B5, "Mali-G760") == 1);
-    assert(policy(0x5143, "Adreno (TM) 650") == 1);
-    assert(policy(0x5143, "Mali-G76") == 1);
     uint32_t sparse[] = {250000, 3, 17, 250000, 17, 3};
     uint32_t unique; int index32;
     stream_indices = malloc(STREAM_MAX_INDICES * 4u); assert(stream_indices);
@@ -106,15 +73,15 @@ int main(void) {
             assert(stream_order[((uint16_t *)stream_indices)[k]] == far[k]);
     }
     free(wide); free(stream_indices); free(stream_map); free(stream_order);
-    puts("PASS Mali policy and exact sparse index compaction, 16/32-bit indices and limits");
+    puts("PASS exact generic sparse index compaction, 16/32-bit indices and limits");
     return 0;
 }
-'''.replace("/* POLICY */", policy)
-        compile_probe("native_vulkan_gather", harness, {"gather.h": helpers}, extra_flags=("/wd4100", "/wd4189", "/wd4505"))
+'''
+        compile_probe("native_vulkan_gather", harness, {"gather.h": helpers, "h5r_gather.h": gather_header()}, extra_flags=("/wd4100", "/wd4189", "/wd4505"))
 
     def test_sparse_draw_keeps_source_vertices_and_primitive_order(self):
         draw = (ROOT / "android/render/h5r_draw.c").read_text(encoding="utf-8")
-        helpers = draw[draw.index("enum { STREAM_DENSE_BYTES"):draw.index("void h5r_draw_primitive(")]
+        helpers = '#include "h5r_geometry.h"\n#include "h5r_gather.h"\n' + draw[draw.index("enum { STREAM_DENSE_BYTES"):draw.index("void h5r_draw_primitive(")]
         harness = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -126,23 +93,33 @@ int main(void) {
 #define D3DUSAGE_DYNAMIC 0x200u
 #define H5R_LOG(...) ((void)0)
 #define GPTR(ptr) (ptr)
-typedef struct { uint32_t size, usage, format, locks; int span_tracked; const void *shadow; } h5r_buffer;
+typedef struct { uint32_t size, usage, format, locks, serial, *page_stamps; int span_tracked; const void *shadow; } h5r_buffer;
 typedef struct { int count; struct { uint32_t stream, offset, type; } el[2]; } h5r_decl;
 typedef struct {
     const int *be;
     struct { h5r_decl *decl; h5r_buffer *streams[16], *indices;
         uint32_t stream_stride[16], stream_offset[16], stream_freq[16]; } st;
+    uint32_t frame, gather_placed_draws, gather_twice_draws, upload_bytes, upload_stream, upload_sparse_vertices, pool_mismatch;
 } h5r_device;
 typedef struct {
-    int indexed; uint32_t start, count, min_index, num_vertices, pool_index_span; int32_t base_vertex;
+    int indexed, range_valid; unsigned geometry_class; uint32_t start, count, min_index, num_vertices, pool_index_span; int32_t base_vertex;
     const void *up_vertices, *up_indices;
     const uint32_t *up_vertex_order;
     uint32_t up_stride, up_vertex_bytes, up_index_bytes;
-    int up_index32;
+    int up_index32, up_index_placed; uint32_t up_index_at; void *gathered, *shape;
 } h5r_draw;
-static const int h5r_vulkan_backend = 1;
+static const int h5r_vulkan_backend = 1, h5r_gles_backend = 2;
+int h5r_gles_index_copy, h5r_pool_mode;
+typedef int void_native_mode_cache;
+#define VOID_NATIVE_MODE_CACHE_INIT 0
+#include <intrin.h>
+static unsigned long low_bit(uint64_t x) { unsigned long at = 0; _BitScanForward64(&at, x); return at; }
+static int void_native_mode_get(int *c, const char *n, const char *f) { (void)c; (void)n; (void)f; return 0; }
+static unsigned placed;
+static uint32_t h5r_gles_place_indices(const void *src, uint32_t isize, uint32_t count, uint32_t *lo, uint32_t *hi)
+{ (void)src; (void)isize; ++placed; *lo = 7; *hi = 6u + count; return placed == 1 ? 640u : UINT32_MAX; }
 int h5r_gles_compact_pool;
-int h5r_gles_direct_ib;
+int h5r_gles_geometry_sample;
 #include "gather_draw.h"
 
 int main(void) {
@@ -171,6 +148,34 @@ int main(void) {
     assert(!stream_dynamic(&d, &draw));
     assert(stream_pool_indices(&d, &draw) && draw.up_indices == indices + 1 && draw.base_vertex == -6);
     assert(!draw.pool_index_span);
+    /* A resident GLES draw carries the measured range, not the one the guest declared; Vulkan has no use for it. */
+    draw = original; draw.min_index = 0; draw.num_vertices = 500;
+    assert(!stream_dynamic(&d, &draw) && stream_pool_indices(&d, &draw));
+    assert(draw.range_valid && draw.min_index == 10 && draw.num_vertices == 391 && !draw.start && draw.base_vertex == -6);
+    d.be = &h5r_vulkan_backend; draw = original; draw.min_index = 0; draw.num_vertices = 500;
+    assert(stream_pool_indices(&d, &draw) && !draw.range_valid && !draw.min_index && draw.num_vertices == 500);
+    d.be = NULL;
+    /* GLES: the range comes from the copy into the ring; a refused copy and a measured window scan as before. */
+    h5r_gles_index_copy = 1; d.be = &h5r_gles_backend; draw = original;
+    assert(stream_pool_indices(&d, &draw) && placed == 1 && draw.up_index_placed && draw.up_index_at == 640);
+    assert(draw.range_valid && draw.min_index == 7 && draw.num_vertices == 6 && draw.up_indices == indices + 1);
+    draw = original;
+    assert(stream_pool_indices(&d, &draw) && placed == 2 && !draw.up_index_placed && draw.min_index == 10 && draw.num_vertices == 391);
+    h5r_gles_geometry_sample = 1; draw = original;
+    assert(stream_pool_indices(&d, &draw) && placed == 2 && !draw.up_index_placed && draw.min_index == 10);
+    h5r_gles_geometry_sample = 0; d.be = &h5r_vulkan_backend; draw = original;
+    assert(stream_pool_indices(&d, &draw) && placed == 2 && !draw.up_index_placed && !draw.range_valid);
+    h5r_gles_index_copy = 0; d.be = NULL;
+    /* Steady resident mode must not touch the index shadow at all. */
+    ib.shadow = (const void *)1; draw = original;
+    assert(!stream_dynamic(&d, &draw) && !draw.pool_index_span);
+    ib.shadow = indices;
+    h5r_gles_geometry_sample = 1; draw = original;
+    uint32_t generation = stream_generation;
+    assert(!stream_dynamic(&d, &draw) && draw.geometry_class == 2 && draw.pool_index_span == 391);
+    assert(!draw.up_vertices && !draw.range_valid && draw.start == original.start);
+    assert(stream_generation == generation); /* Classification did not remap or gather. */
+    h5r_gles_geometry_sample = 0;
     /* A guest-declared range can cover the entire VB. Measure the indices. */
     h5r_gles_compact_pool = 1;
     draw = original;
@@ -244,7 +249,8 @@ int main(void) {
     return 0;
 }
 '''
-        compile_probe("native_vulkan_sparse_draw", harness, {"gather_draw.h": helpers}, extra_flags=("/wd4100", "/wd4189"))
+        compile_probe("native_vulkan_sparse_draw", harness, {"gather_draw.h": helpers, "h5r_geometry.h": (ROOT / "android/render/h5r_geometry.h").read_text(encoding="utf8"),
+                      "h5r_gather.h": gather_header()}, extra_flags=("/wd4100", "/wd4189", "/wd4505"))
 
     def test_uniform_writes_do_not_cross_shader_stage_bindings(self):
         vk = (ROOT / "android/render/h5r_vulkan.c").read_text(encoding="utf-8")

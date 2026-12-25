@@ -19,6 +19,7 @@ static void_touch_event received[256];static unsigned count;
 void void_touch_enqueue(const void_touch_event *e) {assert(count<256);received[count++]=*e;}
 static int window_lock;
 static void *window=&window_lock;
+static uint32_t measured_serial = 1, window_serial; static int display_width, display_height;   /* not measured: the window is asked */
 static int ANativeWindow_getWidth(void *p) {assert(p==window);return 2560;}
 static int ANativeWindow_getHeight(void *p) {assert(p==window);return 1440;}
 #define JNIEXPORT

@@ -112,7 +112,7 @@ class LegacyUiTest(unittest.TestCase):
                 headers['frame_boundary.h'] = (FRAME_BODY % (marker + '\n')).replace('00A3FB70', owner)
                 fixture = fixture.replace('00A3FB70', owner).replace('0xA3FB70', '0x' + owner)
                 compile_probe('legacy-frame-' + edition, fixture, headers,
-                              extra_flags=('/DRECOMP_GENERATED_CODE', '/DRECOMP_LOCAL_REGS'))
+                              extra_flags=('/experimental:c11atomics', '/DRECOMP_GENERATED_CODE', '/DRECOMP_LOCAL_REGS'))
 
     def test_actual_legacy_cutscene_adapter_for_both_camera_layouts(self):
         for edition in ('vanilla', 'hof'):

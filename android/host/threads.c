@@ -18,6 +18,10 @@
 #include <stdatomic.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/system_properties.h>
+
+/* Resolved native + Java classification; unknown keeps the original core policy. */
+int void_perf_hyperos_classification(void);
 
 #define TLS_SLOTS 1088
 #define STATIC_TLS_MODULES 64
@@ -39,6 +43,9 @@ struct void_thread {
     uint32_t exit_code;
     int suspended;
     int guest_owned;                 /* created by CreateThread */
+    int loader;                      /* LOADER_*: a guest thread that unpacks the game's resources */
+    void_object **wait_objects;      /* what it sleeps for in wait_core, under wait_lock */
+    int wait_count;
     jmp_buf exit_jb;
     int exit_armed;
     pthread_t pt;
@@ -553,6 +560,127 @@ static pthread_mutex_t wait_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wait_cond = PTHREAD_COND_INITIALIZER;
 static uint32_t handle_hint;
 
+/* ----------------------------------------------------- the resource loader
+ * While a window opens, the game's main loop asks again and again whether its
+ * loader thread has the next resource, with Sleep(0) between two turns. The
+ * loader leaves the machine for every native read and inflate, a few dozen
+ * microseconds each, and is mostly just outside when Sleep(0) looks for a
+ * waiting thread: the main loop then takes one more whole turn and the loader
+ * queues behind it, three times for each of some hundred small resources.
+ * So the thread that presents frames, when it comes to Sleep(0) for the second
+ * time without a new frame and a loader has work, sleeps outside the machine
+ * until every loader waits for new work, or for a few milliseconds. As long
+ * as frames are presented nothing changes.
+ * Marker file `loader-lock-original` in the user data: the old behaviour. */
+enum { LOADER_NONE, LOADER_IDLE, LOADER_BUSY };
+#define LOADERS 4
+#define LOADER_TURN_MAX_MS 8u
+static void_thread *loaders[LOADERS];              /* under wait_lock */
+static pthread_mutex_t loader_lock = PTHREAD_MUTEX_INITIALIZER;   /* innermost */
+static pthread_cond_t loader_cond;                 /* monotonic clock; made by the first loader */
+static _Atomic int loader_busy;                    /* loaders in LOADER_BUSY */
+static _Atomic int loader_original = -1;
+static __thread int t_frame_thread, t_frame_new;
+static __thread unsigned t_frameless_turns;
+static __thread uint64_t t_loader_wait_ns;
+
+uint64_t void_loader_wait_ns(void) { return t_loader_wait_ns; }
+
+static int loader_is_original(void)
+{
+    int original = atomic_load_explicit(&loader_original, memory_order_relaxed);
+    if (original >= 0) return original;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/loader-lock-original", void_data_dir());
+    original = !access(path, F_OK);
+    if (original) void_log("[threads] loader-lock-original");
+    atomic_store_explicit(&loader_original, original, memory_order_relaxed);
+    return original;
+}
+
+static void loader_state(void_thread *t, int state)
+{
+    int old = t ? __atomic_load_n(&t->loader, __ATOMIC_RELAXED) : LOADER_NONE;
+    if (old == LOADER_NONE || old == state) return;
+    pthread_mutex_lock(&loader_lock);
+    if (t->loader != state) {
+        __atomic_store_n(&t->loader, state, __ATOMIC_RELAXED);
+        if (atomic_fetch_add(&loader_busy, state == LOADER_BUSY ? 1 : -1) == 1 && state != LOADER_BUSY)
+            pthread_cond_broadcast(&loader_cond);
+    }
+    pthread_mutex_unlock(&loader_lock);
+}
+
+/* Under wait_lock: `o` was signaled. A loader asleep on it has work from now
+ * on, not only after it woke up. */
+static void loader_signaled(const void_object *o)
+{
+    for (int i = 0; i < LOADERS; ++i) {
+        void_thread *t = loaders[i];
+        for (int k = 0; t && k < t->wait_count; ++k)
+            if (t->wait_objects[k] == o) { loader_state(t, LOADER_BUSY); break; }
+    }
+}
+
+static void loader_join(void_thread *t)
+{
+    pthread_mutex_lock(&wait_lock);
+    for (int i = 0; i < LOADERS; ++i) {
+        if (loaders[i]) continue;
+        pthread_mutex_lock(&loader_lock);
+        static int made;
+        if (!made) {
+            pthread_condattr_t attr;
+            pthread_condattr_init(&attr);
+            pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+            pthread_cond_init(&loader_cond, &attr);
+            pthread_condattr_destroy(&attr);
+            made = 1;
+        }
+        __atomic_store_n(&t->loader, LOADER_IDLE, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&loader_lock);
+        loaders[i] = t;
+        loader_state(t, LOADER_BUSY);
+        break;
+    }
+    pthread_mutex_unlock(&wait_lock);
+}
+
+static void loader_leave(void_thread *t)
+{
+    if (__atomic_load_n(&t->loader, __ATOMIC_RELAXED) == LOADER_NONE) return;
+    pthread_mutex_lock(&wait_lock);
+    loader_state(t, LOADER_IDLE);
+    for (int i = 0; i < LOADERS; ++i) if (loaders[i] == t) loaders[i] = NULL;
+    pthread_mutex_unlock(&wait_lock);
+}
+
+void void_loader_unpack(void)
+{
+    void_thread *t = t_self;
+    if (t && t->guest_owned && t->loader == LOADER_NONE && !t_frame_thread && !loader_is_original()) loader_join(t);
+}
+
+void void_loader_frame(void) { t_frame_thread = t_frame_new = 1; }
+
+/* Sleep(0) on the machine. 1 = the loader had its time. */
+static int loader_turn(void)
+{
+    if (!t_frame_thread) return 0;
+    if (t_frame_new) { t_frame_new = 0; t_frameless_turns = 0; return 0; }
+    if (!atomic_load_explicit(&loader_busy, memory_order_relaxed)) return 0;
+    unsigned ms = 1u << (t_frameless_turns < 3u ? ++t_frameless_turns : 3u);
+    void_blocking_begin();
+    uint64_t start = now_ns(), end = start + (ms < LOADER_TURN_MAX_MS ? ms : LOADER_TURN_MAX_MS) * 1000000ull;
+    struct timespec until = { (time_t)(end / 1000000000u), (long)(end % 1000000000u) };
+    pthread_mutex_lock(&loader_lock);
+    while (atomic_load(&loader_busy) && pthread_cond_timedwait(&loader_cond, &loader_lock, &until) != ETIMEDOUT) {}
+    pthread_mutex_unlock(&loader_lock);
+    t_loader_wait_ns += now_ns() - start;
+    void_blocking_end();
+    return 1;
+}
+
 void_object *void_object_new(int kind, size_t extra)
 {
     void_object *o = (void_object *)calloc(1, sizeof *o + extra);
@@ -672,6 +800,7 @@ void void_object_signal(void_object *o)
 {
     pthread_mutex_lock(&wait_lock);
     o->signaled = 1;
+    loader_signaled(o);
     pthread_cond_broadcast(&wait_cond);
     pthread_mutex_unlock(&wait_lock);
 }
@@ -689,7 +818,8 @@ typedef int (*void_wait_extra)(void *);
 static uint32_t wait_core(int count, void_object **objects, int wait_all, uint32_t timeout,
     void_wait_extra extra, void *extra_arg)
 {
-    uint32_t tid = void_thread_self()->id;
+    void_thread *self = void_thread_self();
+    uint32_t tid = self->id;
     struct timespec deadline;
     if (timeout != INFINITE_) {
         clock_gettime(CLOCK_REALTIME, &deadline);
@@ -725,7 +855,10 @@ static uint32_t wait_core(int count, void_object **objects, int wait_all, uint32
         }
         if (extra && extra(extra_arg)) { result = WAIT_OBJECT_0_ + (uint32_t)count; break; }
         if (!timeout) break;
+        loader_state(self, LOADER_IDLE);
         if (!released) {
+            self->wait_objects = objects;
+            self->wait_count = count;
             void_blocking_begin();
             released = 1;
         }
@@ -736,6 +869,10 @@ static uint32_t wait_core(int count, void_object **objects, int wait_all, uint32
             /* One last check: a signal may have raced the timeout. */
             timeout = 0;
         }
+    }
+    if (released) {
+        self->wait_count = 0;
+        loader_state(self, LOADER_BUSY);
     }
     pthread_mutex_unlock(&wait_lock);
     if (released) void_blocking_end();
@@ -865,11 +1002,14 @@ static void cs_enter(uint32_t cs)
         uint64_t seen = cs_generation;
         __atomic_add_fetch(&cs_waiters, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&cs_lock);
+        void_thread *self = t_self;
+        loader_state(self, LOADER_IDLE);       /* the owner may be the thread that waits for the loader */
         void_blocking_begin();
         pthread_mutex_lock(&cs_lock);
         while (cs_generation == seen) pthread_cond_wait(&cs_cond, &cs_lock);
         __atomic_sub_fetch(&cs_waiters, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&cs_lock);
+        loader_state(self, LOADER_BUSY);
         void_blocking_end();
     }
 }
@@ -937,9 +1077,8 @@ static uint32_t event_op(uint32_t h, int op)
     void_object *o = void_handle_get(h, VOID_OBJ_EVENT);
     if (!o) { void_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
     pthread_mutex_lock(&wait_lock);
-    if (op == 1) { o->signaled = 1; pthread_cond_broadcast(&wait_cond); }
-    else if (op == 0) o->signaled = 0;
-    else { o->signaled = 1; pthread_cond_broadcast(&wait_cond); }
+    if (op) { o->signaled = 1; loader_signaled(o); pthread_cond_broadcast(&wait_cond); }
+    else o->signaled = 0;
     pthread_mutex_unlock(&wait_lock);
     if (op == 2) {
         /* PulseEvent: release current waiters, then reset. */
@@ -1000,6 +1139,7 @@ WINAPI_EXPORT(K32, ReleaseSemaphore, 3)
         return 0;
     }
     o->count += (int)ARG(1);
+    loader_signaled(o);
     pthread_cond_broadcast(&wait_cond);
     pthread_mutex_unlock(&wait_lock);
     if (ARG(2)) MEM32(ARG(2)) = (uint32_t)previous;
@@ -1029,13 +1169,17 @@ WINAPI_EXPORT(K32, WaitForMultipleObjects, 4)
 static void sleep_ms(uint32_t ms)
 {
     if (!ms) {
+        if (loader_turn()) return;
         if (machine_contended()) yield_hook();
         else sched_yield();
         return;
     }
+    void_thread *self = t_self;
+    loader_state(self, LOADER_IDLE);
     void_blocking_begin();
     struct timespec ts = { (time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L };
     while (nanosleep(&ts, &ts) && errno == EINTR) {}
+    loader_state(self, LOADER_BUSY);
     void_blocking_end();
 }
 
@@ -1069,6 +1213,7 @@ static void thread_native_exit(void *arg)
     /* Native exit runs after the guest's detach callbacks and machine leave. */
     void_network_thread_cleanup();
     d3d_rt_thread_cleanup();
+    loader_leave(t);
     thread_storage_release(t);
     pthread_mutex_lock(&wait_lock);
     t->object->signaled = 1;
@@ -1113,9 +1258,124 @@ static unsigned core_putbacks, core_pin_failures;
 static __thread unsigned t_core_epoch, t_core_acquires;
 static __thread int t_pin_attempted, t_pin_failed;
 static __thread uint64_t t_pin_lifecycle;
+/* Recovery is driven by the existing pool monitor, never an acquisition clock.
+ * Only retry_ready is read without the policy lock. Candidates aren't epochs
+ * until one guest has applied and read back a usable fast mask. */
+static _Atomic int core_retry_ready;
+static int core_recovering;
+static cpu_set_t core_retry_pool;
+static unsigned core_retry_failures;
+static uint64_t core_retry_at, core_retry_last, core_retry_lifecycle, core_recovered_at;
+static char core_inject_seen[PROP_VALUE_MAX];
+static unsigned core_inject_left;
+static int core_inject_errno;
 static void core_learn_locked(uint64_t now);
 static void core_summary_locked(uint64_t now);
 static unsigned long long core_mask_bits(const cpu_set_t *mask);
+
+/* QA: adb shell setprop debug.homm5.core_pin_fail N:ERRNO:NONCE.
+ * Only pool pins on resolved non-HyperOS consume it. A changed nonce rearms;
+ * defaults/invalid values are inert. Read at init and by the existing monitor. */
+static void core_injection_read(char *value)
+{
+    value[0] = 0;
+    if (void_perf_hyperos_classification() == 0)
+        __system_property_get("debug.homm5.core_pin_fail", value);
+}
+
+static void core_injection_update_locked(const char *value)
+{
+    if (!strcmp(core_inject_seen, value)) return;
+    snprintf(core_inject_seen, sizeof core_inject_seen, "%s", value);
+    unsigned count = 0;
+    int error = EINVAL;
+    int fields = sscanf(value, "%u:%d", &count, &error);
+    core_inject_left = fields >= 1 && count <= 1000 && (error == EINVAL || error == EPERM) ? count : 0;
+    core_inject_errno = error;
+}
+
+static int core_pool_pin(const cpu_set_t *mask)
+{
+    if (core_inject_left && void_perf_hyperos_classification() == 0) {
+        --core_inject_left;
+        errno = core_inject_errno;
+        return -1;
+    }
+    return sched_setaffinity(0, sizeof *mask, mask);
+}
+
+static void core_retry_schedule_locked(uint64_t now)
+{
+    static const unsigned seconds[] = {5, 15, 30, 60, 120};
+    unsigned step = core_retry_failures < 5 ? core_retry_failures++ : 4;
+    core_retry_last = now;
+    core_retry_at = now + (uint64_t)seconds[step] * UINT64_C(1000000000);
+    atomic_store_explicit(&core_retry_ready, 0, memory_order_release);
+}
+
+/* One restore attempt per guest/epoch even if Android denies it. */
+static void core_restore_locked(void)
+{
+    if (core_android_valid && sched_setaffinity(0, sizeof core_android_mask, &core_android_mask))
+        void_log("[cores] fallback restore failed: %s; periodic pinning stopped", strerror(errno));
+    t_core_epoch = atomic_load(&core_epoch);
+}
+
+static void core_fallback_locked(uint64_t now, const char *reason, int error, const cpu_set_t *requested)
+{
+    cpu_set_t observed;
+    CPU_ZERO(&observed);
+    int readable = sched_getaffinity(0, sizeof observed, &observed) == 0;
+    core_recovering = 1;
+    core_recovered_at = 0;
+    core_retry_lifecycle = void_audio_pause_state();
+    core_retry_schedule_locked(now);
+    big_cores_policy = "android-fallback";
+    if (core_android_valid) big_cores = core_android_mask;
+    else CPU_ZERO(&big_cores);
+    atomic_store(&core_abandoned, 1);
+    atomic_fetch_add_explicit(&core_epoch, 1, memory_order_release);
+    void_log("[cores] fallback: reason=%s errno=%d requested=%llx observed=%llx readback=%d next-retry=%.3f epoch=%u",
+             reason, error, core_mask_bits(requested), core_mask_bits(&observed), readable,
+             (double)core_retry_at / 1e9, atomic_load(&core_epoch));
+    core_restore_locked();
+}
+
+static void core_retry_locked(uint64_t now, uint64_t lifecycle)
+{
+    atomic_store_explicit(&core_retry_ready, 0, memory_order_release);
+    cpu_set_t observed;
+    CPU_ZERO(&observed);
+    int rc = core_pool_pin(&core_retry_pool), error = rc ? errno : 0;
+    int readable = sched_getaffinity(0, sizeof observed, &observed) == 0;
+    if (!rc && !readable) error = errno;
+    int observed_count = 0;
+    for (int i = 0; i < CPU_SETSIZE; ++i) observed_count += CPU_ISSET(i, &observed) != 0;
+    int usable = !rc && readable && observed_count != 0;
+    for (int i = 0; usable && i < CPU_SETSIZE; ++i)
+        if (CPU_ISSET(i, &observed) && !CPU_ISSET(i, &core_retry_pool)) usable = 0;
+    if (!usable) {
+        ++core_pin_failures;
+        core_fallback_locked(now, rc ? "retry-denied" : !readable ? "retry-readback" : "retry-mask", error,
+                             &core_retry_pool);
+        return;
+    }
+    big_cores = core_retry_pool;
+    big_cores_count = 0;
+    for (int i = 0; i < CPU_SETSIZE; ++i) big_cores_count += CPU_ISSET(i, &big_cores) != 0;
+    big_cores_policy = "fast-pool";
+    core_pool_moved = core_recovered_at = now;
+    core_recovering = 0;
+    atomic_store(&core_abandoned, 0);
+    atomic_fetch_add_explicit(&core_epoch, 1, memory_order_release);
+    t_core_epoch = atomic_load(&core_epoch);
+    t_pin_attempted = t_pin_observed_valid = 1;
+    t_pin_failed = 0;
+    t_pin_observed = observed;
+    t_pin_lifecycle = lifecycle;
+    void_log("[cores] recovered: reason=retry-accepted errno=0 requested=%llx observed=%llx next-retry=none epoch=%u",
+             core_mask_bits(&big_cores), core_mask_bits(&observed), atomic_load(&core_epoch));
+}
 
 /* Called on this thread after a successful intentional affinity change.
  * Record the applied (possibly cpuset-restricted) mask, including GLES split
@@ -1222,6 +1482,9 @@ static void big_cores_init(void)
     /* Keep PF9's all-configured-CPU creation scopes. F1 fallback separately
      * captures Android's actual mask before any guest has been pinned. */
     core_android_valid = sched_getaffinity(0, sizeof core_android_mask, &core_android_mask) == 0;
+    char injection[PROP_VALUE_MAX];
+    core_injection_read(injection);
+    core_injection_update_locked(injection); /* pthread_once owns initialization. */
     const char *option = getenv("PORT_OPTION_CORE_FIGHT");
     const char *source = getenv("PORT_OPTION_SOURCE_CORE_FIGHT");
     const char *fight = getenv("VOID_GUEST_CORE_FIGHT"), *force = getenv("VOID_GUEST_CORE_POOL");
@@ -1302,6 +1565,37 @@ static void core_pool_update_locked(const core_cpu *table, uint64_t now)
 /* sysfs I/O always happens outside the policy lock and guest machine. */
 static void core_refresh_once(void)
 {
+    uint64_t now = 0;
+    if (void_perf_hyperos_classification() == 0) {
+        now = now_ns();
+        char injection[PROP_VALUE_MAX];
+        core_injection_read(injection);
+        uint64_t lifecycle = void_audio_pause_state();
+        pthread_mutex_lock(&core_fight_lock);
+        core_injection_update_locked(injection);
+        if (core_recovered_at && now - core_recovered_at >= UINT64_C(120000000000)) {
+            core_retry_failures = 0; /* A stable recovery earns the short initial cooldown again. */
+            core_recovered_at = 0;
+        }
+        if (core_recovering) {
+            if (lifecycle != core_retry_lifecycle && !(lifecycle & 1u)) {
+                uint64_t soon = now + UINT64_C(1000000000);
+                uint64_t floor = core_retry_last + UINT64_C(5000000000);
+                if (soon < floor) soon = floor;
+                if (soon < core_retry_at) {
+                    core_retry_at = soon;
+                    void_log("[cores] retry: reason=foreground errno=0 requested=0 observed=0 next-retry=%.3f",
+                             (double)core_retry_at / 1e9);
+                }
+            }
+            core_retry_lifecycle = lifecycle;
+            core_summary_locked(now);
+            int waiting = !core_android_valid || (lifecycle & 1u) || now < core_retry_at ||
+                atomic_load_explicit(&core_retry_ready, memory_order_relaxed);
+            pthread_mutex_unlock(&core_fight_lock);
+            if (waiting) return;
+        } else pthread_mutex_unlock(&core_fight_lock);
+    }
     core_cpu table[CPU_SETSIZE];
     for (int i = 0; i < core_cpu_count; ++i) {
         table[i] = core_hardware[i];
@@ -1310,6 +1604,23 @@ static void core_refresh_once(void)
     }
     pthread_mutex_lock(&core_fight_lock);
     if (!atomic_load(&core_abandoned)) core_pool_update_locked(table, now_ns());
+    else if (core_recovering && now >= core_retry_at && !(void_audio_pause_state() & 1u) &&
+             !atomic_load_explicit(&core_retry_ready, memory_order_relaxed)) {
+        unsigned char selected[CPU_SETSIZE];
+        int count = (int)core_pool_select(table, (size_t)core_cpu_count, selected);
+        CPU_ZERO(&core_retry_pool);
+        for (int i = 0; i < core_cpu_count; ++i) if (selected[i]) CPU_SET(i, &core_retry_pool);
+        if (count) {
+            /* Publishing one token doesn't change the global policy or epoch. */
+            atomic_store_explicit(&core_retry_ready, 1, memory_order_release);
+            void_log("[cores] retry: reason=trial-ready errno=0 requested=%llx observed=0 next-retry=guest",
+                     core_mask_bits(&core_retry_pool));
+        } else {
+            core_retry_schedule_locked(now);
+            void_log("[cores] retry: reason=no-fast-cpus errno=0 requested=0 observed=0 next-retry=%.3f",
+                     (double)core_retry_at / 1e9);
+        }
+    }
     pthread_mutex_unlock(&core_fight_lock);
 }
 
@@ -1318,7 +1629,7 @@ static void *core_monitor(void *unused)
     (void)unused;
     if (native_worker_original_valid)
         sched_setaffinity(0, sizeof native_worker_original_mask, &native_worker_original_mask);
-    while (!atomic_load(&core_abandoned)) {
+    while (!atomic_load(&core_abandoned) || void_perf_hyperos_classification() == 0) {
         core_refresh_once();
         struct timespec delay = {1, 0};
         while (nanosleep(&delay, &delay) && errno == EINTR) {}
@@ -1433,11 +1744,15 @@ static void pin_guest_thread(void)
      * published epoch, never the mutable mask itself. */
     unsigned epoch = atomic_load_explicit(&core_epoch, memory_order_acquire);
     int current = t_core_epoch == epoch;
+    /* Restored fallback needs neither a clock nor a syscall. Only the monitor
+     * can publish a retry token; the policy lock then selects one guest. */
+    int abandoned = atomic_load(&core_abandoned);
+    if (abandoned && void_perf_hyperos_classification() == 0 && current &&
+        !atomic_load_explicit(&core_retry_ready, memory_order_acquire)) return;
     uint64_t lifecycle = void_audio_pause_state() >> 1;
     int established = t_pin_attempted && current && t_pin_lifecycle == lifecycle;
     uint64_t now = core_fight_mode_value ? now_ns() : 0;
     int sampled = 0, outside = 0;
-    int abandoned = atomic_load(&core_abandoned);
     if (core_fight_mode_value && established && !abandoned) {
         /* At most 100 getcpu syscalls/s in total, shared across every guest
          * thread. Stable kernel clipping and intentional renderer split masks
@@ -1463,6 +1778,13 @@ static void pin_guest_thread(void)
     if (core_fight_mode_value) core_summary_locked(now);
     if (core_fight_mode_value == 2 && !game_thread_fights.sticky) core_learn_locked(now);
     if (atomic_load(&core_abandoned)) {
+        if (core_recovering && (void_audio_pause_state() & 1u))
+            atomic_store_explicit(&core_retry_ready, 0, memory_order_release);
+        if (core_recovering && atomic_load_explicit(&core_retry_ready, memory_order_relaxed)) {
+            core_retry_locked(now, lifecycle);
+            pthread_mutex_unlock(&core_fight_lock);
+            return;
+        }
         /* Apply Android's mask at most once per thread, including new guests.
          * A denied restore is logged and never retried periodically. */
         if (t_core_epoch != atomic_load(&core_epoch)) {
@@ -1487,7 +1809,8 @@ static void pin_guest_thread(void)
         pthread_mutex_unlock(&core_fight_lock);
         return;
     }
-    int rc = sched_setaffinity(0, sizeof big_cores, &big_cores), err = rc ? errno : 0;
+    int rc = !strcmp(big_cores_policy, "fast-pool") ? core_pool_pin(&big_cores) :
+        sched_setaffinity(0, sizeof big_cores, &big_cores), err = rc ? errno : 0;
     pin_checked(rc, err);
     if (!rc) void_guest_affinity_changed();
     if (rc && !t_pin_failed && core_fight_mode_value)
@@ -1506,8 +1829,9 @@ static void pin_guest_thread(void)
             if (!game_thread_fights.sticky && core_fight_note(&game_thread_fights, now)) {
                 core_learn_locked(now);
                 if (!strcmp(big_cores_policy, "fast-pool")) {
-                    rc = sched_setaffinity(0, sizeof big_cores, &big_cores);
-                    pin_checked(rc, rc ? errno : 0);
+                    rc = core_pool_pin(&big_cores);
+                    err = rc ? errno : 0;
+                    pin_checked(rc, err);
                     if (!rc) void_guest_affinity_changed();
                     else ++core_pin_failures;
                     t_pin_failed = rc != 0;
@@ -1516,6 +1840,12 @@ static void pin_guest_thread(void)
             }
         }
         if (rc && game_thread_fights.sticky && !strcmp(big_cores_policy, "fast-pool")) {
+            if (void_perf_hyperos_classification() == 0) {
+                cpu_set_t requested = big_cores;
+                core_fallback_locked(now, "pool-denied", err, &requested);
+                pthread_mutex_unlock(&core_fight_lock);
+                return;
+            }
             atomic_store(&core_abandoned, 1);
             big_cores_policy = "android-fallback";
             if (core_android_valid) big_cores = core_android_mask;

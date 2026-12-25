@@ -3,6 +3,7 @@
  * The APK uses the same initialization through void_game_main. */
 #define _GNU_SOURCE
 #include "host.h"
+#include "session_log.h"
 #include "input.h"
 #include "touch.h"
 #include "touch_combat.h"
@@ -14,6 +15,9 @@
 #include <unistd.h>
 
 int void_modules_start(void);
+void void_shadow_redraw_init(void); /* shadow_redraw.c: the static shadow countdown */
+void void_map_warmup_init(void); /* map_warmup_native.c: the warm-up behind a map load */
+void void_first_open_tooltip_init(void); /* first_open_tooltip.c: the layout of a tooltip's text */
 void void_highlight_init(void);   /* highlight.c: the map's object highlight without its per-frame rebuild */
 void void_log_system_info(void);  /* core.c: the device and the engine build */
 
@@ -245,6 +249,7 @@ void void_process_exit(uint32_t code, int run_detach)
         exiting = 1;
         void_modules_detach_all(1);
     }
+    void_session_finish();
     void_log("[void] process exit %u", code);
     void_log_flush();
 #ifdef VOID_ANDROID_APP
@@ -270,6 +275,9 @@ int void_game_main(const char *game, const char *data, const char *images, int s
     void_threads_init();
     void_dispatch_init();
     if (!void_files_init(game, data)) return 66;
+    void_shadow_redraw_init();      /* hooks beside those of void_dispatch_init; its marker file needs the data folder */
+    void_map_warmup_init();         /* the warm-up behind a map load, CGameView slot 0x50 (map_warmup_native.c) */
+    void_first_open_tooltip_init(); /* a tooltip's unchanged text is not laid out again (first_open_tooltip.c) */
     void_files_std_init();
     if (!void_modules_init(images)) return 67;
     void_machine_enter();

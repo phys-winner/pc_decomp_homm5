@@ -10,7 +10,11 @@ import unittest
 import zipfile
 import zlib
 
-from test_texconv import ROOT, OUT, build_probe, dds, DXT1, DXT3, later, run
+from test_texconv import ROOT, build_probe, dds, DXT1, DXT3, later, run
+
+# Each module owns its compiler objects and executable; Windows forbids
+# starting the probe while another module's linker is rewriting it.
+OUT = ROOT / "build/tests/texconv-banks"
 
 
 def pak_path(root, bank):
@@ -28,7 +32,7 @@ def converted_path(root, bank):
 class TextureBankTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.exe = build_probe()
+        cls.exe = build_probe(OUT)
 
     def fixture(self):
         temporary = tempfile.TemporaryDirectory(prefix='banks-', dir=OUT)

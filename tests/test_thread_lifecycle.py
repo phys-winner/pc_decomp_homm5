@@ -92,6 +92,7 @@ static uint8_t *inline_payload[INLINE_DEPTH];
 static size_t inline_cap[INLINE_DEPTH];static int inline_depth;
 static void thread_native_exit(void *arg);
 #include "object_release.h"
+static void loader_leave(void_thread *t) { (void)t; }
 #include "cleanup.h"
 #include "binding.h"
 static void_thread *thread_new(uint32_t stack) {

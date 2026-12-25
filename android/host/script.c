@@ -15,6 +15,8 @@
  *   shot                  dump the next presented frame to <data>/frames
  *   depthtrace            CPU-only retained-depth sampler capture (120 frames)
  *   trace                 trace the next frame (see VOID_TRACE_FRAME in d3d9_gl.c)
+ *   pacing <0|1>          the frame limiter below the refresh rate: its timer / display slots (h5r_slots.c)
+ *   switch <part> <n>     node-refresh 0 original, 1 native; trail 0 never, 1 always, 2 by the clock
  *   profile               write the PGO profile (instrumented builds; LLVM_PROFILE_FILE)
  *   quit                  end the process (writing the profile first)
  * '#' starts a comment.
@@ -25,8 +27,88 @@
  * at once; "sleep <seconds>" paces a batch (adb shell "echo 'down 57' >> …"). */
 #include "host.h"
 #include "input.h"
+#include "node_refresh_native.h"
+#include "trail.h"
 #include <time.h>
 #include <unistd.h>
+#include <stdatomic.h>
+#include <math.h>
+
+/* Producer: the developer file reader. Consumer: only the closed-frame guest pump.
+ * No guest registers, variable storage, or profile IO on this input thread. */
+typedef struct { char action[16], name[64], value[64]; } live_setting;
+static pthread_mutex_t live_settings_lock = PTHREAD_MUTEX_INITIALIZER;
+static live_setting live_settings[64];
+static unsigned live_settings_head, live_settings_count;
+_Atomic int void_input_live_pending;
+static int live_settings_enabled;
+void void_port_live_command(const char *action, const char *name, const char *value);
+
+/* Recognized malformed commands are consumed, never interpreted as ordinary input. */
+static int live_setting_enqueue(const char *line)
+{
+    live_setting e = {0};
+    char extra[2];
+    int fields = sscanf(line, "%15s %63s %63s %1s", e.action, e.name, e.value, extra);
+    int set = !strcmp(e.action, "setvar"), get = !strcmp(e.action, "getvar");
+    int apply = !strcmp(e.action, "apply"), sync = !strcmp(e.action, "sync");
+    if (!set && !get && !apply && !sync) return 0;
+    if (!live_settings_enabled || fields != (set ? 3 : apply ? 1 : 2)) {
+        void_log("[live-settings] rejected syntax");
+        return 1;
+    }
+    for (const char *p = e.name; *p; ++p) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '_')) {
+            void_log("[live-settings] rejected name");
+            return 1;
+        }
+    }
+    if (set) {
+        char *end;
+        float number = strtof(e.value, &end);
+        if (!strcmp(e.name, "gfx_resolution") && *end != 'x') end = e.value;
+        /* Resolution is the one graphics string with a nonnumeric token. */
+        if (*end == 'x' && !strcmp(e.name, "gfx_resolution")) {
+            char *tail, *width_end;
+            unsigned long width = strtoul(e.value, &width_end, 10);
+            long height = strtol(end + 1, &tail, 10);
+            if (width_end != end || width < 1 || width > 16384 || height < 1 || height > 16384 ||
+                tail == end + 1 || *tail) end = e.value;
+            else end = tail;
+        }
+        if (end == e.value || *end || !isfinite(number)) {
+            void_log("[live-settings] rejected value");
+            return 1;
+        }
+    }
+    pthread_mutex_lock(&live_settings_lock);
+    if (live_settings_count == 64) void_log("[live-settings] rejected queue-full");
+    else {
+        live_settings[(live_settings_head + live_settings_count++) % 64] = e;
+        atomic_store_explicit(&void_input_live_pending, 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&live_settings_lock);
+    return 1;
+}
+
+/* Called by touch_queue.c only at the ordinary main-device BeginScene seam,
+ * after Present and old-batch release, outside loading/scene/stateblock drawing. */
+void void_input_live_frame(void)
+{
+    /* A bounded snapshot leaves new input for the next frame and prevents reentry. */
+    live_setting events[64];
+    pthread_mutex_lock(&live_settings_lock);
+    unsigned count = live_settings_count;
+    for (unsigned i = 0; i < count; ++i)
+        events[i] = live_settings[(live_settings_head + i) % 64];
+    live_settings_head = (live_settings_head + count) % 64;
+    live_settings_count = 0;
+    atomic_store_explicit(&void_input_live_pending, 0, memory_order_release);
+    pthread_mutex_unlock(&live_settings_lock);
+    for (unsigned i = 0; i < count; ++i)
+        void_port_live_command(events[i].action, events[i].name, events[i].value);
+}
 
 void d3d_request_frame_dump(void);
 void d3d_request_trace(void);
@@ -34,6 +116,10 @@ void d3d_request_depth_trace(void);
 /* Present in a build instrumented for PGO (tools/build_android.py --pgo-generate). */
 extern int __llvm_profile_write_file(void) __attribute__((weak));
 extern void __llvm_profile_set_filename(const char *) __attribute__((weak));
+void h5r_slots_live(int on) __attribute__((weak)); /* the APK's renderers */
+#ifdef H5R_SLOTS_TRACE
+void h5r_slots_trace_write(void);
+#endif
 
 static void write_profile(void)
 {
@@ -146,6 +232,21 @@ static void run_event(const script_event *e)
         void_machine_leave();
     } else if (!strcmp(e->action, "profile")) {
         write_profile();
+    } else if (!strcmp(e->action, "pacing")) {
+        if (h5r_slots_live) h5r_slots_live(e->a);
+    } else if (!strcmp(e->action, "switch")) {      /* a native part and its original by turns within one run (A/B) */
+        static const struct { const char *name; int *value; } parts[] = {
+            {"node-refresh", &void_node_refresh_on}, {"trail", &void_trail_mode},
+        };
+        for (size_t i = 0; i < sizeof parts / sizeof *parts; ++i)
+            if (!strcmp(e->text, parts[i].name)) {
+                __atomic_store_n(parts[i].value, e->b, __ATOMIC_RELAXED);
+                void_log("[script] switch %s %d", e->text, e->b);
+            }
+#ifdef H5R_SLOTS_TRACE
+    } else if (!strcmp(e->action, "pacetrace")) {
+        h5r_slots_trace_write();
+#endif
     } else if (!strcmp(e->action, "quit")) {
         void_log("[script] quit");
         write_profile();
@@ -195,19 +296,26 @@ static void *live_thread(void *arg)
     long offset = 0;
     char pending[512];
     size_t used = 0;
+    int overflow = 0;
     for (;;) {
         FILE *f = fopen(path, "r");
         if (f) {
+            live_settings_enabled = 1;
             if (fseek(f, offset, SEEK_SET) == 0) {
                 int ch;
                 while ((ch = fgetc(f)) != EOF) {
                     ++offset;
                     if (ch != '\n') {
                         if (used + 1 < sizeof pending) pending[used++] = (char)ch;
+                        else overflow = 1;
                         continue;
                     }
                     pending[used] = 0;
                     used = 0;
+                    if (overflow) { overflow = 0; void_log("[live-settings] rejected overlong-line"); continue; }
+                    char *hash = strchr(pending, '#');
+                    if (hash) *hash = 0;
+                    if (live_setting_enqueue(pending)) continue;
                     script_event e;
                     if (!parse_line(pending, &e, 0)) continue;
                     void_log("[live] %s %d %d %d", e.action, e.a, e.b, e.c);

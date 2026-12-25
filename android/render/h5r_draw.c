@@ -6,6 +6,9 @@
  * the bound textures, the pending buffer pages a draw reads. */
 #include "h5r_internal.h"
 #include "h5r_spec.h"
+#include "h5r_geometry.h"
+#include "h5r_gather.h"
+#include "../host/native_mode.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,7 +34,6 @@ h5r_image *h5r_stage_image(h5r_device *d, uint32_t stage)
     if (stage >= 20) return NULL;
     h5r_texture *t = (h5r_texture *)d->st.textures[stage];
     if (!t || !t->has_gpu) return NULL;
-    h5r_texture_flush_uploads(t);
     h5r_image *backing = t->xt_img.backend ? h5r_xt_sample(d, t) : NULL;
     if (backing) return backing;
     if (t->mips_dirty) h5r_texture_generate_mips(t);
@@ -147,6 +149,7 @@ void h5r_ui_release(h5r_device *d)
     ui_image_free(d, &d->ui_tmp);
     d->ui_depth_source = NULL;
     d->ui_active = 0;
+    h5r_ui_cache_release(d);
 }
 
 /* An interface image of w x h in `format` (re)made when it does not match; 0 when it cannot be made. */
@@ -600,6 +603,34 @@ static void trace_draw(h5r_device *d, const h5r_draw *dr)
 }
 
 /* ---------------------------------------------------------------- draw */
+/* The bytes the draw reads from `stream`, when they are known exactly: the vertices of a draw without
+ * indices, or the range stream_pool_indices found in the indices themselves (the game's own min_index and
+ * num_vertices are not trusted). An element may reach past its record, so the last vertex counts to the end
+ * of its farthest element. 0: not known, or outside the buffer; the caller copies everything written. */
+static int stream_range(const h5r_device *d, const h5r_draw *draw, const h5r_decl *decl, uint32_t stream,
+                        uint32_t size, uint32_t *lo_out, uint32_t *hi_out)
+{
+    static const uint8_t widths[] = {4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 8};
+    uint32_t stride = d->st.stream_stride[stream], reach = stride;
+    uint32_t count = draw->indexed ? draw->num_vertices : draw->count;
+    if ((draw->indexed && !draw->range_valid) || !stride || !count) return 0;
+    for (int i = 0; i < decl->count; ++i) {
+        if (decl->el[i].stream != stream) continue;
+        if (decl->el[i].type >= sizeof widths) return 0;
+        uint32_t end = decl->el[i].offset + (uint32_t)widths[decl->el[i].type];
+        if (end > reach) reach = end;
+    }
+    int64_t first = draw->indexed ? (int64_t)draw->min_index + draw->base_vertex : (int64_t)draw->start;
+    int64_t lo = (int64_t)d->st.stream_offset[stream] + first * stride;
+    int64_t hi = lo + (int64_t)(count - 1u) * stride + reach;
+    if (lo < 0 || lo >= (int64_t)size) return 0;
+    *lo_out = (uint32_t)lo;
+    *hi_out = hi > (int64_t)size ? size : (uint32_t)hi;
+    return 1;
+}
+
+extern int h5r_gles_pool_ranges;   /* h5r_gles.c: 0 copies every written page of the pool before each draw */
+
 /* The buffers the draw reads, up to date on the GPU (UP or streamed data: none; indices streamed alone,
  * stream_pool_indices: the vertex buffers). */
 static void flush_streams(h5r_device *d, const h5r_draw *draw)
@@ -627,8 +658,17 @@ static void flush_streams(h5r_device *d, const h5r_draw *draw)
         done |= 1u << stream;
         h5r_buffer *b = (h5r_buffer *)d->st.streams[stream];
         if (!b || b->dirty_lo >= b->dirty_hi) continue;
-        /* the user-geometry pool's draws name vertices anywhere in it: only written pages are dirty */
-        if (b->span_tracked) { h5r_buffer_flush(b, 0, b->size); continue; }
+        /* The user-geometry pool: only written pages are dirty, but whole allocations are marked and the
+         * draws use a part of them (a few quads of the interface's 610 vertices). A draw whose range is
+         * known copies the pages it reads; the others stay dirty for the draw that reads them. A pending
+         * plain lock copies everything: it is over only when no page is dirty (h5r_buffer_flush). */
+        if (b->span_tracked) {
+            uint32_t from, to;
+            if (h5r_gles_pool_ranges && d->be == &h5r_gles_backend && !b->overwrite_pending &&
+                stream_range(d, draw, decl, stream, b->size, &from, &to)) h5r_buffer_flush(b, from, to);
+            else h5r_buffer_flush(b, 0, b->size);
+            continue;
+        }
         uint32_t stride = d->st.stream_stride[stream], offset = d->st.stream_offset[stream];
         if (!stride || !count) { h5r_buffer_flush(b, 0, b->size); continue; }
         uint64_t lo = (uint64_t)offset + (uint64_t)first * stride, hi = lo + (uint64_t)count * stride;
@@ -692,6 +732,21 @@ static int stream_sparse(const uint8_t *src, uint32_t isize, uint32_t count, uin
     int *index32)
 {
     if (count > STREAM_MAX_INDICES) return 0;
+    if (count >= 128u && span <= 8u * count) {
+        static void_native_mode_cache ranked = VOID_NATIVE_MODE_CACHE_INIT;
+        static uint8_t *marks;
+        static uint16_t *ranks;
+        static uint32_t marks_cap, ranks_cap;
+        void *m = grow(marks, &marks_cap, span + 8u), *r = m ? (marks = (uint8_t *)m, grow(ranks, &ranks_cap, span * 2u)) : NULL;
+        void *o = r ? (ranks = (uint16_t *)r, grow(stream_order, &stream_order_cap, count * 4u)) : NULL;
+        if (!o) return 0;
+        stream_order = (uint32_t *)o;
+        if (!void_native_mode_get(&ranked, "gather-order-original", "[gather-order] original=%d (cached for this process)") &&
+            (*unique_out = h5r_gather_rank(src, isize, count, lo, span, marks, ranks, stream_order, (uint16_t *)stream_indices)) != 0) {
+            *index32 = 0;
+            return 1;
+        }
+    }
     /* A far-apart 32-bit draw uses a hash table sized by index count, bounded independently of span. */
     int hashed = span > STREAM_MAX_SPAN;
     uint32_t slots = hashed ? 2u * count : span;
@@ -763,17 +818,139 @@ static int stream_sparse(const uint8_t *src, uint32_t isize, uint32_t count, uin
     return 1;
 }
 
-extern int h5r_gles_direct_ib;
+/* ---------------------------------------------------------------- kept lists of gathered draws (h5r_gather.h) */
+static h5r_gather_cache *gather_lists;
+static uint32_t gather_report = 600;
+
+/* <data>/gather-cache-original = 1: every gathered draw is renumbered and copied again, as before. */
+static h5r_gather_cache *gather_cache(h5r_device *d)
+{
+    static void_native_mode_cache mode = VOID_NATIVE_MODE_CACHE_INIT;
+    if (void_native_mode_get(&mode, "gather-cache-original", "[gather-cache] original=%d (cached for this process)")) return NULL;
+    if (!gather_lists) gather_lists = (h5r_gather_cache *)calloc(1, sizeof *gather_lists);
+    h5r_gather_cache *c = gather_lists;
+    if (c && d->frame >= gather_report) {             /* frames 600, 1200, 2400 ...: a line now and then */
+        gather_report = d->frame * 2u;
+        H5R_LOG("gather cache: %u lists, %u KiB; %u draws from kept lists, %u others, %u gathered anew (no room %u), %u at another place (%u lists, %u KiB), %u kept, %u dropped; %u draws from GPU copies, %u from the vertices of an earlier pass",
+                c->entries, c->bytes >> 10, c->hits, c->misses, c->anew, c->refused, c->shaped, c->shapes, c->shape_bytes >> 10, c->kept, c->dropped, d->gather_placed_draws,
+                d->gather_twice_draws);
+        c->hits = c->misses = c->kept = c->dropped = c->anew = c->refused = c->shaped = 0;
+        d->gather_placed_draws = d->gather_twice_draws = 0;
+    }
+    return c;
+}
+
+/* The kept list this one is a shifted copy of; *lo: its smallest index. *key is 0 when it is not to be looked for.
+ * <data>/gather-shape-original = 1: such a list is renumbered anew. */
+static h5r_shape *gather_shape(h5r_device *d, h5r_gather_cache *c, const uint8_t *raw, uint32_t count, uint32_t isize, uint32_t *key, uint32_t *lo)
+{
+    static void_native_mode_cache mode = VOID_NATIVE_MODE_CACHE_INIT;
+    *key = 0;
+    if (count < H5R_SHAPE_LEAST || void_native_mode_get(&mode, "gather-shape-original", "[gather-shape] original=%d (cached for this process)")) return NULL;
+    *key = h5r_shape_key(raw, count, isize) | 1u;
+    return h5r_shape_find(c, *key, raw, count, isize, d->frame, lo);
+}
+static void gather_shape_keep(h5r_device *d, h5r_gather_cache *c, uint32_t key, const uint8_t *raw, uint32_t count, uint32_t isize,
+    uint32_t lo, uint32_t span, uint32_t unique, int index32)
+{
+    ++c->anew;
+    if (key && h5r_gather_again(c->shape_key, c->shape_frame, key, d->frame))
+        (void)h5r_shape_keep(c, key, raw, count, isize, d->frame, lo, span, unique, index32, stream_indices, stream_order);
+}
+
+/* Keeps a renumbered list, when the same one was drawn a moment ago. */
+static h5r_gather *gather_keep(h5r_device *d, h5r_gather_cache *c, uint32_t key, const h5r_buffer *vb, const uint8_t *raw,
+    const h5r_draw *draw, uint32_t isize, int32_t base, uint32_t stride, uint32_t offset, uint32_t lo, uint32_t span,
+    uint32_t unique, int index32, const uint8_t *out, const uint32_t *order)
+{
+    static uint32_t *runs, runs_cap;
+    static uint64_t *bits;
+    static uint32_t bits_cap;
+    if (!h5r_gather_again(c->seen_key, c->seen_frame, key, d->frame)) return NULL;
+    uint32_t n = 0;
+    if (vb->page_stamps) {
+        uint32_t pages = (vb->size - 1u) / H5R_STAMP_PAGE + 1u, had = bits_cap;
+        void *r = grow(runs, &runs_cap, unique * 2u * 8u);     /* at most two pages, so two runs, a vertex */
+        if (!r) return NULL;
+        runs = (uint32_t *)r;
+        r = grow(bits, &bits_cap, (pages + 63u) / 64u * 8u);
+        if (!r) return NULL;
+        bits = (uint64_t *)r;
+        if (bits_cap != had) memset(bits, 0, bits_cap);
+        n = h5r_gather_runs(order, unique, (uint64_t)offset + (uint64_t)((int64_t)base + lo) * stride, stride, pages, bits, runs);
+    }
+    h5r_gather *e = h5r_gather_keep(c, key, raw, draw->count, isize, base, stride, offset, vb->serial, d->frame, lo, span, unique, index32,
+                                    out, order, runs, n);
+    c->refused += !e;
+    return e;
+}
+
+/* The draw reads the kept list `e` (its backend copy of the vertices, when it has a current one: gl_draw). */
+static void gather_apply(h5r_draw *draw, const h5r_buffer *vb, h5r_gather *e, int pool)
+{
+    draw->up_vertices = (const uint8_t *)GPTR(vb->shadow) + e->offset + (uint64_t)((int64_t)e->base + e->lo) * e->stride;
+    draw->up_vertex_order = e->order;
+    draw->up_vertex_bytes = e->unique * e->stride;
+    draw->up_stride = e->stride;
+    draw->up_indices = e->out;
+    draw->up_index32 = e->index32;
+    draw->up_index_bytes = e->count * (e->index32 ? 4u : 2u);
+    if (vb->span_tracked) draw->pool_index_span = e->span;
+    if (pool) draw->geometry_class = 2;
+    draw->num_vertices = e->unique;
+    draw->start = 0;
+    draw->base_vertex = 0;
+    draw->min_index = 0;
+    draw->range_valid = 1;
+    draw->gathered = e;
+}
+
+/* debug.homm5.h5r_pool = 2: the kept list against one made now. */
+static void gather_check(h5r_device *d, const uint8_t *src, uint32_t isize, uint32_t count, uint32_t lo, uint32_t span,
+    uint32_t had, int had32, const uint8_t *out, const uint32_t *order)
+{
+    uint32_t unique;
+    int index32;
+    uint8_t *grown = (uint8_t *)grow(stream_indices, &stream_index_cap, count * 4u);
+    if (!grown) return;
+    stream_indices = grown;
+    int same = stream_sparse(src, isize, count, lo, span, &unique, &index32) && unique == had &&
+        index32 == had32 && !memcmp(stream_indices, out, (size_t)count * (index32 ? 4u : 2u)) &&
+        !memcmp(stream_order, order, (size_t)unique * 4u);
+    if (same) return;
+    ++d->pool_mismatch;
+    H5R_LOG("pool mismatch: a kept list of %u indices differs from the one made now (frame %u)", count, d->frame);
+}
+
+/* The smallest and largest of `count` raw indices. */
+static void index_bounds(const uint8_t *src, uint32_t isize, uint32_t count, uint32_t *lo_out, uint32_t *hi_out)
+{
+    uint32_t lo = UINT32_MAX, hi = 0;
+    if (isize == 2) {
+        const uint16_t *in = (const uint16_t *)src;
+        uint16_t low = UINT16_MAX, high = 0;          /* 16-bit lanes: eight indices a step */
+        for (uint32_t i = 0; i < count; ++i) { low = in[i] < low ? in[i] : low; high = in[i] > high ? in[i] : high; }
+        if (count) { lo = low; hi = high; }
+    } else {
+        const uint32_t *in = (const uint32_t *)src;
+        for (uint32_t i = 0; i < count; ++i) { lo = in[i] < lo ? in[i] : lo; hi = in[i] > hi ? in[i] : hi; }
+    }
+    *lo_out = lo;
+    *hi_out = hi;
+}
 
 /* A draw from the user-geometry pool (h5r_pool.c): its vertices are on the GPU already; its indices,
  * from the engine's 128 KiB index ring (refilled with DISCARD every 32 K indices, ~80 times a frame on
  * the map: as GPU copies they were renamed until the frame had to wait), go into the stream ring as they
- * are. The draw keeps its base vertex. */
+ * are. The draw keeps its base vertex.
+ *
+ * GLES gets the exact index range as well. Without it Mali's driver looks for the range itself, in the
+ * ring's coherent mapping, which the CPU does not cache: on Mali-T830 r28 that scan took 74 % of the submit
+ * thread, 24 ms of a 53 ms map frame (2026-12-22). Here the same indices are read from cached memory. */
+extern int h5r_gles_index_copy, h5r_gles_geometry_sample;
+extern uint32_t h5r_gles_place_indices(const void *src, uint32_t isize, uint32_t count, uint32_t *lo, uint32_t *hi);
 static int stream_pool_indices(h5r_device *d, h5r_draw *draw)
 {
-    /* Adreno keeps the dynamic index buffer on a persistent ring (h5r_gles.c) and draws it with
-       glDrawElementsBaseVertex. The per-draw stream copy is the 5 MiB the game thread was paying. */
-    if (h5r_gles_direct_ib) return 0;
     h5r_buffer *ib = (h5r_buffer *)d->st.indices;
     if (!draw->indexed || !ib || !(ib->usage & D3DUSAGE_DYNAMIC) || ib->locks) return 0;
     uint32_t isize = ib->format == 102 ? 4u : 2u;
@@ -783,16 +960,32 @@ static int stream_pool_indices(h5r_device *d, h5r_draw *draw)
     draw->up_index32 = isize == 4;
     draw->up_index_bytes = (uint32_t)bytes;
     draw->start = 0;
+    if (d->be != &h5r_vulkan_backend && !draw->range_valid && draw->count) {
+        uint32_t lo = 0, hi = UINT32_MAX;
+        /* The copy into the ring reads every index once more: the range is found there. The measured windows
+         * of the gather choice time the copy in gl_draw and keep the two passes. */
+        if (d->be == &h5r_gles_backend && h5r_gles_index_copy && !h5r_gles_geometry_sample) {
+            draw->up_index_at = h5r_gles_place_indices(draw->up_indices, isize, draw->count, &lo, &hi);
+            draw->up_index_placed = draw->up_index_at != UINT32_MAX;
+        }
+        if (!draw->up_index_placed) index_bounds(draw->up_indices, isize, draw->count, &lo, &hi);
+        if (hi != UINT32_MAX) {                       /* a span of 2^32 has no count */
+            draw->min_index = lo;
+            draw->num_vertices = hi - lo + 1u;
+            draw->range_valid = 1;
+        }
+    }
     return 1;
 }
 
 static int sparse_span(uint32_t span, uint32_t count)
 {
-    /* Even if every index is distinct, the driver would reserve more than twice the needed vertices. */
-    return span > 2ull * count + 64u;
+    return h5r_geometry_sparse(span, count);
 }
 
 extern int h5r_gles_compact_pool;
+extern int h5r_gles_geometry_sample;
+extern uint64_t h5r_gles_geometry_cpu_ns(void);
 
 static int stream_dynamic(h5r_device *d, h5r_draw *draw)
 {
@@ -800,8 +993,9 @@ static int stream_dynamic(h5r_device *d, h5r_draw *draw)
     h5r_buffer *vb = (h5r_buffer *)d->st.streams[0];
     int vulkan = d->be == &h5r_vulkan_backend;
     int sparse_only = draw->up_vertices || (vb && (vb->span_tracked || !(vb->usage & D3DUSAGE_DYNAMIC)));
-    /* Use the actual index span for the Mali pool. The guest may declare the entire pool. */
-    int compact_pool = !vulkan && vb && vb->span_tracked && !draw->up_vertices && h5r_gles_compact_pool;
+    /* Scan resident pool indices only during bounded measurement windows. */
+    int compact_pool = !vulkan && vb && vb->span_tracked && !draw->up_vertices &&
+        (h5r_gles_compact_pool || h5r_gles_geometry_sample);
     if (sparse_only && (!draw->indexed ||
         (!compact_pool && (!vulkan || !sparse_span(draw->num_vertices, draw->count))))) return 0;
     if (!decl || !draw->count || (!vb && !draw->up_vertices)) return 0;
@@ -841,14 +1035,22 @@ static int stream_dynamic(h5r_device *d, h5r_draw *draw)
         return 0;
     }
     const uint8_t *src = ib ? (const uint8_t *)GPTR(ib->shadow) + from : draw->up_indices;
-    uint32_t lo = UINT32_MAX, hi = 0;
-    if (isize == 2) {
-        const uint16_t *in = (const uint16_t *)src;
-        for (uint32_t i = 0; i < draw->count; ++i) { if (in[i] < lo) lo = in[i]; if (in[i] > hi) hi = in[i]; }
-    } else {
-        const uint32_t *in = (const uint32_t *)src;
-        for (uint32_t i = 0; i < draw->count; ++i) { if (in[i] < lo) lo = in[i]; if (in[i] > hi) hi = in[i]; }
+    /* A list of the last frames, index for index: its range was checked when it was kept. */
+    h5r_gather_cache *kept = vb && ibytes >= H5R_GATHER_LEAST && (vulkan || (compact_pool && h5r_gles_compact_pool)) ? gather_cache(d) : NULL;
+    uint32_t key = 0;
+    if (kept) {
+        key = h5r_gather_key(src, (uint32_t)ibytes, isize, draw->base_vertex, stride, offset, vb->serial);
+        h5r_gather *e = h5r_gather_find(kept, key, src, draw->count, isize, draw->base_vertex, stride, offset, vb->serial, d->frame);
+        if (e) {
+            if (h5r_pool_mode >= 2) gather_check(d, src, isize, e->count, e->lo, e->span, e->unique, e->index32, e->out, e->order);
+            gather_apply(draw, vb, e, compact_pool);
+            return 2;
+        }
     }
+    uint32_t lo = 0, hi, shape_key = 0;
+    h5r_shape *shape = kept ? gather_shape(d, kept, src, draw->count, isize, &shape_key, &lo) : NULL;
+    if (shape) hi = lo + (shape->span - 1u);
+    else index_bounds(src, isize, draw->count, &lo, &hi);
     int64_t first = (int64_t)draw->base_vertex + lo, last = (int64_t)draw->base_vertex + hi;
     uint64_t capacity = vb ? (offset < vb->size ? (vb->size - offset) / stride : 0)
                            : (uint64_t)draw->min_index + draw->num_vertices;
@@ -865,10 +1067,18 @@ static int stream_dynamic(h5r_device *d, h5r_draw *draw)
         draw->num_vertices = span;
     }
     int sparse = sparse_span(span, draw->count);
+    if (compact_pool) {
+        draw->geometry_class = sparse ? 2 : 1;
+        /* Time the ordinary resident dispatch that is used between samples.
+         * Its diagnostic scan must not introduce a range-call A/B of its own. */
+        if (!h5r_gles_compact_pool) return 0;
+    }
+    draw->range_valid = compact_pool;
     if (sparse_only && !sparse) return 0;
     uint8_t *grown = (uint8_t *)grow(stream_indices, &stream_index_cap, draw->count * 4u);
     if (!grown) return 0;
     stream_indices = grown;
+    const uint8_t *indices = stream_indices;
     const uint8_t *base = vb ? (const uint8_t *)GPTR(vb->shadow) + offset : draw->up_vertices;
     base += (uint64_t)first * stride;
     uint64_t dense_bytes = (uint64_t)span * stride;
@@ -891,31 +1101,35 @@ static int stream_dynamic(h5r_device *d, h5r_draw *draw)
     } else {
         uint32_t unique;
         int index32;
-        if (!stream_sparse(src, isize, draw->count, lo, span, &unique, &index32)) {
+        const uint32_t *order;
+        if (shape) {
+            if (h5r_pool_mode >= 2) gather_check(d, src, isize, draw->count, lo, span, shape->unique, shape->index32, shape->out, shape->order);
+            unique = shape->unique; index32 = shape->index32; indices = shape->out; order = shape->order;
+            draw->shape = shape;
+        } else if (stream_sparse(src, isize, draw->count, lo, span, &unique, &index32)) {
+            order = stream_order;
+        } else {
             stream_reject("a sparse span too large", vb, span);
             return 0;
         }
         uint64_t bytes = (uint64_t)unique * stride;
         if (!stream_fits(bytes, (uint64_t)draw->count * (index32 ? 4u : 2u))) { stream_reject("too many sparse vertices", vb, unique); return 0; }
-        if (vulkan) {
-            draw->up_vertices = base;
-            draw->up_vertex_order = stream_order;
-        } else {
-            /* GLES gathers directly into its mapped stream ring. */
-            draw->up_vertices = base;
-            draw->up_vertex_order = stream_order;
-        }
+        if (kept && !shape) gather_shape_keep(d, kept, shape_key, src, draw->count, isize, lo, span, unique, index32);
+        if (kept) gather_keep(d, kept, key, vb, src, draw, isize, draw->base_vertex, stride, offset, lo, span, unique, index32, indices, order);
+        draw->up_vertices = base;                     /* gathered by the backend, on its way to the GPU */
+        draw->up_vertex_order = order;
         draw->up_vertex_bytes = (uint32_t)bytes;
         draw->up_index32 = index32;
         draw->num_vertices = unique;
     }
     draw->up_stride = stride;
-    draw->up_indices = stream_indices;
+    draw->up_indices = indices;
     draw->up_index_bytes = draw->count * (draw->up_index32 ? 4u : 2u);
     /* the copies start at the draw's first vertex and index */
     draw->start = 0;
     draw->base_vertex = 0;
     draw->min_index = 0;
+    draw->range_valid = 1;
     return compact ? 2 : 1;
 }
 
@@ -945,6 +1159,7 @@ void h5r_draw_primitive(h5r_device *d, uint32_t type, uint32_t start, uint32_t p
         /* the player's UI filter for the interface's quads (d3d9_gl.c ui_filter_for_draw) */
         int f = d3d_gl_ui_filter_for_draw();
         draw.ui_filter = f == 0 ? H5R_UI_NEAREST : f == 2 ? H5R_UI_CUBIC : f == 3 ? H5R_UI_EASU : H5R_UI_OFF;
+        if (f == 4) draw.ui_filter = H5R_UI_SGSR; /* UIFILTER1_SGSR: append, keep zoom mode 4 */
     }
     /* port_battle_blur (h5r_blur.c): transition targets, their layers (parts, zoom filter), smoothed
        render targets; before the fixed-function key, which takes the filter */
@@ -975,11 +1190,16 @@ void h5r_draw_primitive(h5r_device *d, uint32_t type, uint32_t start, uint32_t p
             draw.up_index_bytes = draw.count * (up_index32 ? 4u : 2u);
         }
     }
+    /* filtered quads that did not change read their kept texels (h5r_ui_cache.c) */
+    if (draw.ui_filter && h5r_ui_cache_draw(d, &draw)) goto drawn;
     const h5r_buffer *vb = (const h5r_buffer *)d->st.streams[0];
     int pooled = !up_vertices && vb && vb->span_tracked;
     int pool_first = pooled && d->be == &h5r_vulkan_backend && h5r_vk_prefers_pool_indices();
     int pool_indices = pool_first && vb->backend && !vb->locks && stream_pool_indices(d, &draw);
+    int measure = pooled && d->be == &h5r_gles_backend && h5r_gles_geometry_sample;
+    uint64_t geometry_start = measure ? h5r_gles_geometry_cpu_ns() : 0;
     int streamed = pool_indices ? 1 : stream_dynamic(d, &draw);
+    if (measure) draw.geometry_prepare_ns = h5r_gles_geometry_cpu_ns() - geometry_start;
     if (!streamed && pooled && !pool_first) pool_indices = streamed = stream_pool_indices(d, &draw);
     if (draw.pool_index_span) {
         ++d->pool_range_draws;
@@ -1009,6 +1229,7 @@ void h5r_draw_primitive(h5r_device *d, uint32_t type, uint32_t start, uint32_t p
     if (h5r_trace_frame) trace_draw(d, &draw);
     if (draw.ps && draw.ps->shadow_pcf) log_shadow_atlas(d, draw.ps);
     d->be->draw(d, &draw);
+drawn:
     h5r_xt_drawn(d);
     h5r_xt_draw_done(d);
     ++d->frame_draws;

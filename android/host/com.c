@@ -1,10 +1,39 @@
 /* Guest COM object plumbing. */
 #include "com.h"
+#include "native_mode.h"
 
 #define MAX_OBJECTS 65536
 static void *objects[MAX_OBJECTS];
 static uint32_t object_hint = 1;
 static pthread_mutex_t com_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* The host object's address stands in the guest object behind its index, in the cache line the caller has just read the
+ * vtable from. The tables below cost two reads that miss (1.4 % of the game's thread on the map of 1.6, a Mali-G76 phone,
+ * 2026-12-24). The word is mixed with the object's own address, so other memory gives no address between the lowest and
+ * the highest object made so far, and whatever does is still asked for its guest address.
+ * The file com-direct-original with 1 keeps to the tables. */
+static int com_direct;
+static uint64_t com_lowest = UINT64_MAX, com_highest;
+static inline uint64_t com_mix(uint32_t guest) { return (uint64_t)guest * 0x9E3779B97F4A7C15ull; }
+static inline void *com_direct_host(uint32_t guest)
+{
+    uint64_t word;
+    memcpy(&word, GPTR(guest + 8u), sizeof word);
+    word ^= com_mix(guest);
+    return word & 7u || word < com_lowest || word > com_highest ? NULL : (void *)(uintptr_t)word;
+}
+static void com_direct_set(uint32_t guest, const void *object)
+{
+    const uint64_t word = (uint64_t)(uintptr_t)object;
+    if (word) {                                       /* before the guest can know the object */
+        pthread_mutex_lock(&com_lock);
+        if (word < com_lowest) com_lowest = word;
+        if (word > com_highest) com_highest = word;
+        pthread_mutex_unlock(&com_lock);
+    }
+    const uint64_t mixed = word ^ com_mix(guest);
+    memcpy(GPTR(guest + 8u), &mixed, sizeof mixed);
+}
 
 uint32_t void_com_vtable(void_com_class *cls)
 {
@@ -21,7 +50,10 @@ uint32_t void_com_vtable(void_com_class *cls)
 
 uint32_t void_com_wrap(void_com_object *object, void_com_class *cls, uint32_t extra_guest)
 {
+    static void_native_mode_cache tables = VOID_NATIVE_MODE_CACHE_INIT;
+    const int direct = !void_native_mode_get(&tables, "com-direct-original", "[com] direct original=%d (cached for this process)");
     pthread_mutex_lock(&com_lock);
+    com_direct = direct;
     uint32_t index = 0;
     for (uint32_t n = 0; n < MAX_OBJECTS; ++n) {
         uint32_t i = (object_hint + n) % MAX_OBJECTS;
@@ -31,9 +63,10 @@ uint32_t void_com_wrap(void_com_object *object, void_com_class *cls, uint32_t ex
     objects[index] = object;
     object_hint = index + 1;
     pthread_mutex_unlock(&com_lock);
-    uint32_t guest = void_galloc(8u + extra_guest);
+    uint32_t guest = void_galloc(16u + extra_guest);
     MEM32(guest) = void_com_vtable(cls);
     MEM32(guest + 4) = index;
+    com_direct_set(guest, object);
     object->cls = cls;
     object->guest = guest;
     object->refs = 1;
@@ -42,6 +75,10 @@ uint32_t void_com_wrap(void_com_object *object, void_com_class *cls, uint32_t ex
 
 void *void_com_host(uint32_t guest)
 {
+    if (com_direct && guest >= 0x10000u && guest <= 0xFFFFFFF0u) {
+        void *object = com_direct_host(guest);
+        if (object && ((void_com_object *)object)->guest == guest) return object;
+    }
     /* The last objects looked up, by guest address (a frame's COM calls name a few hundred objects; the
      * readability check and the guest's index cost 1.35 % of the game's thread on the map, the test tablet
      * 2026-11-21; every edition since 2026-11-22). A hit is still checked against the object table, which a
@@ -73,6 +110,7 @@ uint32_t void_com_release(void_com_object *object)
     pthread_mutex_unlock(&com_lock);
     MEM32(guest) = 0;
     MEM32(guest + 4) = 0;
+    com_direct_set(guest, NULL);
     void_gfree(guest);
     if (object->destroy) object->destroy(object);
     else free(object);

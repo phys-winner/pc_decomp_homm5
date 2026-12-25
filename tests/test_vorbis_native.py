@@ -23,18 +23,25 @@ class VorbisNative(unittest.TestCase):
             if not sources.exists():
                 self.skipTest("local FMOD lifts unavailable")
             calls = entries = 0
+            seen = set()
             for source in sources.glob("*.c"):
                 original = source.read_bytes()
-                if b"sub_1103A40A" not in original:
+                if not any(name in original for name in native_routes.VORBIS_ROUTES):
                     continue
                 transformed, c, e = native_routes.apply_native_routes(
                     original, edition, module="fmod", dispatch=source.name == "recomp_dispatch.c",
                     groups=("vorbis_mdct",))
-                self.assertNotIn(b"RECOMP_CALL(sub_1103A40A)", transformed)
-                self.assertIn(b"vorbis_mdct_route", transformed)
+                for name, route in native_routes.VORBIS_ROUTES.items():
+                    self.assertNotIn(b"RECOMP_CALL(" + name + b")", transformed)
+                    self.assertNotIn(b", " + name + b"},", transformed)
+                    if route + b"}" in transformed or b"RECOMP_CALL(" + route + b")" in transformed:
+                        seen.add(route)
                 calls += c
                 entries += e
-            self.assertEqual((calls, entries), (1, 1))
+            # one row each; direct calls: ov_read 3, the overlap-add 6 + 3 (labelled bodies of its two callers), the transform 1
+            self.assertEqual(entries, len(native_routes.VORBIS_ROUTES))
+            self.assertEqual(seen, set(native_routes.VORBIS_ROUTES.values()))
+            self.assertEqual(calls, 13)
         build = (ROOT / "tools/build_android.py").read_text()
         self.assertNotIn("sub_1103A40A", build)
         self.assertIn('"-ffp-contract=off"', build)

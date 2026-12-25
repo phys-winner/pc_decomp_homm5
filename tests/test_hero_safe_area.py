@@ -52,7 +52,7 @@ int main(void){
   MEMF(0x30A4)=80;MEMF(0x30A8)=64;
   for(unsigned mode=0;mode<4;++mode){
    MEM32(0x309C)=mode;MEM32(0x3094)=mode;
-   scale_place_safe(safe_root,0x3000,parent,parent,w,h,position,size,shift);
+   scale_place_safe(0,safe_root,0x3000,parent,parent,w,h,position,size,shift);
    for(int axis=0;axis<2;++axis){
     float lo=position[axis]+shift[axis],view=axis?h:w;
     /* Every edition: on an unreduced axis the inset root's native layout moves
@@ -64,7 +64,7 @@ int main(void){
   }
   /* The same placement on an unrelated modal root is not translated/inset. */
   float plain[4]={0,0,w,h};MEM32(0x309C)=MEM32(0x3094)=0;
-  scale_place_safe(safe_root+0x1000,0x3000,plain,plain,w,h,position,size,shift);
+  scale_place_safe(0,safe_root+0x1000,0x3000,plain,plain,w,h,position,size,shift);
   near(position[0]+shift[0],0);near(position[1]+shift[1],0);
  }
  /* Live HoF UI100 regression: HeroPage_Self is a structural 396x768 page
@@ -82,7 +82,7 @@ int main(void){
   memcpy(safe_active,edge,sizeof edge);
   float parent[4]={edge[0]+7,edge[1]+9,fmaxf(w,1024)-edge[2]+7,fmaxf(h,768)-edge[3]+9};
   float position[2],size[2],shift[2];
-  scale_place_safe(safe_root,0x3000,parent,parent,w,h,position,size,shift);
+  scale_place_safe(0,safe_root,0x3000,parent,parent,w,h,position,size,shift);
   float native_y=scale_native_position(1,parent[1],parent[3]-parent[1],125,0,768);
   if(h>=767.5f)near(position[1]+shift[1],native_y);
   else near(position[1]+shift[1],edge[1]); /* Keep genuinely reduced-canvas anchoring. */
@@ -266,7 +266,8 @@ class HeroSafeAreaTest(unittest.TestCase):
         signatures = ("static uint32_t scale_read32(", "static float scale_native_position(",
                       "static float scale_clamp(", "static int scale_centred_on_full(", "static float scale_anchor_shift(", "static int scale_named(",
                       "static float scale_size(", "static int scale_safe_screen(", "static void scale_cutout_insets(",
-                      "static int scale_safe_owner(", "void void_touch_safe_area(", "static void scale_place(",
+                      "static int scale_safe_owner(", "void void_touch_safe_area(", "static uint32_t scale_placement(", "static int scale_centred_rect(", "static int scale_holds(",
+                      "static int scale_sheet_rows(", "static void scale_sheet_shift(", "static void scale_place(",
                       "static void scale_place_safe(")
         for edition, hero in {"toe": "00E3584C", "vanilla": "00E13F0C", "hof": "00DE93D4"}.items():
             with self.subTest(edition=edition):
@@ -275,7 +276,9 @@ class HeroSafeAreaTest(unittest.TestCase):
                     self.assertEqual(port_patches.load_contract(edition)["addresses"]["00E3584C"], hero)
                     path, _ = port_patches.adapt_host_source(path, ROOT / "build/tests" / ("hero-safe-" + edition), edition)
                 source = path.read_text(encoding="utf8")
-                actual = "\n".join(function(source, name) for name in signatures)
+                no_modal = "static uint32_t scale_modal_widget(uint32_t stack) { (void)stack; return 0; }\n"
+                rows = re.search(r"static struct \{ uint32_t owner, begin, end, modal;.*?\} sheet_rows;", source, re.S)[0] + "\n"
+                actual = no_modal + rows + "\n".join(function(source, name) for name in signatures)
                 probe = PROBE
                 if edition != "toe":
                     # The probe's screen types are ToE's: this edition's contract maps each to its own class.

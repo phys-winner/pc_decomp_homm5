@@ -44,6 +44,25 @@ EXPECTED = {
 }
 
 
+# Independently pinned hot2 mappings. Optional so either experiment can be
+# applied and A/B tested on its own.
+HOT2_EXPECTED = {
+    "vertex_stream": (("00CF9BE0", "00BE4DB0", "008FEBF0"), "void_vertex_stream_dispatch", "void_vertex_stream", "vertex_stream_native.c"),
+    "index_expand": (("00C362E0", "00B26D30", "00ACC430"), "void_index_native_dispatch", "void_index_native", "index_native.c"),
+    "shade_move": (("0055BA00", "0052F330", "00544180"), "void_shade_move_dispatch", "void_shade_move", "shade_native.c"),
+    "cull": (("00A904D0", "00ADF330", "00BF9B20"), "void_cull_dispatch", "void_cull", "cull_native.c"),
+    "depth_triangles": (("0087E480", "00BC3CB0", "0085F700"), "void_depth_triangles_dispatch", "void_depth_triangles", "depth_sort_native.c"),
+    "depth_order": (("008805C0", "00BC5BA0", "00861860"), "void_depth_order_dispatch", "void_depth_order", "depth_sort_native.c"),
+    "mesh_pick": (("00C86660", "004BF9F0", "00C00960"), "void_mesh_pick_dispatch", "void_mesh_pick", "mesh_pick_native.c"),
+}
+
+
+def hot2_expected(edition):
+    index = ("toe", "vanilla", "hof").index(edition)
+    return [(addresses[index], router, algorithm) for group, (addresses, router, algorithm, _) in HOT2_EXPECTED.items()
+            if group in routes.LATE_ROUTES]
+
+
 class NativeRoutesTest(unittest.TestCase):
     def test_late_targets_leave_original_body_masks_fp_and_host_fallback_unchanged(self):
         for edition, original in SCENE_ENTRIES.items():
@@ -122,12 +141,12 @@ class NativeCatalogTest(unittest.TestCase):
         self.assertEqual(routes.NATIVE_SOURCES, {"scene_native.c", "grid_native.c", "observer_native.c",
             "vector_native.c", "skin_native.c", "leaves_native.c", "curves_native.c", "skin_math_native.c", "object_refs_native.c",
             "vertex_native.c", "dilate_native.c", "ai_turn_native.c", "ai_names_native.c", "ai_undo_native.c",
-            "radix_native.c", "zlib_resource_native.c", "zlib_terrain_native.c", "zlib_terrain_bulk_native.c"})
+            "radix_native.c", "zlib_resource_native.c", "zlib_terrain_native.c", "zlib_terrain_bulk_native.c"} | {record[3] for group, record in HOT2_EXPECTED.items() if group in routes.LATE_ROUTES})
         for edition in ("toe", "vanilla", "hof"):
             records = routes.algorithm_entries(edition)
             # 2026-11-22: the radix pass in every edition (TECHDEBT-LEGACY T22).
-            self.assertEqual(len(records), {"toe": 295, "vanilla": 38, "hof": 40}[edition])
-            self.assertEqual(sum(r["global_route"] for r in records), {"toe":289,"vanilla":32,"hof":33}[edition])
+            self.assertEqual(len(records), {"toe": 295, "vanilla": 38, "hof": 40}[edition] + len(hot2_expected(edition)))
+            self.assertEqual(sum(r["global_route"] for r in records), {"toe":289,"vanilla":32,"hof":33}[edition] + len(hot2_expected(edition)))
             contextual = {"grid_field", "vector_field", "reference_tile_cast", "reference_tile_assign", "reference_release", "reference_virtual_base"}
             if edition == "hof":
                 contextual.add("reference_hof_base")
@@ -172,8 +191,9 @@ class NativeCatalogTest(unittest.TestCase):
                               "void_terrain_byte_crc_dispatch","void_terrain_byte_crc"),
                              ({"toe":"004FACF0","vanilla":"00411CB0","hof":"004E2540"}[edition],
                               "void_terrain_word_crc_dispatch","void_terrain_word_crc")]
+                expected += hot2_expected(edition)
                 count = len(expected)
-                self.assertEqual(count,{"toe":290,"vanilla":33,"hof":34}[edition])
+                self.assertEqual(count,{"toe":290,"vanilla":33,"hof":34}[edition] + len(hot2_expected(edition)))
                 prefix = """
 #include <assert.h>
 #include <stdint.h>

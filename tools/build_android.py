@@ -32,11 +32,21 @@ API = 26
 TARGET = f"aarch64-linux-android{API}"
 OUT = build_root()
 COMMON = ["--target=" + TARGET, "-fno-strict-aliasing", "-fwrapv", "-fvisibility=hidden", "-fPIC",
-          "-ffp-contract=off", "-fno-math-errno", "-g0", "-DRECOMP_X87_WINDOW",
+          "-ffp-contract=off", "-fno-math-errno", "-g0", "-DRECOMP_X87_WINDOW", "-DRECOMP_X87_LEAN",
           "-ffile-prefix-map=" + str(ROOT) + "=."]
 GENERATED_FLAGS = COMMON + ["-O2", "-w", "-DRECOMP_GENERATED_CODE", "-Iandroid/runtime",
                             "-DRECOMP_GUEST_STATE_SEPARATE", "-mllvm", "-basic-aa-separate-storage",
                             "-DRECOMP_GUEST_PROVENANCE"]
+# Code generation of the lifted code (recomp_types.h, tools/guest_addressing.py), each with its own switch
+# (--codegen-off NAME[,NAME] or HOMM5_CODEGEN_OFF): "state": the guest state in one object instead of a
+# global per register; "disp": displacements added in the addressing mode; "stack": ESP as a
+# 64-bit local (needs disp); "x87": one mask for both x87 roundings, the rare modes in calls that keep registers.
+CODEGEN = {"state": "-DRECOMP_STATE_BLOCK", "disp": "-DRECOMP_FLAT_DISP",
+           "stack": "-DRECOMP_WIDE_STACK", "x87": "-DRECOMP_X87_ONE_MASK", "mmx": "-DRECOMP_MMX_INLINE"}
+CODEGEN_HOST = ("state", "x87")   # the host reads the same state and rounds by the same masks
+# True once main() has selected a build: transform_source then writes displacements as macro arguments.
+# Tests and generators that take a lifted body as their oracle keep the plain text.
+GUEST_ADDRESSING = False
 HOST_FLAGS = COMMON + ["-O2", "-std=gnu11", "-Wall", "-Wno-unused-function", "-Wno-unused-variable",
                        "-DRECOMP_TRACE", "-Iandroid/runtime", "-Iandroid/host"]
 # MojoShader (zlib), pinned in dependencies.json; only the profiles the host uses.
@@ -168,6 +178,7 @@ BACKEDGE_HOT_FUNCTIONS = (b"sub_008800B0", b"sub_00C362E0")
 PGO_RETRAIN = (b"sub_009F0DF0", b"sub_00D3E3F6", b"sub_006AFFFE", b"sub_006B0000",
                b"sub_00BD55F0", b"sub_00BD56B0")
 PGO_USE = False
+PGO_GENERATE = False
 # Functions dedup_transform rewrote in this process, and the per-edition counters
 # behind the [dedup] build line. Profile pruning drops REWRITTEN, which main()
 # narrows to the functions this link actually compiles.
@@ -274,7 +285,7 @@ def print_dedup_stats(label):
                 cd_after = counts.get(kind + "_cd_bytes_after", 0)
                 print("[dedup] %s/%s %s constants: groups=%s functions=%s hot=%s cold=%s "
                       "source %s -> %s (%s bytes); candidates=%s skipped small=%s grew=%s "
-                      "eh=%s static=%s exclude=%s shape=%s const=%s hash=%s record=%s values=%s"
+                      "eh=%s static=%s exclude=%s shape=%s const=%s hash=%s record=%s values=%s preserved_hot=%s"
                       % (label, edition, kind, counts.get(kind + "_cd_groups", 0),
                          counts.get(kind + "_cd_functions", 0), counts.get(kind + "_cd_hot_groups", 0),
                          counts.get(kind + "_cd_cold_groups", 0), cd_before, cd_after, cd_before - cd_after,
@@ -283,7 +294,7 @@ def print_dedup_stats(label):
                          counts.get(kind + "_cd_skipped_static", 0), counts.get(kind + "_cd_skipped_exclude", 0),
                          counts.get(kind + "_cd_skipped_shape", 0), counts.get(kind + "_cd_skipped_const", 0),
                          counts.get(kind + "_cd_skipped_hash", 0), counts.get(kind + "_cd_skipped_record", 0),
-                         counts.get(kind + "_cd_skipped_values", 0)),
+                         counts.get(kind + "_cd_skipped_values", 0), counts.get(kind + "_cd_preserved_profile_hot", 0)),
                       flush=True)
             printed = True
     if not printed:
@@ -551,20 +562,25 @@ def call_protocol():
 
 
 _x87_plan = None
+_x87_crt_plan = None
 
 
-def x87_plan():
+def x87_plan(lean=False):
     """Static x87 stack depths (tools/x87_locals.py)."""
-    global _x87_plan
+    global _x87_plan, _x87_crt_plan
+    if not lean:
+        if _x87_crt_plan is None:
+            _x87_crt_plan = X87Plan(protocol_root(EDITION) / "x87.json", edition=EDITION)
+        return _x87_crt_plan
     if _x87_plan is None:
-        _x87_plan = X87Plan(protocol_root(EDITION) / "x87.json", edition=EDITION)
+        _x87_plan = X87Plan(protocol_root(EDITION) / "x87.json", edition=EDITION, lean=True)
     return _x87_plan
 
 
 def configure_edition(edition):
     """Select one engine's inputs; no address summaries cross this boundary."""
     global EDITION, GENERATED, MANIFEST, MODULES, MODULE_IMAGES, OUT
-    global ACTIVE_NATIVE_OVERRIDES, _protocol, _x87_plan
+    global ACTIVE_NATIVE_OVERRIDES, _protocol, _x87_plan, _x87_crt_plan
     global LEGACY_OPTIMIZATIONS
     EDITION = edition
     GENERATED = generated_root(edition, root=ROOT)
@@ -579,7 +595,7 @@ def configure_edition(edition):
         from port_patches import load_contract
         LEGACY_OPTIMIZATIONS = load_contract(edition)["optimizations"]
     _images.clear()
-    _protocol = _x87_plan = None
+    _protocol = _x87_plan = _x87_crt_plan = None
 
 
 # Without per-entry g_cur_func stores, the host's frame pump (BeginScene from
@@ -867,6 +883,9 @@ def transform_source(source, local_xmm):
     """A generated source's bytes and the bytes override_source compiles for it (nothing is written)."""
     original = source.read_bytes()
     text = round_x87_precision(guard_fpu_memory(original))
+    if b"H5_LF_CANONICAL" in text:
+        from fpu_cache import lean_source
+        text = lean_source(text.decode("utf-8")).encode("utf-8")
     if EDITION == "toe":
         text = new_creature_framework(cutscene_projection(text))
     if source.name != "recomp_dispatch.c":
@@ -894,7 +913,9 @@ def transform_source(source, local_xmm):
                 text = localize_backedges(text, tuple(name.encode() for name in LEGACY_OPTIMIZATIONS["backedges"]))
                 text = separate_guest_state(text, tuple(name.encode() for name in LEGACY_OPTIMIZATIONS["guest_state"]))
             text = apply_protocol(text, call_protocol(), module)
-            text = apply_x87(text, x87_plan())
+            text = apply_x87(text, x87_plan(lean=module != "msvcr71"))
+            from x87_locals import fold_status_branches
+            text = fold_status_branches(text)
         if EDITION == "toe":
             text = mark_frame_begin_scene(text)
             if PGO_USE:
@@ -919,21 +940,27 @@ def transform_source(source, local_xmm):
     # and a per-function protocol or x87 edit has already split the group.
     from dedup_transform import cold_set, dedup_source, dedup_constants
     from common_lib import CANDIDATE_MODULES
-    cold = cold_set(ROOT, EDITION, module)
-    text, info = dedup_source(text, cold, _dedup_exclude())
-    note_dedup(module, info, source.name)
-    # Engine modules only; common modules retain the labeled-body pass.
-    # Granny's native seams extract the explicit guest-call closure, including
-    # labeled-body helpers. Constant-group helpers add unrelated guest edges
-    # and break that closure; retain the established labeled-body pass there.
-    if module not in CANDIDATE_MODULES and module != "granny2" and source.name != "recomp_dispatch.c":
-        text, info = dedup_constants(text, cold, _constant_index(), _dedup_exclude(), source.name)
+    # Train canonical bodies once; optimization can choose dedup after merging.
+    if not PGO_GENERATE:
+        cold = cold_set(ROOT, EDITION, module)
+        text, info = dedup_source(text, cold, _dedup_exclude())
         note_dedup(module, info, source.name)
+        # Engine modules only; common modules retain the labeled-body pass.
+        # Granny's native seams extract the explicit guest-call closure, including
+        # labeled-body helpers. Constant-group helpers add unrelated guest edges
+        # and break that closure; retain the established labeled-body pass there.
+        if module not in CANDIDATE_MODULES and module != "granny2" and source.name != "recomp_dispatch.c":
+            text, info = dedup_constants(text, cold, _constant_index(), _dedup_exclude(), source.name)
+            note_dedup(module, info, source.name)
     text = db_path_scan_seam(text, EDITION, module=module)
     text = resource_poll_seam(text, EDITION, module=module)
     text = allocator_check_references(text, EDITION, module=module)
     if module == "game" and source.name != "recomp_dispatch.c":
         text = battle_options_entry(text, EDITION)
+    if GUEST_ADDRESSING and source.name != "recomp_dispatch.c":
+        # Last: every rewrite above matches the plain form.
+        from guest_addressing import fold_addresses
+        text = fold_addresses(text)
     return original, text
 
 
@@ -981,7 +1008,10 @@ def module_yield_every(module, edition=None):
 def module_compile_flags(module):
     # Flags join each object's digest.
     edges = module_yield_every(module)
-    return [f"-DRECOMP_YIELD_EVERY={edges}u"] if edges else []
+    flags = [f"-DRECOMP_YIELD_EVERY={edges}u"] if edges else []
+    if module in ("msvcr71", "msvcr71-x86"):
+        flags.append("-DRECOMP_X87_OBSERVED_STATUS")
+    return flags
 
 
 # The Direct3D 9 layer on OpenGL ES, the DXVK bridge and the D3DX built on that layer. The APK engines
@@ -1001,10 +1031,14 @@ def host_sources(shared=False):
 
 def host_source_flags(source, edition):
     """Keep each integer edition selector local to its host translation unit."""
+    if Path(source).name == "vertex_stream_native.c":
+        return ["-DH5_STREAM_EDITION=" + str(EDITION_IDS.index(edition))]
     if Path(source).name == "lua_vm.c":
         return ["-DLUA_VM_EDITION=" + str(EDITION_IDS.index(edition))]
     if Path(source).name in ("zlib_terrain_native.c", "zlib_terrain_bulk_native.c"):
         return ["-DTERRAIN_CRC_EDITION=" + str(EDITION_IDS.index(edition))]
+    if Path(source).name == "index_native.c":
+        return ["-DH5_INDEX_EDITION=" + str(EDITION_IDS.index(edition))]
     if Path(source).name == "zlib_resource_native.c":
         return ["-DRESOURCE_EDITION=" + str(EDITION_IDS.index(edition))]
     return []
@@ -1142,6 +1176,9 @@ def main():
     parser.add_argument("--protocol-check", action="store_true",
                         help="Validation build (build/arm64-check): full state at every transfer, callee-saved "
                              "and x87 window checks logged as [protocol] / [x87]")
+    parser.add_argument("--codegen-off", metavar="NAMES", default=os.environ.get("HOMM5_CODEGEN_OFF", ""),
+                        help="Comma-separated code generation features to build without, for A/B: " + ", ".join(CODEGEN) +
+                             "; 'all' is the generation before 2026-12-23")
     parser.add_argument("--shader-mods", action="store_true",
                         help="Separate profile for shader mods: link MojoShader and translate Direct3D shader "
                              "bytecode the library lacks on the device (OpenGL ES). The normal APK engine has "
@@ -1201,8 +1238,19 @@ def main():
     # memory plainly (first location on the Redmi Note 8 Pro: 37-43 fps against
     # 33-39 with both off). The upstream modes build in their own directories
     # (build/arm64-globalregs, build/arm64-volatilemem, ...) for A/B runs.
-    global OUT, GENERATED_FLAGS, ACTIVE_NATIVE_OVERRIDES, PGO_USE, SHADER_MODS
+    global OUT, GENERATED_FLAGS, ACTIVE_NATIVE_OVERRIDES, PGO_USE, PGO_GENERATE, SHADER_MODS
+    global GUEST_ADDRESSING, HOST_FLAGS
+    off = {name.strip() for name in args.codegen_off.split(",") if name.strip()}
+    off = set(CODEGEN) if "all" in off else off
+    if off - set(CODEGEN):
+        parser.error("--codegen-off: unknown feature " + ", ".join(sorted(off - set(CODEGEN))))
+    if "disp" in off:
+        off.add("stack")
+    GUEST_ADDRESSING = "disp" not in off
+    GENERATED_FLAGS = GENERATED_FLAGS + [flag for name, flag in CODEGEN.items() if name not in off]
+    HOST_FLAGS = HOST_FLAGS + [CODEGEN[name] for name in CODEGEN_HOST if name not in off]
     PGO_USE = bool(args.pgo_use)
+    PGO_GENERATE = bool(args.pgo_generate)
     SHADER_MODS = bool(args.shader_mods)
     GENERATED_FLAGS = (GENERATED_FLAGS + ([] if args.global_regs else ["-DRECOMP_LOCAL_REGS"]) +
                        ([] if args.volatile_memory else ["-DRECOMP_PLAIN_MEMORY"]))

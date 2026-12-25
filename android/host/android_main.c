@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include "host.h"
 #include "input.h"
+#include "native_mode.h"
 #include "touch.h"
 #include <aaudio/AAudio.h>
 #include <android/native_window.h>
@@ -125,11 +126,74 @@ static void remember_display_size_locked(int w, int h)
     if (w > 0 && h > 0) { display_width = w; display_height = h; }
 }
 
+/* Each size query of a window is a Binder call, and several places ask in every frame. The renderer
+ * measures the window once, at its present, and the size stands until the next one: a resize is seen a
+ * frame later at the most. `measured_serial` is the window it was measured in; another window (or no
+ * present yet) is asked directly. The file window-size-original with 1: every caller asks, as before. */
+static uint32_t measured_serial;               /* 0: none; window_serial starts at 1 */
+
+static int window_size_original(void)
+{
+    static void_native_mode_cache cache = VOID_NATIVE_MODE_CACHE_INIT;
+    return void_native_mode_get(&cache, "window-size-original", "[window] size query original=%d (cached for this process)");
+}
+
+static void measured_locked(uint32_t serial, int w, int h)
+{
+    measured_serial = window && serial == window_serial && w > 0 && h > 0 ? serial : 0;
+    if (measured_serial) remember_display_size_locked(w, h);
+}
+
+/* Before Android 12 every question for the size is a call into the compositor's process, two a frame on the game thread
+ * (0.3 M cycles there and the work on the other side). The surface reports its changes (nativeSurfaceChanged): the renderers
+ * ask for the 30 frames after one, for a window they have not measured yet, and every 64th frame.
+ * The file window-size-each-frame with 1 asks in every frame, as before. */
+static int window_size_asks;                   /* atomic: the UI thread sets it */
+static uint32_t window_size_serial;            /* the renderer's thread only, as the count */
+static unsigned window_size_frames;
+int void_android_window_size_due(uint32_t serial)
+{
+    static void_native_mode_cache cache = VOID_NATIVE_MODE_CACHE_INIT;
+    if (void_native_mode_get(&cache, "window-size-each-frame", "[window] size asked each frame=%d (cached for this process)")) return 1;
+    int asks = __atomic_load_n(&window_size_asks, __ATOMIC_RELAXED);
+    if (serial != window_size_serial) { window_size_serial = serial; window_size_frames = 0; return 1; }
+    if (asks > 0) { __atomic_compare_exchange_n(&window_size_asks, &asks, asks - 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); window_size_frames = 0; return 1; }
+    return ++window_size_frames % 64 == 0;
+}
+JNIEXPORT void JNICALL Java_org_homm5_port_GameActivity_nativeSurfaceChanged(JNIEnv *env, jclass type)
+{
+    (void)env; (void)type;
+    __atomic_store_n(&window_size_asks, 30, __ATOMIC_RELEASE);
+}
+
+/* The renderer has just measured the window it took with `serial` (h5r_gles.c gl_present). */
+void void_android_display_presented(uint32_t serial, int w, int h)
+{
+    if (window_size_original()) return;
+    pthread_mutex_lock(&window_lock);
+    measured_locked(serial, w, h);
+    pthread_mutex_unlock(&window_lock);
+}
+
+/* The same for a renderer whose present does not need the window's size (h5r_device.c). */
+void void_android_display_refresh(void)
+{
+    if (window_size_original()) return;
+    pthread_mutex_lock(&window_lock);
+    uint32_t serial = window_serial;
+    pthread_mutex_unlock(&window_lock);
+    if (!void_android_window_size_due(serial)) return;
+    pthread_mutex_lock(&window_lock);
+    if (window) measured_locked(window_serial, ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
+    pthread_mutex_unlock(&window_lock);
+}
+
 /* Physical dimensions are independent of the game's backbuffer/input size. */
 int void_android_display_size(int *w, int *h)
 {
     pthread_mutex_lock(&window_lock);
-    if (window) remember_display_size_locked(ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
+    if (window && (!measured_serial || measured_serial != window_serial))
+        remember_display_size_locked(ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
     *w = display_width; *h = display_height;
     int valid = *w > 0 && *h > 0;
     pthread_mutex_unlock(&window_lock);
@@ -328,8 +392,9 @@ static int map_touch_point(float x, float y, float dx, float dy,
     void_input_screen_size(&w, &h);
     pthread_mutex_lock(&window_lock);
     int present = window != NULL;
-    float sw = window ? (float)ANativeWindow_getWidth(window) : (float)w;
-    float sh = window ? (float)ANativeWindow_getHeight(window) : (float)h;
+    float sw = (float)w, sh = (float)h;
+    if (window && measured_serial == window_serial) { sw = (float)display_width; sh = (float)display_height; }
+    else if (window) { sw = (float)ANativeWindow_getWidth(window); sh = (float)ANativeWindow_getHeight(window); }
     pthread_mutex_unlock(&window_lock);
     if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0) {
         *gx = *gy = *gdx = *gdy = 0;
@@ -783,6 +848,23 @@ void void_android_settings_changed(int which, float value)
     if (attached && (*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK) return;
     if (!env) return;
     jmethodID callback = (*env)->GetStaticMethodID(env, (jclass)activity, "onPortSetting", "(IF)V");
+    if (callback) (*env)->CallStaticVoidMethod(env, (jclass)activity, callback, (jint)which, (jfloat)value);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        void_log("[port] Java settings callback failed");
+    }
+    if (attached) (*jvm)->DetachCurrentThread(jvm);
+}
+
+/* Developer settings keep UI/display effects without saving startup seeds. */
+void void_android_settings_preview(int which, float value)
+{
+    if (!jvm || !activity) return;
+    JNIEnv *env = NULL;
+    int attached = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED;
+    if (attached && (*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK) return;
+    if (!env) return;
+    jmethodID callback = (*env)->GetStaticMethodID(env, (jclass)activity, "onPortSettingPreview", "(IF)V");
     if (callback) (*env)->CallStaticVoidMethod(env, (jclass)activity, callback, (jint)which, (jfloat)value);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);

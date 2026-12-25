@@ -346,6 +346,11 @@ TOKEN = re.compile(rb'fp_push_i64\(|fp_push\(|fp_pop\(\)|fp_xch\(|_st\[(\d+)\]|g
                    rb'void_fpu_remainder|fp_push_impl|fp_pop_impl|h5_fpu_cache\w*)\b')
 CALL_START = re.compile(rb'RECOMP_(?:CALL_P|ICALL_P|CALL|ICALL)\(')
 SKIP_BODY = (b'RECOMP_EH_ENTER', b'h5_fpu_cache', b'H5_FPU_CACHE', b'void_fpu_remainder', b'lift32_', b'fp_occupy(')
+LEAN_SKIP_BODY = SKIP_BODY[:4]
+LEAN_HELPERS = {b'lift32_divide', b'lift32_imul', b'lift32_read', b'lift32_write',
+                b'lift32_fist_status', b'lift32_fist', b'lift32_fist_st0',
+                b'lift32_shadow_sign', b'lift32_status', b'lift32_fnclex',
+                b'lift32_mmx_pmaxsw'}
 
 
 def slot(n):
@@ -372,9 +377,10 @@ def matching(text, start):
 
 
 class Rewriter:
-    def __init__(self, low):
+    def __init__(self, low, lean=False):
         self.low = low          # lowest slot index that exists (-c)
         self.used = set()
+        self.lean = lean
 
     def use(self, n):
         if n < self.low:
@@ -404,8 +410,8 @@ class Rewriter:
                 if not allow_stack:
                     raise Unsupported('pop inside an operand')
                 n = self.use(depth - 1)
-                out.append(slot(n))
                 depth -= 1
+                out.append(slot(n))
                 pos = m.end()
             elif tok == b'fp_xch(':
                 end = matching(text, m.end())
@@ -425,10 +431,20 @@ class Rewriter:
         return b''.join(out), depth
 
 
-def transform_function(name, body, info):
+def transform_function(name, body, info, lean=False):
     """Rewrite one body; raise Unsupported to leave it on the window."""
-    if any(marker in body for marker in SKIP_BODY):
+    legacy = not lean or not any(marker in body for marker in SKIP_BODY)
+    def boundary(push, original=True):
+        prefix = b'X87_' if legacy and original else b'X87_LEAN_'
+        return prefix + (b'GPUSH' if push else b'GPOP')
+    if any(marker in body for marker in (LEAN_SKIP_BODY if lean else SKIP_BODY)):
         raise Unsupported('excluded body')
+    if lean:
+        helpers = set(re.findall(rb'\blift32_\w+(?=\()', body))
+        if helpers - LEAN_HELPERS:
+            raise Unsupported('unmodelled lean helper: ' + sorted(helpers - LEAN_HELPERS)[0].decode())
+        # Occupancy is deliberately unobservable with a contiguous ABI stack.
+        body = re.sub(rb'\bfp_occupy\([0-7]\)', b'((void)0)', body)
     if not TOKEN.search(body) and not info.get('calls'):
         return None
     c, p = info['c'], info['p']
@@ -437,7 +453,7 @@ def transform_function(name, body, info):
     net = p - c
     if (c or p) and (b'RECOMP_TAIL_P' in body or b'RECOMP_ITAIL' in body or b'RECOMP_RET_JUMP' in body):
         raise Unsupported('x87 interface with a tail exit')
-    rw = Rewriter(-c)
+    rw = Rewriter(-c,lean=lean)
     lines = body.split(b'\n')
     out = []
     depth = 0
@@ -471,26 +487,29 @@ def transform_function(name, body, info):
             end = matching(code, call.end())
             # The call statement ends with ';' right after its parenthesis.
             stmt_end = end + 1 if code[end:end + 1] == b';' else end
-            spill = b''.join(b'X87_GPUSH(%s, %s); ' % (slot(rw.use(k)), islot(k))
-                             for k in range(before - cg, before))
-            fill = b''.join(b' X87_GPOP(%s, %s);' % (slot(rw.use(k)), islot(k))
-                            for k in range(before - cg + pg - 1, before - cg - 1, -1))
+            low = -c if lean else before - cg
+            spill = b''.join(b'%s(%s, %s); ' % (boundary(True,k>=before-cg),slot(rw.use(k)), islot(k))
+                             for k in range(low, before))
+            fill = b''.join(b' %s(%s, %s);' % (boundary(False,k>=before-cg),slot(rw.use(k)), islot(k))
+                            for k in range(before - cg + pg - 1, low - 1, -1))
             code = pre + spill + code[call.start():stmt_end] + fill + code[stmt_end:]
             depth = before - cg + pg
         else:
             code, depth = rw.code(code, depth)
+        if lean:
+            code = code.replace(b'lift32_status()', b'lift32_status_depth(g_fp_top + %d)' % (c + start_depth))
         line = code + tail
         if b'return;' in line and cm is not None and b': ret' in tail:
             if depth != net:
                 raise Unsupported('return depth')
-            push = b''.join(b'X87_GPUSH(%s, %s); ' % (slot(rw.use(k)), islot(k)) for k in range(-c, net))
+            push = b''.join(b'%s(%s, %s); ' % (boundary(True),slot(rw.use(k)), islot(k)) for k in range(-c, net))
             push += b'X87_CHECK_EXIT(0x%08Xu, %d, %d, %d); ' % (int(name[4:], 16), c, p, int(info.get('u', 0)))
             indent = len(line) - len(line.lstrip())
             line = line[:indent] + push + line[indent:]
         out.append(line)
         if not entered and b'RECOMP_ENTER(' in line:
             entered = True
-            pops = b''.join(b'X87_GPOP(%s, %s); ' % (slot(rw.use(k)), islot(k)) for k in range(-1, -c - 1, -1))
+            pops = b''.join(b'%s(%s, %s); ' % (boundary(False),slot(rw.use(k)), islot(k)) for k in range(-1, -c - 1, -1))
             out.append(b'    X87_CHECK_ENTER(); ' + pops)
     if not rw.used:
         return None
@@ -507,11 +526,12 @@ def transform_function(name, body, info):
 
 
 class Plan:
-    def __init__(self, path=X87_JSON, edition='toe'):
+    def __init__(self, path=X87_JSON, edition='toe', lean=False):
         self.info = json.loads(Path(path).read_text())
         if self.info.pop('__edition__', 'toe') != edition:
             raise ValueError('x87 plan belongs to another edition')
         self.stats = Counter()
+        self.lean = lean
 
 
 def apply_x87(text, plan):
@@ -526,7 +546,7 @@ def apply_x87(text, plan):
         new = None
         if info is not None:
             try:
-                new = transform_function(name, body, info)
+                new = transform_function(name, body, info, lean=plan.lean)
                 plan.stats['rewritten' if new is not None else 'no x87'] += 1
             except Unsupported as error:
                 plan.stats['kept: ' + str(error).split(':')[0]] += 1
@@ -536,6 +556,74 @@ def apply_x87(text, plan):
         parts += [text[pos:match.end()], new if new is not None else body]
         pos = end.end()
     return b''.join(parts + [text[pos:]]) if parts else text
+
+
+def fold_status_branches(text):
+    """Use the dominating compare for TEST AH branches; retain AX and lazy flags.
+
+    Only straight compare/status/test sequences qualify. Calls, other condition
+    writers and entries into the middle of a sequence invalidate the capture.
+    Comma assignments and builtins preserve the guest's instrumentation CFG.
+    """
+    def one(body):
+        if b'RECOMP_EH_' in body or b'goto *' in body or b'double _x87_ca' in body:
+            return body
+        lines=body.split(b'\n'); incoming=set(re.findall(rb'(?:goto |&&)(L_[0-9A-F]{8})',body))
+        candidate=None; status=False; mask=None; captures={}; changed=False
+        for i,line in enumerate(lines):
+            label=LABEL_LINE.match(line)
+            if label and b'L_'+label[1] in incoming:
+                candidate=None; status=False; mask=None
+            m=re.search(rb'\b_fpu_cmp\s*=\s*FPU_CMP\(',line)
+            if m:
+                end=matching(line,m.end());args=line[m.end():end-1]
+                nesting=0;split=None
+                for j,c in enumerate(args):
+                    if c==40:nesting+=1
+                    elif c==41:nesting-=1
+                    elif c==44 and nesting==0:split=j;break
+                candidate=(i,m.start(),end,args[:split],args[split+1:]) if split is not None else None
+                status=False;mask=None;continue
+            if candidate is None:continue
+            if re.search(rb'RECOMP_(?:I?CALL|TAIL|ITAIL|RET_JUMP)|\b(?:_fpu_cmp|void_fpu_cmp)\s*=',line):
+                candidate=None;continue
+            cm=re.search(rb'/\* 0x[0-9A-F]{8}: (\w+)\s*(.*?) \*/',line)
+            if not cm:continue
+            op,arg=cm[1],cm[2]
+            if op in (b'call',b'fxam',b'fprem',b'fprem1',b'fninit',b'finit',b'fldenv',b'frstor'):
+                candidate=None;continue
+            if op in (b'fnstsw',b'fstsw'):
+                status=arg==b'ax';mask=None;continue
+            if status and op==b'test' and arg.startswith(b'ah, '):
+                try:mask=int(arg[4:],0)
+                except ValueError:mask=None
+                continue
+            if status and mask in (1,5,0x40,0x41,0x44) and op in (b'jp',b'jpe',b'jnp',b'jpo',b'je',b'jz',b'jne',b'jnz'):
+                args=b'_x87_ca, _x87_cb, %du'%mask
+                if op in (b'jp',b'jpe',b'jnp',b'jpo'):
+                    expr=b'((int)lift32_cmp_parity('+args+b'))'
+                    if op in (b'jnp',b'jpo'):expr=b'!('+expr+b')'
+                else:
+                    test=b'TEST_Z' if op in (b'je',b'jz') else b'TEST_NZ'
+                    expr=test+b'(lift32_cmp_test('+args+b'), 1u)'
+                replaced,n=re.subn(rb'if \(.*\) goto (L_[0-9A-F]{8});',lambda m:b'if ('+expr+b') goto '+m[1]+b';',line,count=1)
+                if n:lines[i]=replaced;captures[candidate[0]]=candidate;changed=True
+                candidate=None;continue
+            if op.startswith(b'j') or op.startswith(b'ret') or status:
+                candidate=None
+        if not changed:return body
+        for i,start,end,a,b in captures.values():
+            line=lines[i]
+            expr=b'(_x87_ca = ('+a+b'), _x87_cb = ('+b+b'), _fpu_cmp = FPU_CMP(_x87_ca, _x87_cb))'
+            lines[i]=line[:start]+expr+line[end:]
+        result=b'\n'.join(lines);at=result.find(b'\n',result.find(b'RECOMP_REGS_LOCALS'))
+        return result[:at+1]+b'    double _x87_ca = 0, _x87_cb = 0;\n'+result[at+1:]
+    parts=[];pos=0
+    for m in FUNCTION_START.finditer(text):
+        end=FUNCTION_END.search(text,m.end())
+        if not end or m.start()<pos:continue
+        parts.extend((text[pos:m.end()],one(text[m.end():end.end()])));pos=end.end()
+    return b''.join(parts+[text[pos:]]) if parts else text
 
 
 if __name__ == '__main__':

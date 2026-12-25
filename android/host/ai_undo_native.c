@@ -53,6 +53,10 @@ extern void sub_00C01130(void);
 int void_port_fast_ai(void);            /* port_settings.c: the fast AI turn option */
 int void_network_started(void);         /* network.c: WinSock started in this process */
 int void_ai_live_original(int cached);  /* ai_turn_native.c: native-ai-live */
+void void_loading_hold_commit(void);    /* undo_snapshot_loading.c */
+#ifdef HOMM5_LEGACY_UI
+void void_undo_terrain_snapshot(void_fn snapshot);
+#endif
 
 #define UNDO_CHUNKLESS 0x00E8D7BCu          /* CChunklessSerializer vtable (00C48D10 builds it) */
 #define UNDO_CRC_SAVER 0x00E93664u          /* CWorldCRCSaver vtable (00CAB350) */
@@ -168,8 +172,14 @@ void void_ai_commit(void)
 void void_ai_full_snapshot(void)
 {
     const uint32_t outer = frames.full_esp;
+    const int pending = ld8(g_ecx + 0x80u) != 0;
     if (!outer) frames.full_esp = g_esp;
+#ifdef HOMM5_LEGACY_UI
+    void_undo_terrain_snapshot(sub_0050C4A0);   /* undo_snapshot_terrain.c: the terrain is summed once, not per object */
+#else
     sub_0050C4A0();
+#endif
+    if (pending) void_loading_hold_commit();
     frames.full_esp = outer;
 }
 

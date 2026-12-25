@@ -6,6 +6,28 @@ from test_static_tls import ROOT, compile_probe
 
 
 class NativeTextureStorageTests(unittest.TestCase):
+    def test_partial_upload_bounds_keep_compressed_edge_blocks(self):
+        source = (ROOT / 'android/render/h5r_objects.c').read_text(encoding='utf8')
+        harness = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "bounds.h"
+int main(void) {
+    uint32_t in[4]={3,5,9,13},out[4];
+    surface_upload_bounds(out,in,10,14,1);
+    assert(out[0]==0 && out[1]==4 && out[2]==10 && out[3]==14);
+    assert(in[0]==3 && in[1]==5 && in[2]==9 && in[3]==13);
+    surface_upload_bounds(out,in,10,14,0);assert(!memcmp(in,out,sizeof in));
+    uint32_t edge[4]={1,1,7,9};surface_upload_bounds(out,edge,2,3,1);
+    assert(out[0]==0 && out[1]==0 && out[2]==2 && out[3]==3);
+    surface_upload_bounds(out,edge,2,3,0);
+    assert(out[0]==1 && out[1]==1 && out[2]==2 && out[3]==3);
+    return 0;
+}
+'''
+        compile_probe('gles_upload_bounds', harness, {'bounds.h': function(source, 'static void surface_upload_bounds(')})
+
     def test_runtime_etc2_is_limited_to_low_ram_without_bc(self):
         source = (ROOT / "android/render/h5r_format.c").read_text(encoding="utf-8")
         policy = function(source, "void h5r_set_bc_support(")
@@ -69,13 +91,8 @@ struct h5r_device { const backend *be; };
 typedef struct {
     h5r_image img; int has_gpu; uint32_t rtype, width, height, levels, format, usage;
     int native_logged, faces; uint32_t *sysmem; const d3d_format *fmt; h5r_device *dev;
-    int mips_dirty, pending;
+    int mips_dirty;
 } h5r_texture;
-/* Staged uploads of the old format are dropped (flush 0) before the storage changes. */
-static unsigned discards;
-static void texture_pending_finish(h5r_texture *t, int flush) {
-    assert(!flush); if (t->pending) ++discards; t->pending = 0;
-}
 static unsigned char memory[128];
 #define GPTR(x) (memory + (x))
 static unsigned creates, destroys, uploads;
@@ -101,6 +118,8 @@ static void texture_upload_rect(h5r_texture *dst, uint32_t face, uint32_t level,
     assert(pitch == d3d_format_pitch(dst->fmt, w));
     assert(*data == 10u + face * 2u + level); ++uploads;
 }
+static unsigned written;
+static void h5r_ui_cache_written(h5r_texture *t) {(void)t; ++written;}
 #include "storage.h"
 int main(void) {
     const d3d_native_format etc2 = {1}, astc = {2};
@@ -120,14 +139,14 @@ int main(void) {
     h5r_update_texture(&src, &dst);
     assert(creates == 1 && destroys == 1 && uploads == 8);
     texture_set_storage(&src, &astc);
-    dst.pending = 1; dst.mips_dirty = 1;
+    dst.mips_dirty = 1;
     expected_native = &astc; h5r_update_texture(&src, &dst);
     assert(creates == 2 && destroys == 2 && uploads == 12);
-    assert(discards == 1 && !dst.pending && !dst.mips_dirty);
-    /* Same storage: pending uploads and mip state are kept. */
-    dst.pending = 1; dst.mips_dirty = 1; h5r_update_texture(&src, &dst);
-    assert(discards == 1 && dst.pending && dst.mips_dirty && uploads == 16);
-    dst.pending = 0; dst.mips_dirty = 0; uploads = 12;
+    assert(!dst.mips_dirty);
+    /* Same storage: mip state is kept. */
+    dst.mips_dirty = 1; h5r_update_texture(&src, &dst);
+    assert(dst.mips_dirty && uploads == 16);
+    dst.mips_dirty = 0; uploads = 12;
     /* An ordinary DDS replaces a converted entry in the engine's LRU pool. */
     texture_set_storage(&src, 0);
     expected_native = 0; h5r_update_texture(&src, &dst);

@@ -3,14 +3,24 @@
 
 /* Byte accesses are defined for every x86 alignment, including plain-memory builds. */
 static inline uint64_t lift32_read(uintptr_t memory, unsigned bytes) {
+#if defined(RECOMP_X87_LEAN) && defined(RECOMP_PLAIN_MEMORY)
+    uint64_t value=0;
+    __builtin_memcpy(&value,(const void *)memory,bytes);
+    return value;
+#else
     const volatile uint8_t *p=(const volatile uint8_t *)memory;
     uint64_t value=0;
     for(unsigned i=0;i<bytes;i++) value |= (uint64_t)p[i]<<(8*i);
     return value;
+#endif
 }
 static inline void lift32_write(uintptr_t memory, uint64_t value, unsigned bytes) {
+#if defined(RECOMP_X87_LEAN) && defined(RECOMP_PLAIN_MEMORY)
+    __builtin_memcpy((void *)memory,&value,bytes);
+#else
     volatile uint8_t *p=(volatile uint8_t *)memory;
     for(unsigned i=0;i<bytes;i++) p[i]=(uint8_t)(value>>(8*i));
+#endif
 }
 
 /* No signed dividend shifts, signed division, or writes before #DE checks. */
@@ -80,7 +90,23 @@ static inline uint64_t lift32_fist_detail(double v, unsigned bits, uint16_t cw, 
     return neg ? -mag : mag;
 }
 static inline uint64_t lift32_fist(double v, unsigned bits, uint16_t cw, unsigned chop) {
+#if defined(RECOMP_X87_LEAN) && defined(__aarch64__)
+    double r;
+    unsigned rc = chop ? 3 : (cw >> 10) & 3;
+    switch (rc) {
+    case 0: __asm__("frintn %d0, %d1" : "=w"(r) : "w"(v)); break;
+    case 1: __asm__("frintm %d0, %d1" : "=w"(r) : "w"(v)); break;
+    case 2: __asm__("frintp %d0, %d1" : "=w"(r) : "w"(v)); break;
+    default: __asm__("frintz %d0, %d1" : "=w"(r) : "w"(v)); break;
+    }
+    double limit = bits == 16 ? 0x1p15 : bits == 32 ? 0x1p31 : 0x1p63;
+    if (!(r >= -limit && r < limit)) return UINT64_C(1) << (bits-1);
+    int64_t q;
+    __asm__("fcvtzs %x0, %d1" : "=r"(q) : "w"(r));
+    return (uint64_t)q;
+#else
     unsigned status; return lift32_fist_detail(v,bits,cw,chop,&status);
+#endif
 }
 static inline uint64_t lift32_fist_st0(double v, int64_t shadow, unsigned bits,
                                      uint16_t cw, unsigned chop) {
@@ -109,6 +135,13 @@ static inline double lift32_fscale(double x, double y) {
 extern uint16_t g_fpu_sw, g_fpu_tw;
 extern unsigned g_fpu_top_bias;
 static inline unsigned lift32_top(void) { return (g_fpu_top_bias-(unsigned)g_fp_top)&7; }
+static inline uint16_t lift32_status_depth(int depth) {
+    unsigned c = void_fpu_cmp >= 0x10000 ? void_fpu_cmp & 0x4700 :
+        void_fpu_cmp == 2 ? 0x4500 : void_fpu_cmp < 0 ? 0x100 : void_fpu_cmp == 0 ? 0x4000 : 0;
+    uint16_t sw=(g_fpu_sw & ~0xff80u) | c | (((g_fpu_top_bias-(unsigned)depth)&7)<<11);
+    if ((sw & 63) & ~g_fpu_cw) sw |= 0x8080;
+    return sw;
+}
 static inline uint16_t lift32_status(void) {
     unsigned c = void_fpu_cmp >= 0x10000 ? void_fpu_cmp & 0x4700 :
         void_fpu_cmp == 2 ? 0x4500 : void_fpu_cmp < 0 ? 0x100 : void_fpu_cmp == 0 ? 0x4000 : 0;
@@ -118,16 +151,33 @@ static inline uint16_t lift32_status(void) {
 }
 static inline void lift32_fnclex(void) { g_fpu_sw &= ~0x80ffu; }
 static inline void lift32_clear_c1(void) {
+#if !defined(RECOMP_X87_LEAN) || defined(RECOMP_X87_OBSERVED_STATUS)
     g_fpu_sw &= ~0x200u;
     if(void_fpu_cmp>=0x10000)void_fpu_cmp &= ~0x200;
+#endif
 }
 static inline void lift32_occupy(uint16_t *tags,int *depth,unsigned *bias,unsigned index) {
+#ifdef RECOMP_X87_LEAN
+    (void)tags; (void)depth; (void)bias; (void)index;
+#ifdef RECOMP_X87_OBSERVED_STATUS
+    lift32_clear_c1();
+#endif
+#else
     unsigned p=(*bias-(unsigned)*depth+index)&7;
     if(((*tags>>(2*p))&3)==3) { ++*depth; *bias=(*bias+1)&7; }
     *tags &= ~(3u<<(2*p));
     lift32_clear_c1();
+#endif
 }
+#ifdef RECOMP_X87_LEAN
+#ifdef RECOMP_X87_OBSERVED_STATUS
+#define fp_occupy(i) lift32_clear_c1()
+#else
+#define fp_occupy(i) ((void)0)
+#endif
+#else
 #define fp_occupy(i) lift32_occupy(&g_fpu_tw,&_fp_top,&g_fpu_top_bias,(i))
+#endif
 static inline void lift32_shadow_sign(int64_t *slot, unsigned absolute) {
     lift32_clear_c1();
     int64_t s=*slot;
@@ -135,15 +185,22 @@ static inline void lift32_shadow_sign(int64_t *slot, unsigned absolute) {
 }
 static inline uint64_t lift32_fist_status(double v, int64_t shadow, unsigned bits,
                                         uint16_t cw, unsigned chop) {
+#if defined(RECOMP_X87_LEAN) && !defined(RECOMP_X87_OBSERVED_STATUS)
+    return lift32_fist_st0(v,shadow,bits,cw,chop);
+#else
     unsigned status=0;
     uint64_t q;
+#ifndef RECOMP_X87_LEAN
     if (((g_fpu_tw>>(2*lift32_top()))&3)==3) {
         status=0x41; q=UINT64_C(1)<<(bits-1);
-    } else if (bits==64 && shadow && v==(double)shadow) q=(uint64_t)shadow;
+    } else
+#endif
+    if (bits==64 && shadow && v==(double)shadow) q=(uint64_t)shadow;
     else q=lift32_fist_detail(v,bits,cw,chop,&status);
     uint16_t sw=(lift32_status() & ~0x200u) | status;
     g_fpu_sw=sw; void_fpu_cmp=0x10000|(sw&0x4700);
     return q;
+#endif
 }
 static inline void lift32_fninit(void) {
     /* FINIT changes metadata, never the physical register file. */
@@ -161,6 +218,17 @@ static inline void lift32_fninit(void) {
 #endif
 }
 static inline uint16_t lift32_tags(void) {
+#ifdef RECOMP_X87_LEAN
+    uint16_t tags=0xffff;
+    unsigned count=g_fp_top <= 0 ? 0 : g_fp_top < 8 ? (unsigned)g_fp_top : 8;
+    for (unsigned i=0;i<count;i++) {
+        unsigned p=(lift32_top()+i)&7;
+        double v=g_st[i];
+        unsigned tag = v == 0 ? 1 : !isfinite(v) ? 2 : 0;
+        tags=(tags&~(3u<<(2*p))) | (tag<<(2*p));
+    }
+    return tags;
+#else
     uint16_t tags=g_fpu_tw;
     for (unsigned i=0;i<8;i++) {
         unsigned p=(lift32_top()+i)&7;
@@ -170,6 +238,7 @@ static inline uint16_t lift32_tags(void) {
         tags=(tags&~(3u<<(2*p))) | (tag<<(2*p));
     }
     return tags;
+#endif
 }
 static inline void lift32_store_register(uint8_t *p, unsigned i) {
     int64_t s=g_st_i64[i];

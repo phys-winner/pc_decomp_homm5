@@ -28,15 +28,45 @@ static void *glMapBufferRange(GLenum target,GLintptr at,GLsizeiptr size,unsigned
 }
 static int glUnmapBuffer(GLenum target) {assert(target==1);++unmaps;return 1;}
 static int ring_next_chunk(gl_ring *r) {if(fail_next) return 0;++wraps;r->chunk=1-r->chunk;r->used=r->chunk*r->chunk_size;return 1;}
+static struct { gl_ring stream; } G;
+static unsigned owner;
+static void own_thread(void) {++owner;}
+/* h5r_gather.h needs clang; its copy is checked by test_h5r_gather.py. */
+static void h5r_gather_copy(uint8_t *dst,const uint8_t *src,const uint32_t *order,uint32_t n,uint32_t stride)
+{ for(uint32_t i=0;i<n;++i) memcpy(dst+(size_t)i*stride,src+(size_t)order[i]*stride,stride); }
 #include "actual.h"
+static uint32_t state=1;
+static uint32_t rnd(void) {state^=state<<13;state^=state>>17;state^=state<<5;return state;}
+/* The copy that finds the range: the ring positions of ring_put, the bytes, nothing past them, the range. */
+static void indices(void) {
+ static uint8_t raw[1200];
+ for(unsigned round=0;round<200000;++round) {
+  uint32_t isize=rnd()%2?4:2,count=rnd()%(rnd()%4?40u:512u/isize+4u),lo=77,hi=88,low=UINT32_MAX,high=0;
+  uint8_t *from=raw+isize*(rnd()%8);unsigned narrow=rnd()%3;
+  for(uint32_t i=0;i<count;++i) {
+   uint32_t v=narrow?1000+rnd()%50:rnd();if(rnd()%64==0)v=rnd()%2?UINT32_MAX:0;if(isize==2)v&=0xFFFF;
+   memcpy(from+i*isize,&v,isize);if(v<low)low=v;if(v>high)high=v;
+  }
+  gl_ring at={7,rnd()%64*16,16,512,0,storage};at.chunk=at.used/512;
+  uint8_t guard[1024];memset(storage,0x5A,sizeof storage);
+  gl_ring twin=at;fail_next=rnd()%16==0;
+  uint32_t put=ring_put(&twin,from,count*isize);memcpy(guard,storage,1024);memset(storage,0x5A,sizeof storage);
+  G.stream=at;uint32_t placed=h5r_gles_place_indices(from,isize,count,&lo,&hi);fail_next=0;
+  assert(placed==put && G.stream.used==twin.used && G.stream.chunk==twin.chunk && !memcmp(guard,storage,1024));
+  if(placed!=UINT32_MAX)assert(lo==low && hi==high);else assert(lo==77 && hi==88);
+ }
+ assert(owner==200000);
+ G.stream.ptr=NULL;uint32_t lo=1,hi=2;assert(h5r_gles_place_indices(raw,2,4,&lo,&hi)==UINT32_MAX && lo==1 && hi==2 && owner==200000);
+}
 int main(void) {
+ indices();
  uint8_t source[13*64];uint32_t order[64];
  for(unsigned i=0;i<sizeof source;++i) source[i]=(uint8_t)(i*31+i/13);
  for(unsigned i=0;i<64;++i) order[i]=(i*29)%64;
  for(unsigned persistent=0;persistent<2;++persistent) {
   gl_ring r={7,0,16,512,0,persistent?storage:NULL};
   for(unsigned n=1;n<=38;++n) {
-   uint32_t size=n*13,at=ring_put_ordered(&r,source,size,order,13);
+   uint32_t size=n*13,at=ring_put_ordered(&r,source,size,order,13,0);
    assert(at!=UINT32_MAX && !(at%16));
    for(unsigned i=0;i<n;++i) assert(!memcmp(storage+at+i*13,source+order[i]*13,13));
    assert(r.used==at+(size+15)/16*16);
@@ -46,9 +76,9 @@ int main(void) {
  }
  assert(maps && maps==unmaps && wraps);
  {gl_ring held={7,500,16,512,0,storage};fail_next=1;
-  assert(ring_put_ordered(&held,source,26,order,13)==UINT32_MAX && held.used==500 && held.chunk==0);fail_next=0;}
+  assert(ring_put_ordered(&held,source,26,order,13,0)==UINT32_MAX && held.used==500 && held.chunk==0);fail_next=0;}
  gl_ring r={7,0,16,512,0,NULL};fail_map=1;
- assert(ring_put_ordered(&r,source,13,order,13)==UINT32_MAX && !r.used && maps==unmaps+1);
+ assert(ring_put_ordered(&r,source,13,order,13,0)==UINT32_MAX && !r.used && maps==unmaps+1);
  puts("PASS ordered uploads: both mapping paths, repeated chunk wrap, byte identity, alignment, oversize, refused chunk advance and map failure");
  return 0;
 }
@@ -57,11 +87,19 @@ int main(void) {
 class GlesStreamUploadTest(unittest.TestCase):
     def test_ordered_uploads(self):
         source = (ROOT / 'android/render/h5r_gles.c').read_text(encoding='utf-8')
-        start = source.index('static uint32_t ring_put_ordered(')
-        end = source.index('static int gl_init(', start)
+        start = source.index('static uint32_t ring_take(')
+        end = source.index('static int gles_submit_enabled(', start)
         # MSVC host probe treats ignored glUnmapBuffer's result as a warning.
-        actual = source[start:end].replace('AUDIT_GL_RESULT(GLboolean, unmap, "glUnmapBuffer", 0, glUnmapBuffer(GL_COPY_WRITE_BUFFER))', '(void)glUnmapBuffer(GL_COPY_WRITE_BUFFER)')
-        compile_probe('gles_stream_upload', HARNESS, {'actual.h': actual})
+        actual = source[start:end].replace(' restrict ', ' ').replace('AUDIT_GL_RESULT(GLboolean, unmap, "glUnmapBuffer", 0, glUnmapBuffer(GL_COPY_WRITE_BUFFER))', '(void)glUnmapBuffer(GL_COPY_WRITE_BUFFER)')
+        compile_probe('gles_stream_upload', HARNESS, {'actual.h': actual}, extra_flags=('/O2',))
+        for name, old, new in (('low', 'low = v < low ? v : low;', 'low = i && v < low ? v : low;'),
+                               ('wide', 'hi = v > hi ? v : hi;', 'hi = (int32_t)v > (int32_t)hi ? v : hi;'),
+                               ('place', 'ring_take(&G.stream, count * isize)', 'ring_take(&G.stream, count * 4u)'),
+                               ('refused', 'if (at != UINT32_MAX) index_copy(', 'index_copy(')):
+            with self.subTest(broken=name):
+                self.assertEqual(actual.count(old), 1, old)
+                with self.assertRaises(AssertionError):
+                    compile_probe('gles_stream_upload_' + name, HARNESS, {'actual.h': actual.replace(old, new)}, extra_flags=('/O2',))
 
     def test_display_queries_once_per_frame(self):
         source = (ROOT / 'android/render/h5r_gles.c').read_text(encoding='utf-8')

@@ -190,24 +190,6 @@ static void window(uint32_t w,uint32_t p,const char*name,float x,float y,float w
  MEM32(w+0x100)=w+0x600;MEM8(w+0x6F8)=1;
  MEM32(w+0x10C)=w+0x700;MEM32(w+0x110)=w+0x704;MEM32(w+0x700)=1;
 }
-static void setup(void);
-static void scenario_setup(float height){
- canvas=height;setup();is_title=1;
- MEMF(VX)=height==768?1707.f:1595.327148f;MEMF(VY)=height;MEMF(PX)=600;MEMF(PY)=270;
- MEMF(0x200A4)=MEMF(0x210A4)=MEMF(VX);MEMF(0x200A8)=768;MEMF(0x11068)=0;
- window(0x12000,0x22000,"",367,4,981,716);
- window(0x13000,0x23000,"",404,93,630,577);
- window(0x14000,0x24000,"",405,49,630,39);
- for(uint32_t w=0x12000;w<=0x14000;w+=0x1000){
-  uint32_t p=scale_placement(w);MEM32(w+0x28)=0x11000;
-  MEM32(p+0x9C)=MEM32(p+0x94)=1;
-  MEMF(p+0x88)-=truncf((1707.f-MEMF(p+0xA4))*.5f);
-  MEMF(p+0x8C)-=truncf((768.f-MEMF(p+0xA8))*.5f);
- }
- if(height<768){MEMF(0x12064)=311;MEMF(0x12068)=0;MEMF(0x13064)=348;MEMF(0x13068)=68;}
- fixture_title_build(0x14400);
- MEMF(0x1411C)=123.25f;MEMF(0x14120)=456.5f;
-}
 static void setup(void){
  memset(memory,0,sizeof memory);MEMF(VX)=1236.71f;MEMF(VY)=canvas;MEMF(PX)=2400;MEMF(PY)=1080;
  title_storage[0]=0xA0000;memcpy(GPTR(title_storage[0]),title_atlas,sizeof title_atlas);
@@ -251,26 +233,12 @@ int main(void){
  setup();missing=1;loading_fit_text(0x10000,canvas);missing=0;
  fail_refresh=1;loading_fit_text(0x10000,canvas);fail_refresh=0;
  near(MEMF(VY),canvas);near(MEMF(0x240A4),970);assert(MEM8(0x146F8)==1);
- /* Keep the native CML and restore geometry from the descriptors each frame. */
- for(int i=0;i<2;++i){
-  scale_percent=i?200:100;scenario_setup(i?717.757019f:768.f);
-  float native_font=last_font;uint32_t cml=MEM32(0x14118);
-  before=refreshes;scale_scenario_title(0x10000);assert(scale_text_extent(0x14000,sz));
-  near(MEMF(0x14064)+sz[0]*.5f,(i?348.f:404.f)+315);
-  assert(refreshes==before&&MEM32(0x14118)==cml);near(last_font,native_font);
-  near(MEMF(0x1411C),123.25f);near(MEMF(0x14120),456.5f);
-  if(i){
-   near(MEMF(0x13068),97);assert(MEMF(0x14068)>=56&&MEMF(0x14068)+sz[1]<=95.01f);
-  }else{near(MEMF(0x13068),93);near(MEMF(0x14068),52.511111f);}
-  unsigned placed=layouts;scale_scenario_title(0x10000);assert(layouts==placed&&refreshes==before);
- }
-
- puts("PASS measured title centring; long/native/changed loading text; optimal percent; retained frame; fade/canvas/wrap/autoheight restoration and malformed input");
+ puts("PASS measured long/native/changed loading text; optimal percent; retained frame; fade/canvas/wrap/autoheight restoration and malformed input");
 }
 '''
 
 
-PROBE = PROBE.replace('/* COM_LOOKUP */', function((ROOT / 'android/host/com.c').read_text(), 'void *void_com_host('))
+PROBE = PROBE.replace('/* COM_LOOKUP */', 'static int com_direct;static void *com_direct_host(uint32_t guest){(void)guest;return NULL;}\n' + function((ROOT / 'android/host/com.c').read_text(), 'void *void_com_host('))
 
 def title_helpers(source):
     # Include any reintroduced atlas path so the dead-COM regression exercises it.
@@ -280,8 +248,7 @@ def title_helpers(source):
             '\n'.join(function(source, name) for name in (
                 'static float scale_native_position(', 'static float scale_clamp(',
                 'static int scale_centred_on_full(', 'static float scale_anchor_shift(',
-                'static int scale_rect(', 'static float scale_size(', 'static void scale_place(',
-                'static int scale_scenario_position(')))
+                'static int scale_rect(', 'static float scale_size(')))
 
 
 class ScaleTextFitTest(unittest.TestCase):
@@ -369,7 +336,7 @@ class ScaleTextFitTest(unittest.TestCase):
                 code = title_helpers(text) + '\n'.join(function(text, name) for name in (
                     'static int scale_named(', 'static int scale_has_text(',
                     'static uint32_t scale_text_child(', 'static int scale_text_extent(',
-                    'static int scale_text_refresh(', 'static void scale_scenario_title(uint32_t root)\n',
+                    'static int scale_text_refresh(',
                     'static int scale_build_text(', 'static void loading_fit_text('))
                 probe = PROBE
                 if edition != 'toe':
@@ -393,8 +360,7 @@ class ScaleTextFitTest(unittest.TestCase):
                 compile_probe('scale-text-fit-' + edition, definitions + '\n' + probe.replace('/* ACTUAL */', code), headers)
                 if edition == 'toe':
                     for label, name, replacement in (
-                        ('overflow', 'static void loading_fit_text(', 'static void loading_fit_text(uint32_t r,float h){(void)r;(void)h;}'),
-                        ('left-title', 'static void scale_scenario_title(uint32_t root)\n', 'static void scale_scenario_title(uint32_t r){(void)r;}')):
+                        ('overflow', 'static void loading_fit_text(', 'static void loading_fit_text(uint32_t r,float h){(void)r;(void)h;}'),):
                         negative = code.replace(function(code, name), replacement)
                         with self.assertRaisesRegex(AssertionError, 'Assertion failed'):
                             compile_probe('scale-text-fit-reject-' + label, definitions + '\n' + PROBE.replace('/* ACTUAL */', negative), headers)
@@ -414,23 +380,6 @@ class ScaleTextFitTest(unittest.TestCase):
                 for token in ('esi + 0x118', 'MEM8(ecx + 0xF8)', 'MEM32(edx + 0x34)', 'MEM32(eax + 0x4)'):
                     self.assertIn(token, body)
 
-    def test_scenario_mapping_is_original_primary_rtti_vtable(self):
-        import pefile
-        for edition, expected in (('toe', 0xE3E5C4), ('vanilla', 0xE1CE74), ('hof', 0xDF1CF0)):
-            with self.subTest(edition=edition):
-                image = pefile.PE(str(next((generated_root(edition) / 'input').glob('*.exe'))))
-                data = image.get_memory_mapped_image(); base = image.OPTIONAL_HEADER.ImageBase
-                col = struct.unpack_from('<I', data, expected-base-4)[0]
-                signature, offset, _, td = struct.unpack_from('<4I', data, col-base)
-                self.assertEqual((signature, offset), (0, 0))
-                start = td-base+8
-                self.assertEqual(data[start:data.index(b'\0', start)], b'.?AVCCustomGameCreateScreen@NUI@@')
-                contract = port_patches.load_contract(edition)
-                if edition != 'toe':
-                    self.assertEqual(int(contract['addresses']['00E3E5C4'], 16), expected)
-                    self.assertIn('00E3E5C4', contract['reference_addresses']['android/host/touch_scale.c'])
-        source = (ROOT / 'android/host/touch_scale.c').read_text()
-        self.assertIn('owner->type == 0x00E3E5C4u && scale_draw_live', function(source, 'static void scale_draw_in_canvas('))
 
 
 if __name__ == '__main__':

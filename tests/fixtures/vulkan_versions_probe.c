@@ -33,7 +33,7 @@
 #define VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT 2
 #define VK_INDEX_TYPE_UINT16 0u
 #define VK_INDEX_TYPE_UINT32 1u
-enum { H5R_WRITE_PLAIN, H5R_WRITE_DISCARD, H5R_WRITE_NOOVERWRITE };
+enum { H5R_WRITE_PLAIN, H5R_WRITE_DISCARD, H5R_WRITE_NOOVERWRITE, H5R_STAMP_PAGE = 4096 };
 typedef unsigned VkBuffer, VkDeviceMemory, VkBufferUsageFlags, VkSemaphore, VkCommandBuffer, VkPipelineStageFlags, VkIndexType, VkFence;
 typedef uint64_t VkDeviceSize;
 typedef int VkResult;
@@ -55,8 +55,8 @@ typedef struct { void (*buffer_write)(struct h5r_device *, struct h5r_buffer *, 
 typedef struct h5r_device { uint32_t frame; uint64_t upload_bytes, upload_pool; const backend *be; } h5r_device;
 typedef struct h5r_buffer {
     void *backend; uint32_t size, index, format, usage, pool; uint8_t *shadow;
-    h5r_device *dev; uint32_t dirty_lo, dirty_hi, page_count, dirty_page_count;
-    uint8_t *dirty_pages; int discard_pending, overwrite_pending, span_tracked;
+    h5r_device *dev; uint32_t dirty_lo, dirty_hi, page_count, dirty_page_count, stamp, *page_stamps;
+    uint64_t *dirty_pages; int discard_pending, overwrite_pending, span_tracked;
 } h5r_buffer;
 static struct { uint32_t versions, buffers; uint64_t version_bytes; } h5r_mem;
 static int h5r_keep_memory;
@@ -376,8 +376,8 @@ static void test_all_pending(void) {
 static void test_pages(void) {
     h5r_buffer hb = make_buffer(4 * BUFFER_PAGE_SIZE + 17, 0); vk_buf *b = hb.backend;
     record(&hb, 0, 16); submit_only(); record(&hb, 0, 16);
-    hb.page_count = 5; hb.dirty_pages = calloc(5, 1); assert(hb.dirty_pages);
-    hb.dirty_pages[1] = hb.dirty_pages[2] = hb.dirty_pages[4] = 1; hb.dirty_page_count = 3;
+    hb.page_count = 5; hb.dirty_pages = calloc(2, sizeof(uint64_t)); assert(hb.dirty_pages);
+    buffer_dirty_pages(&hb, 4096, 3*4096); buffer_dirty_pages(&hb, 4*4096, hb.size); hb.dirty_page_count = 3;
     memset(hb.shadow + BUFFER_PAGE_SIZE + 3, 0x72, BUFFER_PAGE_SIZE + 9);
     hb.shadow[4 * BUFFER_PAGE_SIZE + 16] = 0x73;
     unsigned before = full_copies; uint64_t bytes = device.upload_bytes;
@@ -388,7 +388,7 @@ static void test_pages(void) {
     assert(b->v[b->cur].mem.map[3 * BUFFER_PAGE_SIZE + 50] == 0x11);
     record(&hb, BUFFER_PAGE_SIZE + 3, 8);
     /* Paged DISCARD's NULL upload still establishes ownership before the pages. */
-    hb.discard_pending = 1; hb.dirty_pages[0] = 1; hb.dirty_page_count = 1; hb.shadow[10] = 0x74;
+    hb.discard_pending = 1; buffer_dirty_pages(&hb, 0, 1); hb.dirty_page_count = 1; hb.shadow[10] = 0x74;
     before = (unsigned)b->cur; h5r_buffer_flush(&hb, 1, 11);
     assert((unsigned)b->cur != before && !hb.discard_pending && b->v[b->cur].mem.map[10] == 0x74);
     release(&hb); finish();
@@ -443,8 +443,11 @@ static void test_failed_submit(int fallback, int memory, int mode, VkResult erro
     assert(submits == s + 1 && begins == resets && copies == copied);
     assert(V.completed == completed && V.scene_completed == scene_completed);
     assert(b->v[b->cur].mem.map[0] == 0x11 && hb.shadow[0] == 0xFE && b->count == 1);
-    assert(hb.dirty_lo == 0 && hb.dirty_hi == 1 && hb.overwrite_pending == (mode == H5R_WRITE_PLAIN));
-    assert(hb.discard_pending == (mode == H5R_WRITE_DISCARD)); guard();
+    /* The flush takes its pending state before the upload (production exits after the failure). */
+    if (fallback) assert(hb.dirty_lo == UINT32_MAX && !hb.dirty_hi && !hb.overwrite_pending && !hb.discard_pending);
+    else assert(hb.dirty_lo == 0 && hb.dirty_hi == 1 && hb.overwrite_pending == (mode == H5R_WRITE_PLAIN) &&
+                hb.discard_pending == (mode == H5R_WRITE_DISCARD));
+    guard();
     ++submit_fault_cases;
     submit_error = VK_SUCCESS; fail_memory = fail_create = 0; failed_submit_serial = 0;
     /* Production exits on failure; a successful fake drain is cleanup only. */

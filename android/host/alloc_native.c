@@ -26,6 +26,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__clang__)
+#define ALLOC_COLD __attribute__((noinline,cold))
+#elif defined(_MSC_VER)
+#define ALLOC_COLD __declspec(noinline)
+#else
+#define ALLOC_COLD
+#endif
+
 
 #define ALLOC_LAST_SIZE   0x00F443E8u
 #define ALLOC_TLS_INDEX   0x010E5674u
@@ -80,7 +88,7 @@ struct plan {
     uint32_t addr[3], val[3];
 };
 
-static void read_mode(void)
+static ALLOC_COLD void read_mode(void)
 {
     char path[512];
 #ifdef HOMM5_LEGACY_UI
@@ -99,16 +107,20 @@ static void read_mode(void)
     void_log("[alloc-native] %s", mode < 0 ? "off (alloc_native_off)" : mode == 2 ? "native (check mode)" : "native");
 }
 
-static void report(void)
+static ALLOC_COLD void report_slow(void)
 {
-    if ((stats.allocs & 0xFFFFFu) != 0) return;
     const time_t now = time(NULL);
     if (now < next_report) return;
-    next_report = now + 30;
+    next_report = now + 600;
     void_log("[alloc-native] allocs %llu fast %llu, frees %llu fast %llu, mismatches %llu, flag diffs %llu",
              (unsigned long long)stats.allocs, (unsigned long long)stats.alloc_fast,
              (unsigned long long)stats.frees, (unsigned long long)stats.free_fast,
              (unsigned long long)stats.mismatches, (unsigned long long)stats.flag_diffs);
+}
+
+static inline void report(void)
+{
+    if ((stats.allocs & 0xFFFFFu) == 0) report_slow();
 }
 
 static inline int owner_thread(void)
@@ -190,7 +202,7 @@ static void apply(const struct plan *p, uint32_t esp0)
     g_flag_k = p->fk; g_flag_a = p->fa; g_flag_b = p->fb; g_flag_cf = 0;
 }
 
-static void check(const struct plan *p, uint32_t esp0, void (*lifted)(void), const char *what, uint32_t arg)
+static ALLOC_COLD void check(const struct plan *p, uint32_t esp0, void (*lifted)(void), const char *what, uint32_t arg)
 {
     const uint32_t ebx = g_ebx, esi = g_esi, edi = g_edi, ebp = g_ebp, ret = MEM32(esp0);
 #ifndef HOMM5_LEGACY_UI

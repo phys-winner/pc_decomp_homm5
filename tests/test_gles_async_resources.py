@@ -1,5 +1,6 @@
 """Execute worker name pools, deferred validation and frame fence ownership."""
 import unittest
+import re
 from test_fmod_stream import COMPILER
 from test_static_tls import ROOT, compile_probe
 from test_d3d_lifecycle import function
@@ -27,8 +28,9 @@ typedef uintptr_t GLsync;
 #define AUDIT_GL_RESULT(type,kind,label,amount,call) (call)
 #define AUDIT_GL(kind,label,amount,call) (call)
 #include "ring_type.h"
-static struct { gl_ring stream, uniforms, ib; uint64_t frame, ib_epoch[RING_CHUNKS]; uint32_t last_block_size[4]; } G;
-static int h5q_active=1, finishes, fences, waits, deletes, pending_gpu_reads;
+static uint32_t ring_turns;
+static struct { gl_ring stream, uniforms; uint64_t frame, uniform_epoch; void *constant_bound[2]; uint32_t last_block_size[4]; } G;
+static int h5q_active=1, finishes, fences, waits, deletes, pending_gpu_reads, ring_calls;
 static uint64_t h5q_completed;
 static void glFinish(void) { ++finishes; pending_gpu_reads=0; }
 static GLsync glFenceSync(GLenum condition, unsigned flags) { (void)condition;(void)flags; return ++fences; }
@@ -38,6 +40,11 @@ static GLenum glClientWaitSync(GLsync sync, unsigned flags, uint64_t timeout) {
 }
 static void void_blocking_begin(void) {}
 static void void_blocking_end(void) {}
+/* gles-ring-finish-original: the ring as before; the fences have their own model in test_gles_ring_fence.py */
+static void h5q_ring_fence(uint32_t ring, uint32_t chunk) { (void)ring;(void)chunk;assert(ring_calls++ < 0); }
+static void h5q_ring_wait(uint32_t ring, uint32_t chunk) { (void)ring;(void)chunk;assert(ring_calls++ < 0); }
+static uint64_t h5q_now_ns(void) { return 0; }
+#define LOGGL(...) ((void)0)
 #include "ring.h"
 int main(void) {
     G.frame=10; h5q_completed=6;
@@ -57,7 +64,6 @@ int main(void) {
     assert(G.frame==10 && h5q_completed==9); /* no unsafe global completion advance */
     h5q_completed=10;
     assert(ring_next_chunk(&G.stream)); assert(ring_next_chunk(&G.stream)); assert(finishes==2);
-    G.ib.chunks=2;G.ib.chunk_size=64;assert(ring_next_chunk(&G.ib) && G.ib_epoch[1]==1);
     G.uniforms.chunks=2;G.uniforms.chunk_size=64;G.last_block_size[0]=99;
     assert(ring_next_chunk(&G.uniforms) && !G.last_block_size[0]);
     assert(!fences && !waits && !deletes);
@@ -72,6 +78,9 @@ int main(void) {
         header = (ROOT / 'android/render/h5r_gles_async.h').read_text(encoding='utf8')
         queue = (ROOT / 'android/render/h5r_gles_submit.h').read_text(encoding='utf8')
         wrapper = function(queue, 'static void h5q_glGenTextures(')
+        record = re.search(r'typedef struct \{[^\n]*\} h5q_args_glDrawElements;', queue).group()
+        wrapper += '\n' + record + '\n' + function(queue, 'static void h5q_run_glDrawElements(')
+        wrapper += '\n' + function(queue, 'static void h5q_glDrawElements(')
         harness = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -101,6 +110,11 @@ typedef void *GLsync;
 #define GL_SYNC_FLUSH_COMMANDS_BIT 6
 #define GL_SYNC_GPU_COMMANDS_COMPLETE 7
 #define GL_WAIT_FAILED 8
+#define GL_NO_ERROR 0
+#define GL_CONTEXT_LOST 0x507
+#define EGL_NO_CONTEXT NULL
+static int no_context, wait_failed, finish_error, no_fence;
+static void *eglGetCurrentContext(void) {return no_context ? NULL : (void *)1;}
 static int h5q_active = 1, worker, replies, logs, finish, timeout, fail_names, error, incomplete;
 static unsigned next_name, generated, deleted, fences, deleted_sync;
 static void gen(GLsizei n, GLuint *names) {
@@ -122,14 +136,15 @@ static void del(GLsizei n, const GLuint *names) { assert(worker); for (int i=0;i
 #define glDeleteSamplers del
 #define glDeleteQueries del
 #define glDeleteVertexArrays del
-static GLenum glGetError(void) { assert(worker); unsigned e=error; error=0; return e; }
+static GLenum glGetError(void) { assert(worker || !h5q_active); unsigned e=error; error=0; return e; }
 static GLenum glCheckFramebufferStatus(GLenum target) { assert(worker && target==GL_FRAMEBUFFER); return incomplete ? 99 : GL_FRAMEBUFFER_COMPLETE; }
-static GLenum glClientWaitSync(GLsync sync, unsigned flags, uint64_t ns) { assert(worker && sync); return timeout && !ns ? GL_TIMEOUT_EXPIRED : GL_ALREADY_SIGNALED; }
-static GLsync glFenceSync(GLenum cond, unsigned flags) { assert(worker); return (void *)(uintptr_t)++fences; }
-static void glDeleteSync(GLsync sync) { assert(worker && sync); ++deleted_sync; }
-static void glFinish(void) { assert(worker); ++finish; }
-static void glFlush(void) { assert(worker); }
-#define LOGGL(...) (++logs)
+static GLenum glClientWaitSync(GLsync sync, unsigned flags, uint64_t ns) { assert((worker || !h5q_active) && sync); if(wait_failed)return GL_WAIT_FAILED; return timeout && !ns ? GL_TIMEOUT_EXPIRED : GL_ALREADY_SIGNALED; }
+static GLsync glFenceSync(GLenum cond, unsigned flags) { assert(worker || !h5q_active); if(no_fence)return NULL; return (void *)(uintptr_t)++fences; }
+static void glDeleteSync(GLsync sync) { assert((worker || !h5q_active) && sync); ++deleted_sync; }
+static void glFinish(void) { assert(worker || !h5q_active); ++finish;error=finish_error; }
+static void glFlush(void) { assert(worker || !h5q_active); }
+static void test_log(const char *format,...) { (void)format; ++logs; }
+#define LOGGL(...) test_log(__VA_ARGS__)
 typedef struct { void (*run)(void *); void *data; } record;
 static record records[8192];
 static unsigned head, tail;
@@ -143,9 +158,47 @@ static void h5q_end(void *p,int reply) { if(reply) { ++replies; drain(); } }
 static void h5q_publish(void) {}
 typedef struct { GLsizei n; GLuint *textures; } h5q_args_glGenTextures;
 static void h5q_run_glGenTextures(void *data) { h5q_args_glGenTextures *p=data; gen(p->n,p->textures); }
+static uint64_t geometry_clock, geometry_cpu_clock;
+static unsigned geometry_clock_reads;
+static uint64_t h5q_now_ns(void) {++geometry_clock_reads;return geometry_clock;}
+static uint64_t fixture_cpu_ns(void) {++geometry_clock_reads;return geometry_cpu_clock;}
+#define H5Q_GEOMETRY_CPU_NS fixture_cpu_ns
+static void glDrawElements(GLenum mode,GLsizei count,GLenum type,const void *indices) {
+    assert(!h5q_active || worker);assert(mode==4 && count==123 && type==2 && indices==(const void *)64);
+    geometry_clock+=200;geometry_cpu_clock+=200;
+}
+static void h5q_event_signal(void) {}
+static uint64_t h5q_event_idle_timeout(unsigned geometry) {(void)geometry;return 500000;}
+static _Atomic uint64_t h5q_head;
+static _Atomic int h5q_quit;
 #include "async.h"
 #include "wrapper.h"
 int main(void) {
+    assert(!h5q_event_idle_worker(0));
+    h5q_device_reset_worker(NULL);
+    h5q_geometry_reset_worker(NULL);
+    h5q_geometry_draw_kind=2;h5q_geometry_draw_span=70000;
+    h5q_glDrawElements(4,123,2,(const void *)64);
+    h5q_geometry_draw_kind=0;h5q_geometry_draw_span=0;
+    geometry_clock+=999999; /* Queue delay is not part of a GL call sample. */
+    h5q_geometry_end args = { &h5q_geometry_slots[0], {0}, 1,0 };
+    args.producer.generation = 73; args.producer.prepare_ns = 900;
+    h5q_geometry_end *end = h5q_begin(h5q_geometry_run_end, sizeof *end);
+    *end = args; h5q_end(end, 0);
+    assert(!atomic_load(&args.slot->ready));
+    drain(); assert(atomic_load(&args.slot->ready));
+    assert(args.slot->frame.sparse_ns==200 && args.slot->frame.sparse_draws==1);
+    assert(args.slot->frame.sparse_spans==70000 && args.slot->frame.sparse_indices==123 && args.slot->frame.generation==73);
+    assert(args.slot->frame.prepare_ns==900 && !replies);
+    h5q_active=0;h5q_geometry_draw_kind=1;
+    h5q_glDrawElements(4,123,2,(const void *)64);h5q_geometry_draw_kind=0;
+    h5q_geometry_run_end(&args);h5q_active=1;
+    assert(args.slot->frame.dense_ns==200 && args.slot->frame.dense_draws==1 && !args.slot->frame.sparse_draws);
+    unsigned clock_reads=geometry_clock_reads;
+    h5q_glDrawElements(4,123,2,(const void *)64);drain();
+    assert(geometry_clock_reads==clock_reads); /* Unsampled calls read no clocks. */
+    h5q_event_watch_enabled=0;
+    assert(!h5q_background_pending());
     GLuint ids[512];
     for (unsigned k=0;k<H5Q_POOL_COUNT;++k) h5q_pool_refill(k);
     assert(!generated && !replies); drain(); assert(generated==7*64);
@@ -187,7 +240,13 @@ int main(void) {
     assert(replies==r && atomic_load(&h5q_completed)==0); drain();
     assert(atomic_load(&h5q_completed)==8 && fences==previous_fences+16); /* slot reuse waits on worker */
     h5q_frame_close(17,1); assert(replies==r+1 && finish==1 && atomic_load(&h5q_completed)==17);
+    r=replies; previous_fences=fences; int f=finish;
+    h5q_ring_fence(0,3); h5q_ring_fence(1,15); h5q_ring_fence(0,3); assert(replies==r); drain();
+    assert(fences==previous_fences+3 && deleted_sync+2>=fences-8);
+    h5q_ring_wait(0,3); assert(replies==r+1 && finish==f);     /* waits for its fence only */
+    h5q_ring_wait(1,2); assert(replies==r+2 && finish==f+1);   /* a chunk without a fence: glFinish */
     h5q_async_cleanup(); drain(); assert(deleted_sync==fences && atomic_load(&h5q_completed)==0);
+    h5q_ring_wait(0,3); assert(finish==f+2);                   /* nothing of the old context is left */
     for(unsigned k=0;k<H5Q_POOL_COUNT;++k) assert(!atomic_load(&h5q_pools[k].head));
     fail_names=1; h5q_pool_refill(H5Q_POOL_TEXTURE); drain();
     assert(!h5q_pool_take(H5Q_POOL_TEXTURE,1,ids)); drain(); fail_names=0;
@@ -195,7 +254,7 @@ int main(void) {
     puts("PASS pools: prefill/refill/unique/wrap/exhaustion/failure/cleanup/inline; validation: FIFO/failure/early-release; fences: async/reuse/CPU-wait; events: cached poll/reissue/old-generation/destruction");
 }
 '''
-        compile_probe('gles_async_resources', harness, {'async.h': header, 'wrapper.h': wrapper},
+        compile_probe('gles_async_resources', harness, {'async.h': header, 'wrapper.h': wrapper, 'h5r_geometry.h': (ROOT / 'android/render/h5r_geometry.h').read_text(encoding='utf8')},
                       compiler_override=COMPILER, extra_flags=('/clang:-Wno-unused-parameter',))
 
     def test_production_ordering_and_legacy_parity(self):

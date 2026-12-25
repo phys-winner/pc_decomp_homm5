@@ -55,7 +55,8 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
         OPT_PACE_VSYNC = 1 << 8, OPT_VERBOSE = 1 << 9;
     /* perf_diag.c nativeState keys */
     private static final int STATE_VSYNC50 = 1, STATE_VSYNC95 = 2, STATE_BATT_TEMP = 3, STATE_PLUGGED = 4,
-        STATE_THERMAL = 5, STATE_POWER_SAVE = 6, STATE_LIFECYCLE = 7, STATE_MISMATCH = 8, STATE_PAUSE = 9;
+        STATE_THERMAL = 5, STATE_POWER_SAVE = 6, STATE_LIFECYCLE = 7, STATE_MISMATCH = 8, STATE_PAUSE = 9,
+        STATE_BATTERY = 10;
 
     private static final Pattern HYPEROS_VERSION = Pattern.compile("^OS\\d+\\.\\d+.*");
     private static final Pattern VENDOR = Pattern.compile(
@@ -65,13 +66,20 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
     private final Activity activity;
     private final File base;
     private final int options;
-    private final boolean diag, noPreferredMode;
+    private final boolean diag, noPreferredMode, watchAlways;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private DisplayManager displays;
     private int displayId = Display.DEFAULT_DISPLAY;
     private float displayHz, sentHz;
     private boolean choreographing, mismatch;
-    private int disagreements, agreements;   /* consecutive 2 s windows, for hysteresis */
+    private int disagreements, agreements;   /* consecutive windows, for hysteresis */
+    /* Following every vsync kept the UI thread busy for the whole game: 0.4 million cycles each time on a phone with a
+     * Mali-G76, 4 % of the process on the map at 30 FPS and 60 Hz, more on a faster panel. Two windows that agree settle
+     * the rate; after that a short sample every 10 s looks whether it still holds, and only a doubt is followed up with
+     * full windows. The file vsync-watch-always keeps the callback on every vsync. */
+    private static final long WINDOW_NS = 2_000_000_000L, SAMPLE_NS = 500_000_000L, REST_MS = 10_000L;
+    private boolean resting, sampling;       /* between two samples; the current window is a sample */
+    private final Runnable watch = this::watchAgain;
     private long lastVsync, statsStart;
     private final long[] intervals = new long[1024];
     private int intervalCount;
@@ -89,6 +97,7 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
         this.options = options;
         this.diag = diag;
         this.noPreferredMode = new File(base, "no-preferred-mode").exists();
+        this.watchAlways = new File(base, "vsync-watch-always").exists();
     }
 
     /** HyperOS by the public API: an "OSx.y" incremental build on a Xiaomi device. */
@@ -182,7 +191,8 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
         if (displays != null) displays.registerDisplayListener(this, handler);
         displayHz = currentRate(activity);
         sentHz = displayHz;
-        if (!diag) return;
+        /* The device's state, for the session log on every device (session_log.c) and these diagnostics;
+           line() writes only with the latter. */
         line("event", "kind=diag_java options=" + options + " hyperos=" + ((options & OPT_HYPEROS) != 0 ? 1 : 0));
         battery = new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) { onBattery(intent); }
@@ -198,6 +208,20 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
             }
         };
         activity.registerReceiver(powerSave, new IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED));
+        PowerManager power = (PowerManager) activity.getSystemService(Context.POWER_SERVICE);
+        if (power != null) {
+            nativeState(STATE_POWER_SAVE, power.isPowerSaveMode() ? 1 : 0);
+            if (Build.VERSION.SDK_INT >= 29) {
+                nativeState(STATE_THERMAL, power.getCurrentThermalStatus());
+                PowerManager.OnThermalStatusChangedListener listener = status -> {
+                    nativeState(STATE_THERMAL, status);
+                    line("event", "kind=thermal_status value=" + status);
+                };
+                power.addThermalStatusListener(activity.getMainExecutor(), listener);
+                thermalListener = listener;
+            }
+        }
+        if (!diag) return;
         /* HyperOS PowerKeeper's sticky broadcast on a thermal state change, without a permission. */
         tempState = new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
@@ -212,19 +236,6 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
             line("event", "kind=temp_state value=!" + e.getClass().getSimpleName());
             tempState = null;
         }
-        PowerManager power = (PowerManager) activity.getSystemService(Context.POWER_SERVICE);
-        if (power != null) {
-            nativeState(STATE_POWER_SAVE, power.isPowerSaveMode() ? 1 : 0);
-            if (Build.VERSION.SDK_INT >= 29) {
-                nativeState(STATE_THERMAL, power.getCurrentThermalStatus());
-                PowerManager.OnThermalStatusChangedListener listener = status -> {
-                    nativeState(STATE_THERMAL, status);
-                    line("event", "kind=thermal_status value=" + status);
-                };
-                power.addThermalStatusListener(activity.getMainExecutor(), listener);
-                thermalListener = listener;
-            }
-        }
         Thread vendor = new Thread(this::vendorLog, "h5-vendorlog");
         vendor.setDaemon(true);
         vendor.setPriority(Thread.MIN_PRIORITY);
@@ -234,7 +245,9 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
     private void onBattery(Intent intent) {
         int plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1);
         float temperature = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE) / 10f;
+        int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
         nativeState(STATE_PLUGGED, plugged);
+        if (level >= 0 && scale > 0) nativeState(STATE_BATTERY, level * 100 / scale);
         if (temperature > -100) nativeState(STATE_BATT_TEMP, temperature);
         if (lastPlugged != -2 && plugged != lastPlugged) line("event", "kind=plugged value=" + plugged);
         lastPlugged = plugged;
@@ -270,6 +283,21 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
         mismatch = false;
         displayHz = hz;
         send(hz);
+        sampling = false;
+        if (resting) { handler.removeCallbacks(watch); handler.post(watch); }     /* a new rate is measured at once */
+    }
+
+    private void rest() {
+        lastVsync = statsStart = 0;
+        intervalCount = 0;
+        resting = sampling = true;
+        handler.postDelayed(watch, REST_MS);
+    }
+
+    private void watchAgain() {
+        if (!resting || !choreographing) return;
+        resting = false;
+        Choreographer.getInstance().postFrameCallback(this);
     }
 
     /** The surface's display (multi-display devices) and the mode/vote GameActivity requested. */
@@ -292,12 +320,13 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
         }
         lastVsync = frameTimeNanos;
         if (statsStart == 0) statsStart = frameTimeNanos;
-        if (frameTimeNanos - statsStart >= 2_000_000_000L && intervalCount >= 30) vsyncStats(frameTimeNanos);
+        if (frameTimeNanos - statsStart >= (sampling ? SAMPLE_NS : WINDOW_NS) && intervalCount >= 30 && vsyncStats(frameTimeNanos)
+                && !watchAlways) { rest(); return; }
         Choreographer.getInstance().postFrameCallback(this);
     }
 
-    /* Every 2 s: the median vsync interval against the Display's rate (C2), its p50/p95 for win lines. */
-    private void vsyncStats(long now) {
+    /* A window: the median vsync interval against the Display's rate (C2), its p50/p95 for win lines. True when nothing is in doubt. */
+    private boolean vsyncStats(long now) {
         long[] sorted = Arrays.copyOf(intervals, intervalCount);
         Arrays.sort(sorted);
         float p50 = sorted[sorted.length / 2] / 1e6f, p95 = sorted[Math.min(sorted.length - 1, (int) (sorted.length * .95f))] / 1e6f;
@@ -323,6 +352,9 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
             }
         }
         send(mismatch ? measured : displayHz);
+        boolean settled = differs == mismatch && (sampling || agreements >= 2 || disagreements >= 2);
+        sampling = false;
+        return settled;
     }
 
     /* ------------------------------------------------------------------ lifecycle */
@@ -331,13 +363,15 @@ final class PerfMonitor implements DisplayManager.DisplayListener, Choreographer
         Display display = displays != null ? displays.getDisplay(displayId) : null;
         if (!choreographing) {
             choreographing = true;
+            resting = false;
             resetVsync(display != null ? display.getRefreshRate() : displayHz);
             Choreographer.getInstance().postFrameCallback(this);
         }
     }
 
     void pause() {
-        choreographing = false;
+        choreographing = resting = false;
+        handler.removeCallbacks(watch);
         Choreographer.getInstance().removeFrameCallback(this);
         if (diag) { nativeState(STATE_PAUSE, 1); line("event", "kind=pause"); }
     }

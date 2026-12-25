@@ -71,6 +71,23 @@
  * first byte ('0' original, '1' native, '2' check: both on the same call, compared, see ps_check), read at most
  * once a second, selects the path in the running process (same-process A/B). Default native.
  *
+ * The callouts (default; <data>/particle-spawn-callouts-original = 1 goes back to them as guest calls, cached per
+ * process, one log line). On the recorded adventure maps 80 to 96 % of the animators make exactly one instance, and
+ * a call then spent half of its time in the cast, two deletes and two growths from an empty vector. `fast` runs them
+ * here, at the same points and in the same order:
+ *   - delete 0x00879240 and the allocator 0x008791F0 below the growths: the list operations of alloc_native.c's fast
+ *     paths (a pop or push on the size bucket, the last size and bucket, the count of frees) with the same result in
+ *     every guest word, so heap addresses, free lists and counters stay the original's. Any state those paths do
+ *     not take (another thread, an empty bucket, the drain at every 4096th free, large blocks) is the guest call;
+ *   - the growths: n elements become n + max(n, 1), the old elements copied, the new one behind them, the old block
+ *     freed. All or nothing: a growth whose blocks cannot be taken and given back natively is the guest call;
+ *   - the cast: its result depends on the object's vtable alone (the complete object locator behind it, no
+ *     construction displacement), so the distance it moved the pointer is kept for the last vtable seen. The first
+ *     object of a vtable and every other one asks the original;
+ *   - x87 values that are pushed and popped at once stay in host registers (lean model only): not reproduced are
+ *     the window's inactive cells and its position, as everywhere in this port.
+ * Left out: the back-edges the lifted growths counted in their copy loops and the cast in its search.
+ *
  * Heroes V 1.6 and Hammers of Fate 2.1 (0x00BCC170 / 0x009B9010, slot 8 of their NGScene::CParticleAnimator
  * vtables 0x00E3C024 / 0x00DC8BC4) have another compilation of this update, the same in both
  * (tools/particle_spawn_map.py proves it instruction by instruction and pins where it differs from ToE's): no
@@ -108,6 +125,27 @@ extern void sub_009AB870(void);   /* vector<12 bytes> growth: thiscall (where, &
 #define PS_TYPE_SOURCE 0x00F272C0u   /* the cast's source type descriptor */
 #define PS_TYPE_EFFECT 0x00F745CCu   /* NGScene::CStandardParticleEffect's type descriptor */
 
+/* the small-block allocator, as in alloc_native.c */
+#define PS_HEAP_LAST_SIZE   0x00F443E8u
+#define PS_HEAP_TLS_INDEX   0x010E5674u
+#define PS_HEAP_LAST_BUCKET 0x00FEAB30u
+#define PS_HEAP_BASE        0x00FEAB28u
+#define PS_HEAP_FREES       0x00FEAB2Cu
+#define PS_HEAP_HEADS       0x00FEA940u
+#define PS_HEAP_REGION      0x00FEA740u
+#ifdef HOMM5_LEGACY_UI
+#define PS_HEAP_OWNER 8u
+#else
+#define PS_HEAP_OWNER 4u
+#endif
+
+/* The window's inactive cells may stay as they are only where no tag word or sticky status is modelled. */
+#if defined(RECOMP_X87_LEAN) && !defined(RECOMP_X87_OBSERVED_STATUS)
+#define PS_LEAN 1
+#else
+#define PS_LEAN 0
+#endif
+
 #define PS_INLINE static inline __attribute__((always_inline))
 
 PS_INLINE uint8_t ld8(uint32_t va) { return *(const uint8_t *)GPTR(va); }
@@ -134,6 +172,13 @@ typedef struct ps_ctx {
     uint16_t cw;
     uint64_t round_mask, store_mask;
     uint32_t calls;
+    int fast;                /* a constant of each instance of the body: the callouts native */
+    int heap;                /* fast: the allocator's native paths open to this thread; -1 not looked at yet */
+    int tidy;                /* fast: both masks are those of the control word */
+    uint32_t status;         /* fast: the status word without the condition bits */
+    int apart;               /* fast: the update's stores do not touch the resource's smart pointer */
+    uint32_t known;          /* fast: the resource it holds, while no guest call or hand-over could change it (0: ask) */
+    uint32_t kept, count;    /* fast: lazy flags of the last delete, not published yet: 1 the count, 2 delete of null */
 } ps_ctx;
 
 /* the machine as a guest call or hand-over left it */
@@ -144,12 +189,35 @@ PS_INLINE void ps_sync_in(ps_ctx *c)
     c->cw = g_fpu_cw;
     c->round_mask = g_fp_round_mask;
     c->store_mask = g_fp_store_mask;
+    if (c->fast) {
+        c->heap = -1;
+        c->known = 0;
+#if PS_LEAN
+        const unsigned rc = (c->cw >> 10) & 3u;
+        c->tidy = c->round_mask == ((c->cw & 0x300u) ? ~0ull : rc == 3u ? ~0x1FFFFFFFull : 0) &&
+                  c->store_mask == (rc == 0 ? ~0ull : rc == 3u ? ~0x1FFFFFFFull : 0);
+        c->status = (g_fpu_sw & 0x7Fu) | lift32_top() << 11;
+        if (c->status & 63u & ~(unsigned)c->cw) c->status |= 0x8080u;
+#endif
+    }
+}
+
+/* test ecx, 0xFFF after a delete's count, test al, al after a delete of null */
+PS_INLINE void ps_flags_out(ps_ctx *c)
+{
+    if (!c->fast || !c->kept) return;
+    g_flag_k = c->kept == 1u ? FK_TEST : FK_NARROW(FK_TEST, 24);
+    g_flag_a = c->kept == 1u ? c->count : 1u << 24;
+    g_flag_b = c->kept == 1u ? 0xFFFu : 1u << 24;
+    g_flag_cf = 0;
+    c->kept = 0;
 }
 
 /* what a guest call or the exit sees: the compare word, EBX as published, the counter (a value someone else
  * wrote since it was read is an early hand-over asked for: kept, the local count is dropped) */
 PS_INLINE void ps_sync_out(ps_ctx *c)
 {
+    ps_flags_out(c);
     void_fpu_cmp = c->cmp;
     if (c->ebx_dirty) {
         g_ebx = c->ebx_pub;
@@ -180,6 +248,7 @@ PS_INLINE void ps_edge(ps_ctx *c, uint32_t ebx, uint32_t esi, uint32_t edi, uint
         c->edges = 0;
         g_backedges = 0;
         void_fpu_cmp = c->cmp;
+        ps_flags_out(c);
         c->ebx_dirty = 0;
         g_eax = c->eax; g_ecx = c->ecx; g_edx = c->edx; g_ebx = ebx;
         g_esp = c->esp; g_ebp = ebp; g_esi = esi; g_edi = edi;
@@ -213,8 +282,9 @@ PS_INLINE void ps_fldcw(ps_ctx *c, uint16_t cw)
 /* One fld/fstp of a finished value. The lifted body keeps the value on the global window and pops it;
  * the slot the push wrote and the copy pop leaves at st(7) are both that value (in-place fmul/fadd overwrite
  * the same slot before the pop). */
-PS_INLINE void ps_window_move(double v)
+PS_INLINE void ps_window_move(const ps_ctx *c, double v)
 {
+    if (PS_LEAN && c->fast) return;
     fp_push(v);
     (void)fp_pop();
 }
@@ -226,6 +296,11 @@ PS_INLINE int32_t ps_fistp_chop(ps_ctx *c, double v)
 {
     const uint16_t saved = c->cw;
     c->eax = (uint32_t)saved | 0x0C00u;
+#if PS_LEAN
+    if (c->fast && __builtin_expect(c->tidy, 1))      /* the two fldcw leave nothing behind */
+        return (int32_t)lift32_fist_st0(v, 0, 32, (uint16_t)(saved | 0x0C00u), 0);
+    if (c->fast) void_fpu_cmp = c->cmp;               /* read back below; the fast compares keep it in c */
+#endif
     fp_push(v);
     ps_fldcw(c, (uint16_t)c->eax);
     const int32_t value = (int32_t)lift32_fist_status(g_st[0], g_st_i64[0], 32, g_fpu_cw, 0);
@@ -239,6 +314,13 @@ PS_INLINE int32_t ps_fistp_chop(ps_ctx *c, double v)
  * SET_LO16 leaves the high half of EAX. Returns AH. */
 PS_INLINE unsigned ps_status_ah(ps_ctx *c)
 {
+#if PS_LEAN
+    if (c->fast) {
+        const uint32_t sw = c->status | (c->cmp == 2 ? 0x4500u : c->cmp < 0 ? 0x100u : c->cmp == 0 ? 0x4000u : 0);
+        c->eax = (c->eax & 0xFFFF0000u) | sw;
+        return sw >> 8;
+    }
+#endif
     const uint16_t sw = lift32_status();
     c->eax = (c->eax & 0xFFFF0000u) | sw;
     return (unsigned)sw >> 8;
@@ -247,6 +329,10 @@ PS_INLINE unsigned ps_status_ah(ps_ctx *c)
 /* fld a; fcomp b; fnstsw AX. */
 PS_INLINE unsigned ps_compare(ps_ctx *c, double a, double b)
 {
+    if (PS_LEAN && c->fast) {
+        c->cmp = FPU_CMP(a, b);
+        return ps_status_ah(c);
+    }
     fp_push(a);
     c->cmp = FPU_CMP(a, b);
     void_fpu_cmp = c->cmp;
@@ -257,6 +343,7 @@ PS_INLINE unsigned ps_compare(ps_ctx *c, double a, double b)
 /* fld b; fld a; fucompp; fnstsw AX. The period check (0x00B10192) is this pair, not one fcomp. */
 PS_INLINE unsigned ps_fucompp(ps_ctx *c, double a, double b)
 {
+    if (PS_LEAN && c->fast) return ps_compare(c, a, b);
     fp_push(b);
     fp_push(a);
     c->cmp = FPU_CMP(a, b);
@@ -274,16 +361,149 @@ PS_INLINE uint32_t ps_get(ps_ctx *c, uint32_t pointer, uint32_t reload, void (*s
 {
     c->ebx_pub = ebx;
     c->ebx_dirty = 1;
+    if (c->fast && reload == PS_RELOAD_RES && c->known) {
+        c->ecx = 0;
+        return c->eax = c->known;
+    }
     const uint32_t pending = ld32(reload);
     if (__builtin_expect(ld8(pointer + 4u) && !pending, 1)) {
         c->ecx = pending;
         c->eax = ld32(pointer);
+        if (c->fast && reload == PS_RELOAD_RES && c->apart) c->known = c->eax;
         return c->eax;
     }
     c->ecx = pointer;
     c->esp = sp;
     ps_call(c, slow);
     return c->eax;
+}
+
+/* ------------------------------------------------- the allocator natively (fast) */
+/* the state alloc_native.c's owner_thread() asks for, once until the next guest call or hand-over */
+PS_INLINE uintptr_t ps_heap_words(void)
+{
+    uintptr_t words = ADDR(PS_HEAP_REGION);
+#if defined(__aarch64__)
+    __asm__("" : "+r"(words));                        /* one register instead of an address constant per word */
+#endif
+    return words;
+}
+#define PS_WORD(words, va) (*(uint32_t *)((words) + ((va) - PS_HEAP_REGION)))
+
+PS_INLINE int ps_heap(ps_ctx *c)
+{
+    if (c->heap < 0)
+        c->heap = PS_WORD(ps_heap_words(), PS_HEAP_BASE) != 0 &&
+                  ld32(ld32(ld32(FS_BASE + 0x2Cu) + ld32(PS_HEAP_TLS_INDEX) * 4u) + PS_HEAP_OWNER) != 0;
+    return c->heap;
+}
+
+/* 0x00878C90: the bucket of a size 1..0x8000 */
+PS_INLINE uint32_t ps_bucket(uint32_t size)
+{
+    if (size <= 8u) return 0;
+    uint32_t v = (size - 1u) | 7u, b = 0;
+    if (v & 0x7E00u) { v >>= 8; b = 16; }
+    if (v & 0x1E0u) { v >>= 4; b += 8; }
+    if (v & 0x18u) { v >>= 2; b += 4; }
+    if (v & 4u) { v >>= 1; b += 2; }
+    return b + v - 6u;
+}
+
+/* 0x008791F0: a block of 1..0x8000 bytes, or 0 with nothing changed */
+PS_INLINE uint32_t ps_take(uint32_t size)
+{
+    const uintptr_t words = ps_heap_words();
+    const int same = ld32(PS_HEAP_LAST_SIZE) == size;
+    const uint32_t slot = same ? PS_WORD(words, PS_HEAP_LAST_BUCKET) : PS_HEAP_HEADS + ps_bucket(size) * 4u;
+    const uint32_t head = ld32(slot);
+    if (__builtin_expect(!head, 0)) return 0;
+    st32(slot, ld32(head));
+    if (!same) {
+        st32(PS_HEAP_LAST_SIZE, size);
+        PS_WORD(words, PS_HEAP_LAST_BUCKET) = slot;
+    }
+    return head;
+}
+
+/* can 0x00879240(p) be a plain push? (no change; the count of frees moves only with a free) */
+PS_INLINE int ps_can_give(uint32_t p)
+{
+    const uintptr_t words = ps_heap_words();
+    const uint32_t base = PS_WORD(words, PS_HEAP_BASE);
+    return p >= base && p <= base + 0x20000000u && ((PS_WORD(words, PS_HEAP_FREES) + 1u) & 0xFFFu) != 0;
+}
+
+/* 0x00879240(p) after ps_can_give: EAX the bucket, ECX the count, EDX the old head */
+PS_INLINE void ps_give(ps_ctx *c, uint32_t p)
+{
+    const uintptr_t words = ps_heap_words();
+    const uint32_t count = PS_WORD(words, PS_HEAP_FREES) + 1u;
+    const uint32_t slot = PS_HEAP_HEADS + (uint32_t)*(uint8_t *)(words + ((p - PS_WORD(words, PS_HEAP_BASE)) >> 20)) * 4u;
+    const uint32_t old = ld32(slot);
+    PS_WORD(words, PS_HEAP_FREES) = count;
+    st32(p, old);
+    st32(slot, p);
+    c->eax = slot; c->ecx = count; c->edx = old;
+    c->kept = 1u; c->count = count;
+    c->calls++;
+}
+
+/* operator delete(p), p not null, called from the update's own frame */
+PS_INLINE void ps_delete(ps_ctx *c, uint32_t p, uint32_t esp0)
+{
+    if (c->fast && ps_heap(c) && __builtin_expect(ps_can_give(p), 1)) {
+        ps_give(c, p);
+        return;
+    }
+    c->esp = esp0;
+    ps_push(c, p);
+    ps_call(c, sub_00879240);
+}
+
+/* The growths 0x0041FD50 / 0x00B10580 (4-byte elements) and 0x009AB870 (12): one element of `words` words behind
+ * begin..end. Returns the new block, or 0 with nothing changed. ECX the old count; EAX EDX what the delete of the
+ * old block left. */
+PS_INLINE uint32_t ps_grow(ps_ctx *c, uint32_t begin, uint32_t end, const uint32_t *value, uint32_t words, uint32_t *bytes)
+{
+    const uint32_t element = words * 4u, held = end - begin;
+    if (end < begin || held > 0x4000u || held % element || !ps_heap(c) || (begin && !ps_can_give(begin))) return 0;
+    const uint32_t count = held / element, size = (count + (count ? count : 1u)) * element;
+    if (size > 0x8000u) return 0;
+    const uint32_t block = count ? ps_take(size) : ps_take(element);      /* the first block's bucket is a constant */
+    if (__builtin_expect(!block, 0)) return 0;
+    for (uint32_t at = 0; at < held; at += 4u) st32(block + at, ld32(begin + at));
+    for (uint32_t w = 0; w < words; ++w) st32(block + held + 4u * w, value[w]);
+    if (begin) ps_give(c, begin);
+    else c->kept = 2u;                                /* delete of null */
+    c->ecx = count;
+    c->calls++;
+    *bytes = size;
+    return block;
+}
+
+/* The cast's result for the last vtable seen: vtable << 32 | the distance (0: none yet). */
+static _Atomic(uint64_t) ps_cast_known;
+
+/* __RTDynamicCast(object, 0, source, NGScene::CStandardParticleEffect, 0): 1 with the result in EAX */
+PS_INLINE int ps_cast_known_for(ps_ctx *c, uint32_t object)
+{
+    if (!object) return 0;
+    const uint64_t known = __c11_atomic_load(&ps_cast_known, __ATOMIC_RELAXED);
+    if (!known || (uint32_t)(known >> 32) != ld32(object)) return 0;
+    c->eax = object + (uint32_t)known;
+    c->calls++;
+    return 1;
+}
+
+/* after the original's cast of `object` with this vtable: kept when it found the class and the complete object
+ * locator has no construction displacement (then nothing of the object but its vtable went into the result) */
+static __attribute__((noinline, cold)) void ps_cast_learn(uint32_t object, uint32_t vtable, uint32_t result)
+{
+    if (!object || !result || vtable < 4u || ld32(object) != vtable) return;
+    const uint32_t locator = ld32(vtable - 4u);
+    if (!locator || ld32(locator) != 0 || ld32(locator + 8u) != 0) return;
+    __c11_atomic_store(&ps_cast_known, (uint64_t)vtable << 32 | (uint32_t)(result - object), __ATOMIC_RELAXED);
 }
 
 /* The temporary vector<float> at [esp+0x2C] (begin, end, capacity): host locals, in the frame for a growth. */
@@ -312,6 +532,18 @@ PS_INLINE void ps_push_float(ps_ctx *c, ps_vec *v, uint32_t value, uint32_t valu
         c->ecx = value_at;
         c->edx = value;
         return;
+    }
+    if (c->fast) {
+        uint32_t bytes;
+        const uint32_t block = ps_grow(c, v->begin, v->end, &value, 1u, &bytes);
+        if (__builtin_expect(block, 1)) {
+            v->end = block + (v->end - v->begin) + 4u;
+            v->begin = block;
+            v->cap = block + bytes;
+            c->edx = v->cap;                   /* reloaded after the delete of the old block */
+            c->eax = v->end - 4u;
+            return;
+        }
     }
     st32(value_at, value);
     ps_vec_out(v, esp0);
@@ -342,6 +574,19 @@ PS_INLINE void ps_push_int(ps_ctx *c, ps_vec *v, int32_t value, uint32_t value_a
         c->eax = v->end - 4u;
         return;
     }
+    const uint32_t word = bits_of(ps_f32(c, (double)value));
+    if (c->fast) {
+        uint32_t bytes;
+        const uint32_t block = ps_grow(c, v->begin, v->end, &word, 1u, &bytes);
+        if (__builtin_expect(block, 1)) {
+            v->end = block + (v->end - v->begin) + 4u;
+            v->begin = block;
+            v->cap = block + bytes;
+            c->edx = v->cap;                   /* reloaded after the delete of the old block */
+            c->eax = v->end - 4u;
+            return;
+        }
+    }
     st32(value_at, (uint32_t)value);
     ps_vec_out(v, esp0);
     c->esp = esp0 - 12u;
@@ -367,6 +612,20 @@ PS_INLINE void ps_push_record(ps_ctx *c, uint32_t vector, const uint32_t record[
     const uint32_t end = ld32(vector + 4u);
     c->eax = end;                                 /* mov eax, [ecx+4]: over the chop word */
     if (end == ld32(vector + 8u)) {
+        if (c->fast) {
+            uint32_t bytes;
+            const uint32_t begin = ld32(vector), block = ps_grow(c, begin, end, record, 3u, &bytes);
+            if (__builtin_expect(block, 1)) {
+                st32(vector + 8u, block + bytes);
+                st32(vector, block);
+                st32(vector + 4u, block + (end - begin) + 12u);
+                if (!begin) {                     /* delete of null: AL 1 over the end pointer, EDX kept (0) */
+                    c->eax = ((block + 12u) & 0xFFFFFF00u) | 1u;
+                    c->edx = 0;
+                }
+                return;
+            }
+        }
         st32(record_at, record[0]);
         st32(record_at + 4u, record[1]);
         st32(record_at + 8u, record[2]);
@@ -407,6 +666,18 @@ PS_INLINE void ps_push_record(ps_ctx *c, uint32_t vector, const uint32_t record[
         st32(vector + 4u, ld32(vector + 4u) + 12u);
         c->eax = ld32(vector + 4u) - 12u;
         return;
+    }
+    if (c->fast) {
+        uint32_t bytes;
+        const uint32_t begin = ld32(vector), block = ps_grow(c, begin, end, record, 3u, &bytes);
+        if (__builtin_expect(block, 1)) {
+            st32(vector + 8u, block + bytes);
+            st32(vector, block);
+            st32(vector + 4u, block + (end - begin) + 12u);
+            if (!begin) c->edx = 0;           /* delete of null keeps the copy's last EDX */
+            c->eax = block + (end - begin);
+            return;
+        }
     }
     st32(record_at, record[0]);
     st32(record_at + 4u, record[1]);
@@ -505,7 +776,7 @@ PS_INLINE void ps_history_record(const ps_lines *l)
     ++ps_hist.n;
 }
 
-static void ps_spawn(ps_report *report)
+PS_INLINE void ps_body(ps_report *report, const int fast)
 {
     const uint32_t E = g_esp, self = g_ecx;
     const uint32_t in_ebx = g_ebx, in_esi = g_esi, in_edi = g_edi, in_ebp = g_ebp;
@@ -514,6 +785,7 @@ static void ps_spawn(ps_report *report)
     ps_ctx c;
     c.eax = g_eax; c.ecx = self; c.edx = g_edx; c.esp = esp0;
     c.ebx_pub = 0; c.ebx_dirty = 0; c.calls = 0;
+    c.fast = fast; c.heap = -1; c.tidy = 0; c.status = 0; c.apart = 0; c.known = 0; c.kept = 0; c.count = 0;
     ps_sync_in(&c);
     ps_vec v = {0, 0, 0};
     uint32_t fx = 0, res = 0, buffer = 0, ebp = 0, n = 0, limit = 0, mark = 0;
@@ -551,14 +823,19 @@ static void ps_spawn(ps_report *report)
 
     /* 0x00B1003E: cast to NGScene::CStandardParticleEffect */
     c.eax = ld32(self + 0x14u);
-    c.esp = esp0;
-    ps_push(&c, 0);
-    ps_push(&c, PS_TYPE_EFFECT);
-    ps_push(&c, PS_TYPE_SOURCE);
-    ps_push(&c, 0);
-    ps_push(&c, c.eax);
-    ps_call(&c, sub_00D119FC);
+    if (!fast || !ps_cast_known_for(&c, c.eax)) {
+        const uint32_t object = c.eax, vtable = fast && object ? ld32(object) : 0;
+        c.esp = esp0;
+        ps_push(&c, 0);
+        ps_push(&c, PS_TYPE_EFFECT);
+        ps_push(&c, PS_TYPE_SOURCE);
+        ps_push(&c, 0);
+        ps_push(&c, c.eax);
+        ps_call(&c, sub_00D119FC);
+        if (fast) ps_cast_learn(object, vtable, c.eax);
+    }
     fx = c.eax;
+    if (fast) c.apart = smart - fx >= 0xC0u && fx - smart >= 5u;    /* the stores below reach fx..fx+0xBF and heap blocks */
     {
         /* the prefetch's second level (hints only): the cast gave the first level time to arrive */
         const uint32_t particle = ld32(pf_res + 0x44u), buffer = ld32(pf_emitter + 0x14u);
@@ -591,9 +868,7 @@ static void ps_spawn(ps_report *report)
     const uint32_t instances = fx + 0xA4u;        /* [esp+0x28] */
     c.eax = ld32(instances);
     if (c.eax) {
-        c.esp = esp0;
-        ps_push(&c, c.eax);
-        ps_call(&c, sub_00879240);
+        ps_delete(&c, c.eax, esp0);
         c.esp = esp0;
     }
     st32(instances, 0);
@@ -631,10 +906,12 @@ static void ps_spawn(ps_report *report)
         const uint32_t now = c.eax;
         c.ecx = self;
         s = ps_time(&c, self, now, fx, esp0);
-        int64_t shadow = 0;
-        X87_GPUSH(s, shadow);
-        X87_GPOP(s, shadow);
-        (void)shadow;
+        if (!(PS_LEAN && fast)) {
+            int64_t shadow = 0;
+            X87_GPUSH(s, shadow);
+            X87_GPOP(s, shadow);
+            (void)shadow;
+        }
         t = ps_f32(&c, s);                         /* [esp+0x14] */
     }
 
@@ -709,7 +986,7 @@ periodic:
     s = (double)(int32_t)c.edx;
     s = ps_pc(&c, s * (double)ldf(res + 0x74u));
     s = ps_pc(&c, (double)t - s);
-    ps_window_move(s);                            /* fild; fmul; fsubr; fstp [esp+0x10] */
+    ps_window_move(&c, s);                            /* fild; fmul; fsubr; fstp [esp+0x10] */
     first = ps_f32(&c, s);
     if ((int32_t)n > 0) {
         uint32_t i = 0;                           /* [esp+0x20] */
@@ -724,7 +1001,7 @@ periodic:
             c.eax = i + 1u;
             ebp = v.begin;
             const int again = (int32_t)c.eax < (int32_t)n;
-            ps_window_move(s);                    /* fld; fadd; fstp [esp+0x10], before the back-edge */
+            ps_window_move(&c, s);                    /* fld; fadd; fstp [esp+0x10], before the back-edge */
             first = ps_f32(&c, s);
             i = c.eax;
             ps_edge(&c, fx, n, smart, ebp);       /* 0x00B102C3 */
@@ -758,11 +1035,11 @@ records:
                 c.ecx = (c.ecx & 0xFFFFFF00u) | (k == 0);
                 record[1] = (v.end & 0xFFFFFF00u) | (k == 0);      /* mov byte ptr [esp+0x30], cl */
                 c.ecx = smart;
-                ps_window_move(s);                                 /* fld scale; fmul; fstp [esp+0x2C] */
+                ps_window_move(&c, s);                                 /* fld scale; fmul; fstp [esp+0x2C] */
                 record[0] = bits_of(ps_f32(&c, s));
                 s = (double)t;
                 s = ps_pc(&c, s - (double)ldf(ebp + k * 4u));
-                ps_window_move(s);                                 /* fld t; fsub; fstp [esp+0x20], before the accessor */
+                ps_window_move(&c, s);                                 /* fld t; fsub; fstp [esp+0x20], before the accessor */
                 const float age = ps_f32(&c, s);
                 res = ps_get(&c, smart, PS_RELOAD_RES, sub_004B7AA0, count, esp0);
                 s = (double)age;
@@ -783,9 +1060,7 @@ records:
     }
     if (ebp) {
         /* 0x00B10374: the temporary vector freed */
-        c.esp = esp0;
-        ps_push(&c, ebp);
-        ps_call(&c, sub_00879240);
+        ps_delete(&c, ebp, esp0);
     }
     goto done;
 
@@ -807,6 +1082,20 @@ done:
         report->exact = c.calls == mark;
         report->calls = c.calls;
     }
+}
+
+/* the callouts as guest calls (build b16's path), and native; <data>/particle-spawn-callouts-original selects */
+static __attribute__((noinline)) void ps_spawn_callouts(ps_report *report) { ps_body(report, 0); }
+static __attribute__((noinline)) void ps_spawn_fast(ps_report *report) { ps_body(report, 1); }
+
+static void ps_spawn(ps_report *report)
+{
+    static void_native_mode_cache cache = VOID_NATIVE_MODE_CACHE_INIT;
+    if (__builtin_expect(void_native_mode_get(&cache, "particle-spawn-callouts-original",
+                                              "[particle-spawn-callouts] original=%d (cached for this process)"), 0))
+        ps_spawn_callouts(report);
+    else
+        ps_spawn_fast(report);
 }
 
 /* ----------------------------------------------------------- check mode */

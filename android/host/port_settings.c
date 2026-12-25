@@ -36,6 +36,7 @@
  * profile runs. The frame pump applies changed values. */
 #include "host.h"
 #include "touch.h"
+#include "session_log.h"
 #include <math.h>
 #include <string.h>
 
@@ -43,9 +44,18 @@ void sub_00C11400_lifted(void);
 
 #ifdef VOID_ANDROID_APP
 void void_android_settings_changed(int which, float value);
+void void_android_settings_preview(int which, float value);
 #else
 static void void_android_settings_changed(int which, float value) { (void)which; (void)value; }
+static void void_android_settings_preview(int which, float value) { (void)which; (void)value; }
 #endif
+static int port_live_session;
+static void port_settings_changed(int which, float value)
+{
+    /* A developer experiment is process-local, including Java's preference mirror. */
+    if (port_live_session) void_android_settings_preview(which, value);
+    else void_android_settings_changed(which, value);
+}
 void void_touch_set_cutout_margin(int mode);   /* touch_scale.c */
 
 enum { PORT_UI, PORT_RENDER, PORT_CAMERA, PORT_FPS, PORT_CURSOR_X, PORT_CURSOR_Y, PORT_TOUCH_CURSOR, PORT_LAN_VPN,
@@ -142,6 +152,7 @@ static int register_variable(uint32_t scratch, const char *name, uint32_t storag
     MEMF(scratch + 12) = value;
     uint32_t value_chars = guest_string(text, scratch + 16, 1);
     if (!name_chars || !value_chars) return 0;
+    void_session_variable(scratch, scratch + 12, level);
     const uint32_t args[3] = { storage, scratch + 12, level };
     g_ecx = scratch;
     g_edx = copier;
@@ -205,6 +216,7 @@ static void register_port_variables(void)
 /* Variable registration: the first one also registers the port's. */
 void sub_00C11400(void)
 {
+    if (void_vm_readable(g_esp + 8, 8)) void_session_variable(g_ecx, MEM32(g_esp + 8), MEM32(g_esp + 12));
     if (port_state) { sub_00C11400_lifted(); return; }
     port_state = 1;
     sub_00C11400_lifted();
@@ -255,7 +267,7 @@ int void_port_fog(void) { return port_value(PORT_FOG, 0.0f, 1.0f) >= 0.5f; }
 int void_port_battle_blur(void) { return port_value(PORT_BATTLE_BLUR, 0.0f, 1.0f) >= 0.5f; }
 int void_port_shadow_fix(void) { return port_value(PORT_SHADOW_FIX, 0.0f, 1.0f) >= 0.5f; }
 int void_port_fast_ai(void) { return port_value(PORT_FAST_AI, 0.0f, 1.0f) >= 0.5f; }
-int void_port_filter(int ui) { return (int)lroundf(port_value(ui ? PORT_UI_FILTER : PORT_WORLD_FILTER, 0.0f, 3.0f)); }
+int void_port_filter(int ui) { return (int)lroundf(port_value(ui ? PORT_UI_FILTER : PORT_WORLD_FILTER, 0.0f, ui ? 4.0f : 3.0f)); }
 float void_port_sharpness(void) { return port_value(PORT_SHARPNESS, 0.0f, 1.0f); }
 /* 0 none, 1 the description screens (the hero screen's page layout), 2 every screen. */
 int void_port_cutout_margin(void) { return (int)lroundf(port_value(PORT_CUTOUT, 0.0f, 2.0f)); }
@@ -398,12 +410,10 @@ void void_port_scales(float *ui, float *render)
  * stack: profile level, -1 keeps it; RET 4): it updates the value and runs the copiers. */
 void sub_00C11900(void);
 
-static void port_set_variable(const char *name, float value)
+static void port_assign_variable(const char *name, float value, const char *text)
 {
     uint32_t scratch = void_galloc(32);
     if (!scratch) return;
-    char text[32];
-    snprintf(text, sizeof text, "%g", (double)value);
     uint32_t name_chars = guest_string(name, scratch, 0);
     MEMF(scratch + 12) = value;
     uint32_t value_chars = guest_string(text, scratch + 16, 1);
@@ -422,6 +432,126 @@ static void port_set_variable(const char *name, float value)
     if (name_chars) void_gfree(name_chars);
     if (value_chars) void_gfree(value_chars);
     void_gfree(scratch);
+}
+
+static void port_set_variable(const char *name, float value)
+{
+    char text[32];
+    snprintf(text, sizeof text, "%g", (double)value);
+    port_assign_variable(name, value, text);
+}
+
+/* These new entry points are checked against the three original registration
+ * bodies, not inferred from a relative address. Existing setter adaptation stays
+ * in config/*.patches.json. No new contract mapping or generated seam is needed. */
+static uint32_t port_live_entry(int kind)
+{
+#ifndef HOMM5_LEGACY_UI
+    return kind == 2 ? 0x00832750u : kind ? 0x00C70AF0u : 0x00C11860u;
+#else
+    if (!strcmp(HOMM5_EDITION, "vanilla")) return kind == 2 ? 0x007C36F0u : kind ? 0x00A5A390u : 0x00AA5B30u;
+    if (!strcmp(HOMM5_EDITION, "hof")) return kind == 2 ? 0x007A9FE0u : kind ? 0x00AD37C0u : 0x00B54DA0u;
+    return 0;
+#endif
+}
+
+static int port_live_name(const char *name)
+{
+    if (!strncmp(name, "gfx_", 4) || !strncmp(name, "port_", 5)) return 1;
+    static const char *const names[] = {
+        "show_movement_path", "spellbook_animation", "adventure_speed_human", "adventure_speed_ai",
+        "prefer_special_hero_trail", "combat_show_grid", "combat_show_movement_shade",
+        "combat_show_target_shade", "camera_cinematic", "combat_turn_speed", "combat_time_factor",
+        "app_always_active", "ui_use_hwcursor", "h5_simple_render", "adv_camera_mode", "town_enable_flyby"
+    };
+    for (unsigned i = 0; i < sizeof names / sizeof *names; ++i)
+        if (!strcmp(name, names[i])) return 1;
+    return 0;
+}
+
+/* Getter fastcall(name, fallback) returns the registry's {float, wide string}.
+ * A null fallback distinguishes an unknown variable without creating one. */
+uint32_t void_port_variable(const char *name)
+{
+    uint32_t entry = port_live_entry(0);
+    if (!entry || !void_dispatch_find(entry)) return 0;
+    uint32_t object = void_galloc(12);
+    if (!object) return 0;
+    uint32_t chars = guest_string(name, object, 0), result = 0;
+    if (chars) {
+        g_ecx = object; g_edx = 0;
+        result = void_call_guest(entry, 0, NULL, 0);
+        void_gfree(chars);
+    }
+    void_gfree(object);
+    return result;
+}
+
+static int port_live_get(const char *name, float *number, char *text, size_t capacity)
+{
+    uint32_t result = void_port_variable(name);
+    int ok = result && void_vm_readable(result, 16);
+    if (ok) {
+        *number = MEMF(result);
+        uint32_t begin = MEM32(result + 4), end = MEM32(result + 8);
+        ok = end >= begin && end - begin <= 126 && !((end - begin) & 1) &&
+             (!end || void_vm_readable(begin, end - begin));
+        if (ok) {
+            size_t n = (end - begin) / 2;
+            if (n >= capacity) n = capacity - 1;
+            for (size_t i = 0; i < n; ++i) {
+                uint16_t c = MEM16(begin + 2 * (uint32_t)i);
+                text[i] = c >= 32 && c <= 126 ? (char)c : '?';
+            }
+            text[n] = 0;
+        }
+    }
+    return ok;
+}
+
+/* Guest window thread only. The caller saves all guest state and rejects nested
+ * loading/scene/stateblock calls before draining the native input queue. */
+void void_port_live_command(const char *action, const char *name, const char *value)
+{
+    if (port_state != 2) { void_log("[live-settings] rejected not-ready"); return; }
+    if (!strcmp(action, "sync")) { void_log("[live-settings] sync %s", name); return; }
+    if (!strcmp(action, "apply")) {
+        uint32_t entry = port_live_entry(1), arg = 0;
+        if (!entry || !void_dispatch_find(entry)) { void_log("[live-settings] rejected apply-entry"); return; }
+        port_live_session = 1;
+        /* Accept issues gfx_recreate after copying the page's values. Call only
+         * that original callback; do not invoke the page or its profile save. */
+        uint32_t result = void_call_guest(entry, 1, &arg, 1);
+        void_log("[live-settings] apply %s result=%08X", result & 255 ? "ok" : "failed", result);
+        return;
+    }
+    float number;
+    char text[64];
+    if (!port_live_name(name) || !port_live_get(name, &number, text, sizeof text)) {
+        void_log("[live-settings] rejected unknown %s", name);
+        return;
+    }
+    if (!strcmp(action, "setvar")) {
+        /* Preset expansion owns an options-page object; LOD models are cached.
+         * These remain restart tests until their independent live path is proven. */
+        if (!strcmp(name, "gfx_quality") || !strcmp(name, "port_lod_fix")) {
+            void_log("[live-settings] rejected restart-only %s", name);
+            return;
+        }
+        port_live_session = 1;
+        port_assign_variable(name, strtof(value, NULL), value);
+        if (!strcmp(name, "gfx_gamma")) {
+            /* The options page previews gamma separately from gfx_recreate. */
+            uint32_t entry = port_live_entry(2), arg = 0;
+            if (entry && void_dispatch_find(entry)) void_call_guest(entry, 1, &arg, 1);
+            else { void_log("[live-settings] rejected gamma-preview"); return; }
+        }
+        if (!port_live_get(name, &number, text, sizeof text)) {
+            void_log("[live-settings] rejected readback %s", name);
+            return;
+        }
+    }
+    void_log("[live-settings] %s %s value=%.9g text=%s", action, name, (double)number, text);
 }
 
 /* Guest window thread: an item the player picked (or a profile's) sets the value; a value
@@ -469,27 +599,27 @@ void void_port_settings_pump(void)
     if (ui != port_applied[PORT_UI]) {
         port_applied[PORT_UI] = ui;
         void_touch_set_scale(ui);
-        void_android_settings_changed(PORT_UI, ui);
+        port_settings_changed(PORT_UI, ui);
     }
     if (render != port_applied[PORT_RENDER]) {
         port_applied[PORT_RENDER] = render;
         void_touch_set_render_scale(render);
-        void_android_settings_changed(PORT_RENDER, render);
+        port_settings_changed(PORT_RENDER, render);
     }
     float army_actions = (float)void_port_army_actions();
     if (army_actions != port_applied[PORT_ARMY_ACTIONS]) {
         port_applied[PORT_ARMY_ACTIONS] = army_actions;
-        void_android_settings_changed(4, army_actions);
+        port_settings_changed(4, army_actions);
     }
     float camera = void_port_camera_sensitivity();
     if (camera != port_applied[PORT_CAMERA]) {
         port_applied[PORT_CAMERA] = camera;
-        void_android_settings_changed(PORT_CAMERA, camera);
+        port_settings_changed(PORT_CAMERA, camera);
     }
     float fps = void_port_fps_limit();
     if (fps != port_applied[PORT_FPS]) {
         port_applied[PORT_FPS] = fps;
-        void_android_settings_changed(PORT_FPS, fps);
+        port_settings_changed(PORT_FPS, fps);
     }
     float cutout = (float)void_port_cutout_margin();
     if (cutout != port_applied[PORT_CUTOUT]) {

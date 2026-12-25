@@ -19,8 +19,9 @@ sides read after it (the resource's period, the buffer's start, the reload word 
 to their slow paths, the counter).
 
 Both sides run on the same restored state; the final GPRs, lazy flags, counter, x87 top/compare/control word/masks,
-the whole x87 window and its index, MMX, SSE, every guest byte but the stack below the final ESP and the event
-sequences must be equal. Scenarios: the effect object live, missing (built, or the allocator failing) or flagged;
+the live x87 values and integer shadows bit for bit, MMX, SSE, every guest byte but the stack below the final ESP and the event
+sequences must be equal. Only physical window position, inactive cells, tags, C1 and sticky exceptions are
+excluded. Scenarios: the effect object live, missing (built, or the allocator failing) or flagged;
 the cast giving the effect, another object or null; the transform copied with and without overlap; previous
 instances or none; smart pointers resolved, unresolved with the object loaded, looked up again (to the same, another
 or no object, a failing cast) or empty, with the reload words set; the scene time before, at and after the start and
@@ -75,15 +76,17 @@ UNITS = {
     "hof": {"game_0469.c": ["009B9010", "009B8F10", "009B8EB0", "009B9610"], "game_0046.c": ["004872A0", "004874A0"],
             "game_0084.c": ["004F33C0"]},
 }
-# SHA-256/64 of each production body the kernel follows (also listed in the kernel's header comment).
+# SHA-256/64 of the current production bodies, including lean x87 transforms.
+# The kernel header lists the older nonlean transform's digests. Reproducing
+# those transforms recovers all previous pins; only these three updates change.
 PINS = {
-    "toe": {"00B10030": "e3802cb5832c4847", "00B0FF00": "5ab3ce4497b2be7c", "00B0FEA0": "1678d7615620640a",
+    "toe": {"00B10030": "8d9a4597d05be566", "00B0FF00": "5ab3ce4497b2be7c", "00B0FEA0": "1678d7615620640a",
             "004B7AA0": "8dc7459fa8f6d8a5", "00C7E2F0": "4d23ff67685b37b4", "004201A0": "92cd8235a73404b0",
             "00B10630": "5ee4708e2155a59a", "00585490": "d038a864361c6761"},
-    "vanilla": {"00BCC170": "9d6d38191aea1ff1", "00BCC070": "50899808e2476bca", "00BCC010": "e649db26a8c8b350",
+    "vanilla": {"00BCC170": "b172ac6a4dc1cf1f", "00BCC070": "50899808e2476bca", "00BCC010": "e649db26a8c8b350",
                 "00BCC770": "68ae0c0f877135f4", "0093B380": "5414c1c399991f88", "0093B400": "098c1ca0bf787830",
                 "008798D0": "e2074dda515dc484"},
-    "hof": {"009B9010": "f7dfdf23dffb187d", "009B8F10": "3f86ea6434ebe139", "009B8EB0": "0405979ccde07ee3",
+    "hof": {"009B9010": "0b159625ba26c94d", "009B8F10": "3f86ea6434ebe139", "009B8EB0": "0405979ccde07ee3",
             "009B9610": "b5cd4d4e253d79fb", "004872A0": "b9935a656858c495", "004874A0": "ea80feb4b2d862e4",
             "004F33C0": "05e658dca75a7b00"},
 }
@@ -117,6 +120,8 @@ spec = json.load(sys.stdin)
 builder.configure_edition(spec["edition"])
 builder.PGO_USE = True
 builder.OUT = Path(spec["output"])
+defines = [flag for flag in builder.COMMON + builder.module_compile_flags("game-x86")
+           if flag.startswith("-DRECOMP_X87_")]
 bodies = {}
 for unit, addresses in spec["units"].items():
     prepared, _ = builder.override_source(generated_root(spec["edition"]) / "game-x86" / unit, local_xmm=True)
@@ -125,7 +130,7 @@ for unit, addresses in spec["units"].items():
         start = text.index("void sub_" + address + "(void) {")
         end = text.index("\n}\n", start) + 3
         bodies[address] = text[start:end]
-print(json.dumps({"bodies": bodies}))
+print(json.dumps({"bodies": bodies, "defines": defines}))
 '''
 
 
@@ -228,7 +233,6 @@ HARNESS_H = r'''#ifndef SPAWN_HARNESS_H
 #include <stdint.h>
 extern uint8_t memory[];
 #define VOID_GUEST_BASE ((uintptr_t)memory)
-#define RECOMP_X87_WINDOW
 #define RECOMP_YIELD_EVERY 5u
 #include "recomp_types.h"
 #endif
@@ -240,6 +244,7 @@ void void_dispatch_add(uint32_t va, void_fn fn);
 const char *void_data_dir(void);
 void void_log(const char *format, ...);
 uint64_t void_perf_now_ns(void);
+#define ADDR(va) (VOID_GUEST_BASE + (uintptr_t)(va))
 '''
 
 ORACLE_PREFIX = r'''#define RECOMP_GENERATED_CODE
@@ -275,6 +280,7 @@ uint16_t g_fpu_sw, g_fpu_tw = 0xffff; unsigned g_fpu_top_bias;
 void void_lift_trap(uint32_t address, const char *instruction) { fprintf(stderr, "LIFT TRAP %08X %s\n", address, instruction ? instruction : ""); exit(3); }
 int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc) { (void)memory; (void)bytes; (void)write; (void)pc; return 1; }
 uint64_t g_fp_round_mask, g_fp_store_mask;
+uint32_t g_fs_base;                    /* no owner thread here: every growth and delete stays a guest call */
 void (*recomp_yield_hook)(void);
 
 /* ------------------------------------------------------------ the layout */
@@ -309,6 +315,7 @@ static uint64_t hash_words(uint64_t h, uint32_t start, uint32_t end)
 typedef struct event {
     uint32_t kind, regs[8], backedges, flags[4], ret, cw;
     int32_t fp_cmp, fp_top, fp_sp;
+    double live[8]; int64_t live_i64[8];
     uint64_t masks[2], mm[8], digest, window;
     uint32_t args[6], data[8];
 } event;
@@ -333,11 +340,11 @@ static uint64_t digest_now(void)
     h = hash_words(h, ENTRY + 4u, ENTRY + 0x40u);
     return h;
 }
-/* the x87 window around its active slots */
+/* Live x87 values only; physical position and inactive cells are not outputs. */
 static uint64_t window_now(void)
 {
-    uint64_t h = 0x84222325CBF29CE4ull ^ (uint32_t)g_fp_sp;
-    int lo = g_fp_sp - 2 < 0 ? 0 : g_fp_sp - 2, hi = g_fp_sp + 9 > RECOMP_X87_SLOTS ? RECOMP_X87_SLOTS : g_fp_sp + 9;
+    uint64_t h = 0x84222325CBF29CE4ull;
+    int lo = g_fp_sp, hi = g_fp_sp + (g_fp_top > 0 ? g_fp_top : 0);
     for (int i = lo; i < hi; i++) {
         uint64_t b; memcpy(&b, &g_st_win[i], 8);
         h = (h ^ b) * 0x100000001B3ull;
@@ -368,7 +375,8 @@ static event *record(uint32_t kind, unsigned nargs)
     e->backedges = g_backedges;
     e->flags[0] = g_flag_k; e->flags[1] = g_flag_a; e->flags[2] = g_flag_b; e->flags[3] = g_flag_cf;
     e->ret = kind == 15 ? 0 : MEM32(g_esp);
-    e->cw = g_fpu_cw; e->fp_cmp = void_fpu_cmp; e->fp_top = g_fp_top; e->fp_sp = g_fp_sp;
+    e->cw = g_fpu_cw; e->fp_cmp = void_fpu_cmp; e->fp_top = g_fp_top;
+    for (int i = 0; i < g_fp_top && i < 8; i++) { e->live[i] = g_st[i]; e->live_i64[i] = g_st_i64[i]; }
     e->masks[0] = g_fp_round_mask; e->masks[1] = g_fp_store_mask;
     memcpy(e->mm, g_mm, sizeof e->mm);
     for (unsigned i = 0; i < nargs && i < 6; i++) e->args[i] = MEM32(g_esp + 4u + 4u * i);
@@ -751,6 +759,7 @@ typedef struct state {
     int32_t fp_cmp, fp_top, fp_sp;
     uint16_t fpu_sw, fpu_tw;
     unsigned fpu_bias;
+    double live[8]; int64_t live_i64[8];
     uint64_t masks[2], mm[8];
     xmm_t xmm[8];
 } state;
@@ -763,8 +772,15 @@ static state capture(void)
     s.backedges = g_backedges; s.mxcsr = g_mxcsr; s.cw = g_fpu_cw;
     s.fp_cmp = void_fpu_cmp; s.fp_top = g_fp_top; s.fp_sp = g_fp_sp;
     s.fpu_sw = g_fpu_sw; s.fpu_tw = g_fpu_tw; s.fpu_bias = g_fpu_top_bias;
+    for (int i = 0; i < g_fp_top && i < 8; i++) { s.live[i] = g_st[i]; s.live_i64[i] = g_st_i64[i]; }
     s.masks[0] = g_fp_round_mask; s.masks[1] = g_fp_store_mask;
     memcpy(s.mm, g_mm, sizeof s.mm); memcpy(s.xmm, g_xmm, sizeof s.xmm);
+    return s;
+}
+static state comparable(state s)
+{
+    /* Preserve raw input for restore; compare logical live stack outputs. */
+    s.fp_sp = 0; s.fpu_tw = 0; s.fpu_sw &= (uint16_t)~0x82FFu;
     return s;
 }
 typedef struct input {
@@ -799,8 +815,6 @@ static void restore(const uint8_t *saved)
 
 static uint8_t *input_memory, *oracle_memory;
 static event oracle_events[MAX_EVENTS];
-static double oracle_st[RECOMP_X87_SLOTS];
-static int64_t oracle_st_i64[RECOMP_X87_SLOTS];
 static unsigned max_events, handovers, records, early_exits, empty_exits;
 static unsigned kind_counts[16], slow_accessors;
 
@@ -817,6 +831,10 @@ static void describe(const event *a, const event *b)
     for (unsigned i = 0; i < 4; i++) if (a->flags[i] != b->flags[i]) fprintf(stderr, "  flag%u %08x/%08x\n", i, a->flags[i], b->flags[i]);
     for (unsigned i = 0; i < 2; i++) if (a->masks[i] != b->masks[i]) fprintf(stderr, "  mask%u differs\n", i);
     for (unsigned i = 0; i < 8; i++) if (a->mm[i] != b->mm[i]) fprintf(stderr, "  mm%u differs\n", i);
+    for (unsigned i = 0; i < 8; i++)
+        if (memcmp(&a->live[i], &b->live[i], 8) || a->live_i64[i] != b->live_i64[i])
+            fprintf(stderr, "  live%u %a/%a shadow %016llx/%016llx\n", i, a->live[i], b->live[i],
+                    (unsigned long long)a->live_i64[i], (unsigned long long)b->live_i64[i]);
 }
 
 static int compare(uint32_t seed)
@@ -827,19 +845,19 @@ static int compare(uint32_t seed)
     /* the oracle */
     restore(input_memory);
     oracle_00B10030();
-    const state expected = capture();
+    const state expected = comparable(capture());
     const unsigned expected_events = events;
     memcpy(oracle_events, log_events, events * sizeof(event));
-    memcpy(oracle_st, g_st_win, sizeof oracle_st); memcpy(oracle_st_i64, g_st_i64_win, sizeof oracle_st_i64);
     save_regions(oracle_memory);
     /* the kernel */
     restore(input_memory);
     original_calls = 0;
     hook();
-    const state actual = capture();
+    const state actual = comparable(capture());
     const uint32_t final_esp = expected.regs[4];
     int bad = memcmp(&expected, &actual, sizeof actual) != 0 || expected_events != events || original_calls != 0;
-    const int window_bad = memcmp(oracle_st, g_st_win, sizeof oracle_st) || memcmp(oracle_st_i64, g_st_i64_win, sizeof oracle_st_i64);
+    const int window_bad = memcmp(expected.live, actual.live, sizeof expected.live) ||
+                           memcmp(expected.live_i64, actual.live_i64, sizeof expected.live_i64);
     for (unsigned i = 0; !bad && i < events; i++) bad = !same_event(&oracle_events[i], &log_events[i]);
     /* memory: everything but the stack below the final ESP */
     size_t at = 0;
@@ -871,6 +889,10 @@ static int compare(uint32_t seed)
         if (expected.fp_top != actual.fp_top) fprintf(stderr, "  fp_top %d/%d\n", expected.fp_top, actual.fp_top);
         if (expected.fp_sp != actual.fp_sp) fprintf(stderr, "  fp_sp %d/%d\n", expected.fp_sp, actual.fp_sp);
         if (expected.cw != actual.cw) fprintf(stderr, "  cw %04x/%04x\n", expected.cw, actual.cw);
+        for (unsigned i = 0; i < 8; i++)
+            if (memcmp(&expected.live[i], &actual.live[i], 8) || expected.live_i64[i] != actual.live_i64[i])
+                fprintf(stderr, "  live%u %a/%a shadow %016llx/%016llx\n", i, expected.live[i], actual.live[i],
+                        (unsigned long long)expected.live_i64[i], (unsigned long long)actual.live_i64[i]);
         for (unsigned i = 0; i < 2; i++) if (expected.masks[i] != actual.masks[i]) fprintf(stderr, "  mask%u %016llx/%016llx\n", i, (unsigned long long)expected.masks[i], (unsigned long long)actual.masks[i]);
         const unsigned n = events < expected_events ? events : expected_events;
         for (unsigned i = 0; i < n; i++)
@@ -1074,8 +1096,8 @@ BRANCHES = (
      "        else { ps_cov(1); ps_call(&c, sub_00B0FF00); }"),
     ("the transform copied in place (overlap)", "                st32(to, ld32(from));",
      "                ps_cov(2); st32(to, ld32(from));"),
-    ("previous instances freed", "        ps_push(&c, c.eax);\n        ps_call(&c, sub_00879240);",
-     "        ps_cov(3); ps_push(&c, c.eax);\n        ps_call(&c, sub_00879240);"),
+    ("previous instances freed", "        ps_delete(&c, c.eax, esp0);",
+     "        ps_cov(3); ps_delete(&c, c.eax, esp0);"),
     ("no resource", "    if (!ps_get(&c, smart, PS_RELOAD_RES, sub_004B7AA0, fx, esp0)) goto done;",
      "    if (!ps_get(&c, smart, PS_RELOAD_RES, sub_004B7AA0, fx, esp0)) { ps_cov(4); goto done; }"),
     ("the wrap cell set", "            c.ecx = ld32(particle + 0x40u);", "            ps_cov(5); c.ecx = ld32(particle + 0x40u);"),
@@ -1114,8 +1136,8 @@ BRANCHES = (
     ("an instance", "                c.eax = buffer;\n                s = (double)ldf(buffer + 0x18u);",
      "                ps_cov(24); c.eax = buffer;\n                s = (double)ldf(buffer + 0x18u);"),
     ("a hand-over", "        c->edges = 0;\n        g_backedges = 0;", "        ps_cov(25); c->edges = 0;\n        g_backedges = 0;"),
-    ("the temporary vector freed", "        ps_push(&c, ebp);\n        ps_call(&c, sub_00879240);",
-     "        ps_cov(26); ps_push(&c, ebp);\n        ps_call(&c, sub_00879240);"),
+    ("the temporary vector freed", "        ps_delete(&c, ebp, esp0);",
+     "        ps_cov(26); ps_delete(&c, ebp, esp0);"),
     ("an early exit", "early:\n    st8(fx + 0xCu, 0);", "early:\n    ps_cov(27); st8(fx + 0xCu, 0);"),
     ("a spawn time pushed in place", "        st32(v->end, value);", "        ps_cov(28); st32(v->end, value);"),
     ("the spawn times grown", "    ps_call(c, sub_0041FD50);", "    ps_cov(29); ps_call(c, sub_0041FD50);"),
@@ -1182,7 +1204,10 @@ class SpawnProbe:
             if address == update:
                 body = body.replace(f"void sub_{update}(void) {{", "void oracle_00B10030(void) {", 1)
             oracle.append(body)
-        files = {"harness.h": HARNESS_H, "recomp_types.h": pc_header((ROOT / "android/runtime/recomp_types.h").read_text()),
+        model = "".join("#define " + flag[2:].replace("=", " ", 1) + "\n" for flag in cls.production["defines"])
+        files = {"harness.h": HARNESS_H, "model.h": model,
+                 "instruction_math.h": (ROOT / "android/runtime/instruction_math.h").read_text(encoding="utf-8"),
+                 "recomp_types.h": '#include "model.h"\n' + pc_header((ROOT / "android/runtime/recomp_types.h").read_text()),
                  "oracle.c": "\n".join(oracle), "probe.c": probe_text(edition)}
         for name, text in files.items():
             (cls.base / name).write_text(text, encoding="utf-8")
@@ -1200,7 +1225,9 @@ class SpawnProbe:
         out = here(self.edition) / label
         out.mkdir(parents=True, exist_ok=True)
         files = {"harness.h": HARNESS_H, "host.h": HOST_H,
-                 "recomp_types.h": pc_header((ROOT / "android/runtime/recomp_types.h").read_text()),
+                 "model.h": (self.base / "model.h").read_text(),
+                 "instruction_math.h": (ROOT / "android/runtime/instruction_math.h").read_text(encoding="utf-8"),
+                 "recomp_types.h": '#include "model.h"\n' + pc_header((ROOT / "android/runtime/recomp_types.h").read_text()),
                  "native_mode.h": (ROOT / "android/host/native_mode.h").read_text(encoding="utf-8"),
                  "kernel.c": kernel_text(self.edition, source)}
         for name, text in files.items():
@@ -1232,7 +1259,7 @@ class SpawnProbe:
         out = self.build("exact")
         for mode, calls in (("1", "1/2"), ("1\n", "1/2"), ("0", "0/0"), ("x", "0/0"), ("11", "0/0")):
             result = self.run_probe(out, ("mode=" + mode,))
-            self.assertIn("router mode %s: original calls %s, logs 1" % (mode, calls), result.stdout)
+            self.assertIn("router mode %s: original calls %s, logs %d" % (mode, calls, 1 if calls == "1/2" else 2), result.stdout)
 
     def live_switch(self):
         # '0' at the first call: the original; 0.5 s later the file says '1' but is not re-read; 1.1 s later
@@ -1436,7 +1463,7 @@ class LegacyCases(SpawnProbe):
         code = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
         used = {m[2].upper() for m in ADDRESS.finditer(code)}
         relied = set(load_contract(self.edition)["reference_addresses"][spawn_map.KERNEL_RELATIVE])
-        self.assertEqual(len(relied), 18)
+        self.assertEqual(len(relied), 25)
         self.assertFalse(used & relied, "ToE addresses left in the adapted kernel")
         self.assertLessEqual({mapping[a] for a in relied}, used)
         self.assertIn(f"#define PS_ENTRY       0x{mapping['00B10030']}u", text)

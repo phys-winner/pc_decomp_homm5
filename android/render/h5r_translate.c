@@ -185,6 +185,9 @@ static char *fix_color_shadow(const char *src, int *applied)
     const char *helper =
         "float vpShadowCoverage(highp sampler2D atlas, vec2 uv, float reference, float bias) {\n"
         " ivec2 extent = textureSize(atlas, 0);\n"
+        /* Before the branch: behind it one Vulkan driver (Android 11, Vulkan 1.1.128) returned garbage in some
+         * of the pixels, black 8x8 blocks over the whole scene, other ones in every frame. */
+        " vec4 depths = textureGather(atlas, uv, 3).wzxy;\n"
         /* Disabled shadows use a constant 1x1 texture. The unused transform may contain NaNs;
          * fract(uv) would turn even four identical comparison results into a black NaN polygon. */
         " if (all(equal(extent, ivec2(1)))) {\n"
@@ -192,7 +195,6 @@ static char *fix_color_shadow(const char *src, int *applied)
         "  return bias + clamp((depth - reference) * 4.0, 0.0, 1.0) > 0.5 ? 1.0 : 0.0;\n }\n"
         " vec2 p = uv * vec2(extent) - 0.5;\n"
         " vec2 f = fract(p);\n"
-        " vec4 depths = textureGather(atlas, uv, 3).wzxy;\n"
         " vec4 lit = vec4(greaterThan(vec4(bias) + clamp((depths - reference) * 4.0, 0.0, 1.0), vec4(0.5)));\n"
         " return mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y);\n}\n";
 
@@ -543,6 +545,7 @@ const char *h5r_ui_filter_glsl(void)
     static const char head[] =
         "#if !defined(VULKAN) && H5R_UI_FILTER == 0\n#define h5r_tex texture\n#else\n"
         "#define VP_FILTER_PREMULT ((H5R_UI_FILTER & 8) != 0)\n"
+        "#define VP_CUBIC_EXPLICIT_GRAD 1\n"
         "#define FSR_ALPHA 1\n"
         "#define FSR_EASU_EMISSIVE VP_FILTER_PREMULT\n"
         "#define FSR_EASU_BASE(fp) ivec2 vpBase=ivec2(fp);\n"
@@ -553,9 +556,9 @@ const char *h5r_ui_filter_glsl(void)
     static const char signature[] = "vec4 FsrEasuH(highp vec2 src)";
     static const char replacement[] = "vec4 vpEasu(highp sampler2D image,highp vec2 src)";
     static const char tail[] =
-        "\n#undef T\n#undef FSR_EASU_BASE\n"
-        /* a battle-transition layer (h5r_draw.c): blurred along its step to the neighbouring layer, faded
-           out over one step inside its own edges (d3d9_filter.h vpZoomBlur) */
+        "\n"
+        "#undef T\n"
+        "#undef FSR_EASU_BASE\n"
         "vec4 vpZoomBlur(highp sampler2D image,highp vec2 uv){\n"
         " highp vec2 size=vec2(textureSize(image,0)),d=port_ui_blur.xy*uv+port_ui_blur.zw,dx=dFdx(uv)*size,dy=dFdy(uv)*size;\n"
         " highp float base=0.5*log2(max(max(dot(dx,dx),dot(dy,dy)),1e-8)),len=length(d*size);\n"
@@ -566,13 +569,42 @@ const char *h5r_ui_filter_glsl(void)
         "  for(int i=0;i<6;++i){if(i>=n)break;sum+=textureLod(image,uv+d*((float(i)+0.5)/float(n)-0.5),lod);}\n"
         "  sum/=float(n);}\n"
         " sum.a*=f;return sum;}\n"
+        "// UIFILTER2_CENTER: two FP32 texel-coordinate ULPs at 2944 pixels.\n"
+        "#ifndef H5R_UI_CENTER\n"
+        "#define H5R_UI_CENTER 1\n"
+        "#endif\n"
         "vec4 h5r_tex(highp sampler2D image,highp vec2 uv){\n"
         " int mode=H5R_UI_FILTER & 7;\n"
         " if(mode==0)return texture(image,uv);\n"
         " if(mode==4)return vpZoomBlur(image,uv);\n"
         " highp vec2 size=vec2(textureSize(image,0));\n"
         " if(mode==1)return texture(image,(floor(uv*size)+.5)/size);\n"
-        " if(mode==2)return vpCubicSample(image,uv);\n"
+        " highp vec2 p=uv*size-0.5,q=floor(p+0.5),phase=abs(p-q);\n"
+        " // Derivatives must be evaluated before the varying early return and zero-tap branches.\n"
+        " highp vec2 dx=abs(dFdx(uv)*size),dy=abs(dFdy(uv)*size);\n"
+        " highp vec2 gradX=vec2(0.0),gradY=vec2(0.0);\n"
+        " if(mode==2&&!VP_FILTER_PREMULT){\n"
+        "  highp vec2 base=(floor(p)+0.5)/size;gradX=dFdx(base);gradY=dFdy(base);\n"
+        " }\n"
+        "#if H5R_UI_CENTER\n"
+        " const highp float epsilon=1.0/2048.0;\n"
+        " // max(row/column absolute sums) bounds the largest singular value, including shear.\n"
+        " highp float footprint=max(max(dx.x+dx.y,dy.x+dy.y),max(dx.x+dy.x,dx.y+dy.y));\n"
+        " if((mode==2||mode==3||mode==5)&&all(lessThanEqual(phase,vec2(epsilon)))&&\n"
+        "    all(greaterThanEqual(q,vec2(0.0)))&&all(lessThan(q,size))&&footprint<=1.0+epsilon){\n"
+        "  vec4 c;\n"
+        "  if(mode==2&&!VP_FILTER_PREMULT){c=textureGrad(image,(q+0.5)/size,gradX,gradY);c.rgb*=c.a;}\n"
+        "  else c=vpPremulTexel(image,ivec2(q));\n"
+        "  // Unpremultiplication magnifies small errors near zero alpha: tighten cubic there.\n"
+        "  if(mode!=2||VP_FILTER_PREMULT||phase.x+phase.y<=max(c.a,0.0)*epsilon){\n"
+        "   if(mode==2)c=clamp(c,0.0,1.0);\n"
+        "   if(!VP_FILTER_PREMULT)c.rgb=c.a>0.00001?clamp(c.rgb/c.a,0.0,1.0):vec3(0.0);\n"
+        "   return c;\n"
+        "  }\n"
+        " }\n"
+        "#endif\n"
+        " if(mode==2)return vpCubicSampleGrad(image,uv,gradX,gradY);\n"
+        " if(mode==5)return vpSgsr(image,uv);\n"
         " vec4 c=vpEasu(image,uv*size);if(!VP_FILTER_PREMULT)c.rgb=c.a>0.00001?clamp(c.rgb/c.a,0.0,1.0):vec3(0.0);return c;}\n"
         "vec4 h5r_tex(highp sampler2D image,highp vec2 uv,float bias){return (H5R_UI_FILTER & 7)==0?texture(image,uv,bias):h5r_tex(image,uv);}\n"
         "vec4 h5r_tex(highp samplerCube image,highp vec3 uv){return texture(image,uv);}\n"
@@ -583,11 +615,11 @@ const char *h5r_ui_filter_glsl(void)
     const char *at = strstr(fsr1_easu_glsl, signature);
     if (!at) return "#define h5r_tex texture\n";
     size_t head_n = strlen(head), cubic_n = strlen(d3d_cubic_glsl), easu_head = (size_t)(at - fsr1_easu_glsl);
-    size_t total = head_n + cubic_n + easu_head + strlen(replacement) + strlen(at + strlen(signature)) + strlen(tail) + 1;
+    size_t total = head_n + cubic_n + easu_head + strlen(replacement) + strlen(at + strlen(signature)) + strlen(d3d_ui_sgsr_glsl) + strlen(tail) + 1;
     char *out = (char *)malloc(total);
     if (!out) return "#define h5r_tex texture\n";
-    snprintf(out, total, "%s%s%.*s%s%s%s", head, d3d_cubic_glsl, (int)easu_head, fsr1_easu_glsl, replacement,
-             at + strlen(signature), tail);
+    snprintf(out, total, "%s%s%.*s%s%s%s%s", head, d3d_cubic_glsl, (int)easu_head, fsr1_easu_glsl, replacement,
+             at + strlen(signature), d3d_ui_sgsr_glsl, tail);
     text = out;
     return text;
 }

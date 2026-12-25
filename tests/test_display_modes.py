@@ -64,6 +64,7 @@ CACHE_HARNESS = r'''
 typedef struct {int w,h;} ANativeWindow;
 static ANativeWindow *window;
 static int window_lock,depth,display_width,display_height;
+static unsigned window_serial,measured_serial;   /* no present yet: every call asks (tests/test_window_size.py has the rest) */
 static int pthread_mutex_lock(int*p){assert(p==&window_lock&&!depth++);return 0;}
 static int pthread_mutex_unlock(int*p){assert(p==&window_lock&&depth--==1);return 0;}
 static int ANativeWindow_getWidth(ANativeWindow*p){assert(depth==1&&p==window);return p->w;}

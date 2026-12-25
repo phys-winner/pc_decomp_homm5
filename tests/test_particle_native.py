@@ -16,7 +16,8 @@ the sine table) so that each side must re-read where the original does.
 
 Both sides run on the same restored state; the final GPRs, lazy flags, counter, x87 top/compare/control word and
 masks, MMX, SSE, every guest byte except the stack below the final ESP, and the event sequences must be equal.
-The x87 window's inactive slots are excluded (the kernel commits nothing there; nothing reads them). Scenarios:
+Live x87 values and integer shadows are compared bit for bit at final and event boundaries, along with logical
+depth. Only physical window position, inactive cells, tags, C1 and sticky exceptions are excluded. Scenarios:
 0..3 instances, 0..64 particles, curves with 0/1/2/many keys (unaligned, duplicate times), times before, inside
 and after the keys, NaN/infinite/negative/huge times and values (one NaN pattern per case, so that two computed
 NaNs never meet: their payload choice is the compiler's), all four rounding modes and the precision control,
@@ -31,6 +32,15 @@ check on the same input; the emits that reach the renderer must be the same call
 check's original run must not draw), the renderer's slot must be put back, and the check must report no
 difference for the exact kernel and some for a mutant. `probe.exe bench=SEED [ROUNDS]` times one call of each
 side (indicative only: x64, the stubs' work included, libm rounding calls that the device inlines).
+
+The short loops (ShortLoops*Test, `probe.exe short [cases=N] [from=SEED]`): the same oracle and comparison under
+control word 0x0C7F with scenarios for them: up to 239 records with long dead runs, curves of up to 32767 keys,
+times exactly on a birth or a death, the hidden flags and positions on the keys, the effect, the instances, each
+other or the records, image constants with other values, emits and hand-overs that change the camera, the effect,
+the instances, the sine table, the flags and the back-edge counter. Three hand-over quanta: 211 (hand-overs inside
+the loops), the game's 65536, and 37. A digest of the memory is taken at every event but the emits (there every
+16th). Excluded and counted: overlapping vectors with a NaN or an infinity among the positions, where a NaN's
+payload would be read back as a flag. `short0` runs the same scenarios with particle-build-original set.
 
 Heroes V 1.6 and Hammers of Fate 2.1 (ParticleNativeVanillaTest, ParticleNativeHofTest): their builders
 (0x00A917C0, 0x00B8C8D0) and leaves are ToE's machine code with other addresses (tools/particle_native_gen.py
@@ -107,6 +117,8 @@ spec = json.load(sys.stdin)
 builder.configure_edition(spec["edition"])
 builder.PGO_USE = True
 builder.OUT = Path(spec["output"])
+defines = [flag for flag in builder.COMMON + builder.module_compile_flags("game-x86")
+           if flag.startswith("-DRECOMP_X87_")]
 bodies, helpers = {}, None
 for unit, addresses in spec["units"].items():
     prepared, _ = builder.override_source(generated_root(spec["edition"]) / "game-x86" / unit, local_xmm=True)
@@ -119,7 +131,7 @@ for unit, addresses in spec["units"].items():
         at = text.index("/* H5_FPU_CACHE_HELPERS")
         last = text.index("static inline void h5_fpu_cache_xch(h5_fpu_cache *f, int i) {", at)
         helpers = text[at:text.index("\n}\n", last) + 3]
-print(json.dumps({"bodies": bodies, "helpers": helpers}))
+print(json.dumps({"bodies": bodies, "helpers": helpers, "defines": defines}))
 '''
 
 
@@ -224,8 +236,9 @@ HARNESS_H = r'''#ifndef PARTICLE_HARNESS_H
 #include <stdint.h>
 extern uint8_t memory[];
 #define VOID_GUEST_BASE ((uintptr_t)memory)
-#define RECOMP_X87_WINDOW
+#ifndef RECOMP_YIELD_EVERY
 #define RECOMP_YIELD_EVERY 37u
+#endif
 #include "recomp_types.h"
 #endif
 '''
@@ -284,6 +297,7 @@ enum {
     THIS = 0x1100000, EMITTER = 0x1100200, BUFFER = 0x1100300, CAMERA = 0x1100400, RENDERER = 0x1100500,
     SORTER = 0x1100600, VT_EMITTER = 0x1100F00, VT_RENDERER = 0x1100F40, VT_SORTER = 0x1100F80,
     INSTANCES = 0x1101000, FRAME_SOURCES = 0x1101800, RECORDS = 0x1102000, KEYS = 0x1104000, KEYS_END = 0x1118000,
+    LONG_KEYS = 0x200000, LONG_KEYS_END = 0x290000,    /* constant: what a header claiming 32767 keys reads */
     ARENA = 0x1120000, ARENA_END = 0x1180000, STACK_LOW = 0x1180000, ENTRY = 0x11F0000, STACK_TOP = 0x1200000,
     VA_NEEDS = 0x7FF00010, VA_UPDATE = 0x7FF00020, VA_CAMERA = 0x7FF00030, VA_EMIT = 0x7FF00040,
     VA_DEPTH = 0x7FF00050, VA_SORT = 0x7FF00060,
@@ -323,15 +337,18 @@ static uint64_t hash_bytes(uint64_t h, uint32_t start, uint32_t end)
 typedef struct event {
     uint32_t kind, eax, ecx, edx, esp, edi, backedges, fp_top, flags[4];
     int32_t fp_cmp;
+    double live[8]; int64_t live_i64[8];
     uint64_t mm[8], digest;
     uint32_t args[6], data[24];
 } event;
 static event log_events[MAX_EVENTS];
 static unsigned events, yields, side, stub_calls;
 static uint32_t arena_top;
+static unsigned aliased, aliased_keys, special_positions, undefined_cases, on_records, tiny_sizes;
+static int short_mode;            /* the short loops' scenarios (setup) */
 static int alloc_policy, needs_policy, update_policy, depth_policy, sort_policy, yield_policy, emit_policy, check_run;
 static unsigned n_instances;
-int logs, original_calls;
+int logs, build_logs, original_calls;
 static uint64_t fake_now;
 
 static uint64_t digest_now(void)
@@ -358,10 +375,11 @@ static event *record(uint32_t kind, unsigned nargs)
     memset(e, 0, sizeof *e);
     e->kind = kind; e->eax = g_eax; e->ecx = g_ecx; e->edx = g_edx; e->esp = g_esp;
     e->backedges = g_backedges; e->fp_top = (uint32_t)g_fp_top; e->fp_cmp = void_fpu_cmp;
+    for (int i = 0; i < g_fp_top && i < 8; i++) { e->live[i] = g_st[i]; e->live_i64[i] = g_st_i64[i]; }
     e->flags[0] = g_flag_k; e->flags[1] = g_flag_a; e->flags[2] = g_flag_b; e->flags[3] = g_flag_cf;
     memcpy(e->mm, g_mm, sizeof e->mm);
     for (unsigned i = 0; i < nargs && i < 6; i++) e->args[i] = MEM32(g_esp + 4u + 4u * i);
-    e->digest = digest_now();
+    if (!short_mode || kind != 11 || !(events & 15u)) e->digest = digest_now();
     ++stub_calls;
     return e;
 }
@@ -495,7 +513,17 @@ static void renderer_emit(void)    /* (corners, colour, rectangle, depth), RET 0
     event *e = record(11, 4);
     for (unsigned i = 0; i < 12; i++) e->data[i] = MEM32(e->args[0] + 4u * i);
     for (unsigned i = 0; i < 4; i++) e->data[12 + i] = MEM32(e->args[2] + 4u * i);
-    g_eax = 0xE0E0E0E0u; junk(11); if (emit_policy) g_backedges += 1; g_esp += 20;
+    if (emit_policy & 2) MEM32(CAMERA + 4u * (stub_calls % 15u)) ^= 0x00200000u;
+    if (emit_policy & 4) { static const uint32_t at[] = {0x24, 0x28, 0x30, 0xC0, 0xC4}; MEM32(THIS + at[stub_calls % 5u]) ^= 0x00100000u; }
+    if ((emit_policy & 8) && n_instances) MEMF(INSTANCES + 12u * (stub_calls % n_instances)) += 0.75f;
+    if (emit_policy & 16) {
+        MEM32(0x010C3A58u + 4u * ((stub_calls * 37u) & 0x1FFu)) ^= 0x00400000u;
+        MEM32(0x00F78BD4u + 4u * (stub_calls & 7u)) ^= 0x00080000u;
+        MEM32(P_POSITIONS) ^= 0;
+        if (MEM32(P_HIDDEN + 4) > MEM32(P_HIDDEN)) MEM8(MEM32(P_HIDDEN) + stub_calls % (MEM32(P_HIDDEN + 4) - MEM32(P_HIDDEN))) ^= 1u;
+    }
+    if (emit_policy & 32) g_backedges = stub_calls % 3u ? g_backedges : RECOMP_YIELD_EVERY - 1u - stub_calls % 70u;
+    g_eax = 0xE0E0E0E0u; junk(11); if (emit_policy & 1) g_backedges += 1; g_esp += 20;
 }
 static void renderer_depth(void)   /* (positions vector, depths vector), RET 8 */
 {
@@ -506,6 +534,8 @@ static void renderer_depth(void)   /* (positions vector, depths vector), RET 8 *
     if (pe > pb) for (unsigned i = 0; i < 3; i++) e->data[6 + i] = MEM32(pb + 4u * i);
     uint32_t n = pe >= pb ? (pe - pb) / 12u : 0;
     if (n > 0x1000u) { fprintf(stderr, "DIFFERENTIAL FAIL depth %u\n", n); exit(2); }
+    if (aliased_keys) for (uint32_t a = MEM32(P_POSITIONS); a + 4u <= MEM32(P_POSITIONS + 4); a += 4)
+        special_positions |= (MEM32(a) & 0x7F800000u) == 0x7F800000u;
     uint32_t db = MEM32(dv);
     if (depth_policy == 0) MEM32(dv + 4) = db;
     else {
@@ -525,6 +555,8 @@ static void sorter_sort(void)      /* (positions, hidden, keep), RET 0xC */
     uint32_t pv = e->args[0], kv = e->args[2];
     uint32_t pb = MEM32(pv), pe = MEM32(pv + 4), n = pe >= pb ? (pe - pb) / 12u : 0;
     if (n > 0x1000u) { fprintf(stderr, "DIFFERENTIAL FAIL sort %u\n", n); exit(2); }
+    if (aliased_keys) for (uint32_t a = pb; a + 4u <= pe; a += 4)
+        special_positions |= (MEM32(a) & 0x7F800000u) == 0x7F800000u;
     uint32_t kb = vector_grow(kv, 1u, n + 1u);
     for (uint32_t k = 0; k < n; k++)
         MEM8(kb + k) = (uint8_t)(sort_policy == 0 ? 0 : sort_policy == 1 ? (k & 1) : sort_policy == 2 ? 1 : ((k * 7u + n) % 3u == 0));
@@ -568,6 +600,12 @@ static void test_yield(void)
     if (yield_policy & 1) MEMF(KEYS + 2u + 14u * (yields % 8u)) = MEMF(KEYS + 2u + 14u * (yields % 8u)) + 0.5f;
     if ((yield_policy & 2) && n_instances) MEM8(INSTANCES + 12u * (yields % n_instances) + 4u) ^= 1u;
     if (yield_policy & 4) MEM32(0x010C3A58u + 4u * (yields & 0x1FFu)) ^= 0x00400000u;
+    if ((yield_policy & 8) && n_instances) {
+        MEMF(INSTANCES + 12u * (yields % n_instances)) += 1.5f;
+        MEM32(THIS + 0x64u + 4u * (yields % 12u)) ^= 0x00200000u;
+        MEM16(RECORDS + 0x22u * (yields % 64u) + 2u) ^= 0x0101u;
+        MEMF(THIS + 0x5C) = (yields & 1u) ? 3.5f : -1.0f;
+    }
 }
 
 /* the production bodies: the builder renamed, the curve routes off */
@@ -601,7 +639,7 @@ void_thread *void_thread_self(void) { return (void_thread *)&the_thread; }
 const char *void_data_dir(void) { return "."; }
 void void_log(const char *format, ...)
 {
-    ++logs;
+    if (strstr(format, "[particle-build]")) ++build_logs; else ++logs;
     if (strstr(format, "check mismatch")) ++mismatch_logs;
     if (log_to_stdout) { va_list a; va_start(a, format); vprintf(format, a); va_end(a); printf("\n"); }
 }
@@ -663,8 +701,13 @@ static void curve(uint32_t at, unsigned stride, unsigned payload)
     static const int counts[] = {1, 1, 2, 2, 3, 4, 6, 9, 0, -1};
     int count = counts[pick(10)];
     if (pick(3) == 0) count = pick(2) ? 1 : 2;
+    if (short_mode && pick(4) == 0) count = (int[]){12, 17, 24, 33, 40, 63, 5, 8}[pick(8)];
+    uint32_t k;
+    if (short_mode && pick(64) == 0) {              /* a header that claims more keys than were written */
+        count = (int[]){1000, 32767, 20000, -32768, -7}[pick(5)];
+        k = LONG_KEYS + pick(64);
+    } else k = keys(count, stride, payload);
     MEM16(at) = (uint16_t)(int16_t)count;
-    uint32_t k = keys(count, stride, payload);
     memcpy(memory + at + 2, &k, 4);
 }
 static const uint16_t control_words[] = {0x0C7F, 0x0C7F, 0x0C7F, 0x027F, 0x007F, 0x0E7F, 0x047F, 0x087F, 0x037F, 0x0F7F};
@@ -685,9 +728,11 @@ static void setup(uint32_t seed)
     MEM32(P_STAMP) = 0x1000u + pick(4);
     for (unsigned i = 0; i <= 0x280u; i++) MEMF(0x010C3A58u + 4u * i) = (float)sin((double)i * 6.283185307179586 / 512.0);
     /* the effect */
-    expect_original = 0;
+    expect_original = 0; aliased_keys = 0; special_positions = 0;
     const uint32_t counts[] = {0, 1, 2, 3, 5, 7, 16, 33, 64, 64};
     uint32_t count = counts[pick(10)];
+    if (short_mode) count = (uint32_t[]){1, 2, 7, 16, 40, 64, 120, 200, 239, 239}[pick(10)];
+    const int sparse = short_mode ? (int)pick(3) : 0;       /* 2: nearly all records dead, in long runs */
     n_instances = pick(5) == 0 ? 0 : 1u + pick(3);
     unsigned n_frames = (unsigned[]){0, 1, 4, 16, 16, 16, 16, 24}[pick(8)];
     MEM32(THIS) = 0x00E7B09Cu;
@@ -706,12 +751,14 @@ static void setup(uint32_t seed)
     MEM32(THIS + 0xA4) = INSTANCES; MEM32(THIS + 0xA8) = INSTANCES + 12u * n_instances;
     MEM32(THIS + 0xB0) = EMITTER;
     unsigned wrap = pick(3);
+    if (short_mode && pick(8)) wrap = 0;
     MEMF(THIS + 0xB8) = wrap == 0 ? 0.0f : wrap == 1 ? (float[]){1.0f, 7.5f, 100.0f, -3.0f}[pick(4)] : value(20.0f);
     MEMF(THIS + 0xBC) = wrap == 0 ? 0.0f : (pick(4) ? (float[]){1.0f, 2.5f, 64.0f}[pick(3)] : value(20.0f));
     MEMF(THIS + 0xC0) = pick(3) == 0 ? value(2.0f) : 1.0f;
     MEM32(THIS + 0xC4) = pick(400) - 200;
     for (unsigned i = 0; i < n_instances; i++) {
         MEMF(INSTANCES + 12u * i) = time_value();
+        if (short_mode && pick(16) == 0) MEMF(INSTANCES + 12u * i) = (float[]){0x1p-133f, 32767.0f, 32767.5f, -32768.0f, 32768.0f, 0x1p-24f}[pick(6)];
         MEM8(INSTANCES + 12u * i + 4) = (uint8_t)(pick(3) == 0);
         MEM8(INSTANCES + 12u * i + 5) = 0; MEM16(INSTANCES + 12u * i + 6) = 0;
         MEM32(INSTANCES + 12u * i + 8) = i;
@@ -736,6 +783,8 @@ static void setup(uint32_t seed)
         if (pick(9) == 0) death = birth;
         if (pick(9) == 0) birth = (int32_t)pick(30000);
         if (death > 32767) death = 32767;
+        if (sparse && pick(sparse == 2 ? 40 : 4)) death = birth;
+        if (short_mode && pick(50) == 0) { birth = pick(2) ? -32768 : 32767; death = pick(2) ? 32767 : -32768; }
         MEM16(r) = (uint16_t)(int16_t)birth; MEM16(r + 2) = (uint16_t)(int16_t)death;
         if (i && pick(3) == 0) {                        /* curves shared with the previous record */
             memcpy(memory + r + 4, memory + r - 0x22u + 4, 0x1E);
@@ -757,6 +806,7 @@ static void setup(uint32_t seed)
     sort_policy = (int)pick(4);
     alloc_policy = pick(2) == 0;
     emit_policy = (int)pick(2);
+    if (short_mode && pick(3) == 0) emit_policy = (int)pick(64);
     /* the static vectors: constructed (most calls) or not (the first) */
     uint32_t bits = pick(8) == 0 ? (pick(2) ? 0u : (uint32_t)pick(32)) : 0x1Fu;
     MEM32(P_INIT_BITS) = bits | 0x40u;
@@ -776,6 +826,18 @@ static void setup(uint32_t seed)
         uint32_t b = arena_alloc(12u * cap + 12u);
         MEM32(P_POSITIONS) = b; MEM32(P_POSITIONS + 4) = b + 12u * size; MEM32(P_POSITIONS + 8) = b + 12u * cap;
         for (uint32_t i = 0; i < 3u * cap; i++) MEMF(b + 4u * i) = value(10.0f);
+    }
+    if (short_mode && pick(12) == 0 && (bits & 8u) && MEM32(P_HIDDEN + 8) != 0) {
+        /* the vectors on what the loops read (keys, the effect, the instances) or on each other; pointers stay whole */
+        uint32_t size = count + 1u, where = pick(6);
+        if (where == 3 && size > 7u) where = 5;            /* the virtual tables are below the instances */
+        uint32_t on = where == 0 ? KEYS + pick(2000) : where == 1 ? KEYS + 4u * pick(500) :
+                      where == 2 ? (size <= 0x48u ? THIS + 0x5Cu : THIS + 0x100u - pick(8)) :
+                      where == 3 ? INSTANCES - 12u * size + 4u * pick(9) : where == 4 ? MEM32(P_POSITIONS) + 3u : INSTANCES + 0x20u;
+        if (where & 1u) { MEM32(P_POSITIONS) = on; MEM32(P_POSITIONS + 4) = on + 12u * size; MEM32(P_POSITIONS + 8) = on + 12u * size; }
+        else if (bits & 2u) { MEM32(P_HIDDEN) = on; MEM32(P_HIDDEN + 4) = on + size; MEM32(P_HIDDEN + 8) = on + size; }
+        aliased_keys = where == 1 || where == 4;
+        ++aliased;
     }
     if (bits & 0x10u) {
         uint32_t b = arena_alloc(8);
@@ -807,21 +869,71 @@ static void setup(uint32_t seed)
     g_eax = rnd(); g_ecx = THIS; g_edx = rnd(); g_ebx = rnd(); g_esp = ENTRY; g_ebp = rnd(); g_esi = rnd(); g_edi = rnd();
     MEM32(ENTRY) = RECOMP_RETADDR; MEM32(ENTRY + 4) = RENDERER; MEM32(ENTRY + 8) = 0x5EED0000u ^ seed;
     g_flag_k = FK_CMP; g_flag_a = rnd(); g_flag_b = rnd(); g_flag_cf = rnd() & 1u;
-    g_backedges = pick(37); g_cur_func = 0x11998877u; g_enter_idx = 0;
+    g_backedges = pick(37);
+    if (short_mode) g_backedges = pick(3) ? pick(RECOMP_YIELD_EVERY) : RECOMP_YIELD_EVERY - 1u - pick(200);
+    g_cur_func = 0x11998877u; g_enter_idx = 0;
     g_fp_sp = 120;
     for (unsigned i = 0; i < RECOMP_X87_SLOTS; i++) { g_st_win[i] = (double)i + 0.125; g_st_i64_win[i] = 0x7000000000000000ll + i; }
     for (unsigned i = 0; i < 8; i++) g_mm[i] = ((uint64_t)rnd() << 32) | rnd();
     for (unsigned i = 0; i < 32; i++) ((uint32_t *)g_xmm)[i] = rnd();
-    g_mxcsr = 0x1F80; g_fp_top = (int)pick(5) - 1; void_fpu_cmp = 0x41;
+    /* The billboard block pushes seven values: with more than one live caller
+     * value the eight-register stack would overflow, which no x87 code survives. */
+    g_mxcsr = 0x1F80; g_fp_top = (int)pick(3) - 1; void_fpu_cmp = 0x41;
     /* Each case starts from the same tag image. The oracle runs first and would
      * otherwise leave g_fpu_tw / the TOP bias for the native run, so an fstp st(0)
      * (occupy + pop) changes depth on only one side. */
     g_fpu_sw = 0; g_fpu_tw = 0xffff; g_fpu_top_bias = 0;
     uint16_t cw = control_words[pick(10)];
+    if (short_mode && pick(32)) cw = 0x0C7F;
     g_fpu_cw = cw; fp_cw_masks(cw);
-    if (value_class != 1 && seed % 29u == 13) { g_fp_round_mask = ((uint64_t)rnd() << 32) | rnd(); g_fp_store_mask = ((uint64_t)rnd() << 32) | rnd(); }
+    if (value_class != 1 && seed % 29u == 13 && !short_mode) { g_fp_round_mask = ((uint64_t)rnd() << 32) | rnd(); g_fp_store_mask = ((uint64_t)rnd() << 32) | rnd(); }
+    MEM32(0x00E0A7E4u) = 0x3F800000u; MEM32(0x00E0AB70u) = 0x3F000000u; MEM32(0x00E0BE10u) = 0;
+    MEM32(0x00E7FF48u) = 0x46800000u; MEM32(0x00E87914u) = 0x3C23D70Au; MEM32(0x00E87918u) = 0x42A2F983u;
+    if (short_mode && seed % 97u == 5u) switch (seed / 97u % 5u) {      /* the short loops have them as immediates */
+    case 0: MEM32(0x00E0A7E4u) = 0x3F400000u; break;
+    case 1: MEM32(0x00E0AB70u) = 0x3E800000u; break;
+    case 2: MEM32(0x00E7FF48u) = 0x46000000u; break;
+    case 3: MEM32(0x00E87914u) = 0x3D23D70Au; break;
+    case 4: MEM32(0x00E87918u) = 0x42A2F000u; break;
+    }
+    if (short_mode && seed % 53u == 9u && count >= 6u && count <= 20u && n_instances && !expect_original &&
+        MEM32(P_HIDDEN + 8) != 0 && MEM32(BUFFER + 0x20) == RECORDS) {
+        /* the flags on record 2: its birth is in the past only once the flags of the records 0 and 1 are written */
+        MEM32(P_HIDDEN) = RECORDS + 0x44u; MEM32(P_HIDDEN + 4) = RECORDS + 0x44u + count; MEM32(P_HIDDEN + 8) = RECORDS + 0x44u + count;
+        for (uint32_t k = 0; k < count; k++) if (k != 2) { MEM16(RECORDS + 0x22u * k) = 5; MEM16(RECORDS + 0x22u * k + 2u) = 6; }
+        MEM16(RECORDS + 0x44u) = 0x7F7Fu; MEM16(RECORDS + 0x46u) = 0x7FFFu;
+        for (unsigned k = 0; k < n_instances; k++) { MEMF(INSTANCES + 12u * k) = 300.0f; MEM8(INSTANCES + 12u * k + 4u) = 1; }
+        MEMF(THIS + 0x5C) = -1.0f;
+        aliased_keys = 1; ++on_records;
+    }
+    if (short_mode && seed % 59u == 3u && seed % 53u != 9u && MEM32(BUFFER + 0x20) == RECORDS) {
+        /* sizes in a float's denormal range on positions of 0, enlarged by the camera: every float slot shows */
+        for (unsigned k = 0; k < 12; k++) MEMF(THIS + 0x64u + 4u * k) = 0.0f;
+        for (unsigned k = 0; k < 9; k++) MEMF(CAMERA + 4u * k) = (float)(1.0 + (double)(rnd() & 0xFFFFu)) * 1e24f;
+        for (uint32_t k = 0; k < count; k++) {
+            const uint32_t n = MEM16(RECORDS + 0x22u * k + 0x10u), at = MEM32(RECORDS + 0x22u * k + 0x12u);
+            if (at < KEYS || at >= ARENA || n > 64u) continue;
+            for (uint32_t j = 0; j < n; j++) { MEM32(at + 10u * j + 2u) = rnd() & 0x80FFFFFFu; MEM32(at + 10u * j + 6u) = rnd() & 0x80FFFFFFu; }
+        }
+        ++tiny_sizes;
+    }
+    if (short_mode && seed % 59u == 17u && seed % 53u != 9u && MEM32(BUFFER + 0x20) == RECORDS) {
+        /* times in the denormal range after a key at 0: the fraction's float slot, enlarged by the next key's value */
+        for (unsigned k = 0; k < n_instances; k++) { MEM32(INSTANCES + 12u * k) = rnd() & 0x007FFFFFu; MEM8(INSTANCES + 12u * k + 4u) = 1; }
+        MEMF(THIS + 0x5C) = -1.0f;
+        for (uint32_t k = 0; k < count; k++) {
+            const uint32_t rec = RECORDS + 0x22u * k, n = MEM16(rec + 4u), at = MEM32(rec + 6u);
+            MEM16(rec) = 0xFFFBu; MEM16(rec + 2u) = 100u;
+            if (at < KEYS || at >= ARENA || n < 2u || n > 64u) continue;
+            for (uint32_t j = 0; j < n; j++) {
+                MEM16(at + 14u * j) = (uint16_t)(j ? 100u + j : 0u);
+                for (unsigned w = 0; w < 3; w++) MEMF(at + 14u * j + 2u + 4u * w) = j ? 1e36f : 0.0f;
+            }
+            MEM16(at + 14u) = (uint16_t)(1u + rnd() % 7u);
+        }
+    }
     recomp_yield_hook = pick(4) ? test_yield : NULL;
-    yield_policy = (int)pick(8);
+    yield_policy = (int)pick(short_mode ? 16 : 8);
     visible_hint = count;
 }
 
@@ -831,6 +943,7 @@ typedef struct state {
     int32_t fp_cmp;
     uint16_t fp_cw, fpu_sw, fpu_tw;
     unsigned fpu_bias;
+    double live[8]; int64_t live_i64[8];
     uint64_t masks[2], mm[8];
     xmm_t xmm[8];
 } state;
@@ -842,8 +955,15 @@ static state capture(void)
     memcpy(s.regs, regs, sizeof regs); memcpy(s.flags, flags, sizeof flags);
     s.backedges = g_backedges; s.fp_top = (uint32_t)g_fp_top; s.mxcsr = g_mxcsr; s.fp_cmp = void_fpu_cmp; s.fp_cw = g_fpu_cw;
     s.fpu_sw = g_fpu_sw; s.fpu_tw = g_fpu_tw; s.fpu_bias = g_fpu_top_bias;
+    for (int i = 0; i < g_fp_top && i < 8; i++) { s.live[i] = g_st[i]; s.live_i64[i] = g_st_i64[i]; }
     s.masks[0] = g_fp_round_mask; s.masks[1] = g_fp_store_mask;
     memcpy(s.mm, g_mm, sizeof s.mm); memcpy(s.xmm, g_xmm, sizeof s.xmm);
+    return s;
+}
+static state comparable(state s)
+{
+    /* Lean x87 drops tags, C1 and sticky exceptions, not live values/depth. */
+    s.fpu_tw = 0; s.fpu_sw &= (uint16_t)~0x82FFu;
     return s;
 }
 typedef struct input {
@@ -888,6 +1008,7 @@ static int same_event(const event *a, const event *b)
         a->edi != b->edi || a->backedges != b->backedges || a->fp_top != b->fp_top || a->fp_cmp != b->fp_cmp ||
         a->digest != b->digest || memcmp(a->flags, b->flags, sizeof a->flags) || memcmp(a->mm, b->mm, sizeof a->mm))
         return 0;
+    if (memcmp(a->live, b->live, sizeof a->live) || memcmp(a->live_i64, b->live_i64, sizeof a->live_i64)) return 0;
     for (unsigned i = 0; i < 6; i++)
         if (a->args[i] != b->args[i]) {
             if (!(float_word(a, 1, i) && is_nan32(a->args[i]) && is_nan32(b->args[i]))) return 0;
@@ -910,6 +1031,10 @@ static void describe(const event *a, const event *b)
     for (unsigned i = 0; i < 24; i++) if (a->data[i] != b->data[i]) fprintf(stderr, "  data%u %08x/%08x\n", i, a->data[i], b->data[i]);
     for (unsigned i = 0; i < 4; i++) if (a->flags[i] != b->flags[i]) fprintf(stderr, "  flag%u %08x/%08x\n", i, a->flags[i], b->flags[i]);
     for (unsigned i = 0; i < 8; i++) if (a->mm[i] != b->mm[i]) fprintf(stderr, "  mm%u differs\n", i);
+    for (unsigned i = 0; i < 8; i++)
+        if (memcmp(&a->live[i], &b->live[i], 8) || a->live_i64[i] != b->live_i64[i])
+            fprintf(stderr, "  live%u %a/%a shadow %016llx/%016llx\n", i, a->live[i], b->live[i],
+                    (unsigned long long)a->live_i64[i], (unsigned long long)b->live_i64[i]);
 }
 
 static int compare(uint32_t seed)
@@ -922,15 +1047,16 @@ static int compare(uint32_t seed)
     /* the oracle */
     restore(input_memory);
     oracle_00BF4E80();
-    state expected = capture();
+    state expected = comparable(capture());
     unsigned expected_events = events;
     memcpy(oracle_events, log_events, events * sizeof(event));
     save_regions(oracle_memory);
+    if (aliased_keys && special_positions) { ++undefined_cases; return 0; }
     /* the kernel */
     restore(input_memory);
     original_calls = 0;
     hook();
-    state actual = capture();
+    state actual = comparable(capture());
     int took_original = original_calls != 0;
     const uint32_t final_esp = expected.regs[4];
     int bad = memcmp(&expected, &actual, sizeof actual) != 0 || expected_events != events || took_original != expect_original;
@@ -965,6 +1091,10 @@ static int compare(uint32_t seed)
         if (expected.backedges != actual.backedges) fprintf(stderr, "  backedges %u/%u\n", expected.backedges, actual.backedges);
         if (expected.fp_cmp != actual.fp_cmp) fprintf(stderr, "  fp_cmp %d/%d\n", expected.fp_cmp, actual.fp_cmp);
         if (expected.fp_top != actual.fp_top) fprintf(stderr, "  fp_top %u/%u\n", expected.fp_top, actual.fp_top);
+        for (unsigned i = 0; i < 8; i++)
+            if (memcmp(&expected.live[i], &actual.live[i], 8) || expected.live_i64[i] != actual.live_i64[i])
+                fprintf(stderr, "  live%u %a/%a shadow %016llx/%016llx\n", i, expected.live[i], actual.live[i],
+                        (unsigned long long)expected.live_i64[i], (unsigned long long)actual.live_i64[i]);
         for (unsigned i = 0; i < 8; i++) if (expected.mm[i] != actual.mm[i]) fprintf(stderr, "  mm%u %016llx/%016llx\n", i, (unsigned long long)expected.mm[i], (unsigned long long)actual.mm[i]);
         unsigned n = events < expected_events ? events : expected_events;
         for (unsigned i = 0; i < n; i++)
@@ -1002,10 +1132,27 @@ int main(int argc, char **argv)
     MEM32(0x00E7FF48u) = 0x46800000u; MEM32(0x00E87914u) = 0x3C23D70Au; MEM32(0x00E87918u) = 0x42A2F983u;
     static const uint32_t jitter[8] = {0x3CA3D70Au, 0xBD4CCCCDu, 0x3D8F5C29u, 0xBDF5C28Fu, 0, 0x3CF5C28Fu, 0x3DA3D70Au, 0xBD23D70Au};
     for (unsigned i = 0; i < 8; i++) MEM32(0x00F78BD4u + 4u * i) = jitter[i];
+    for (uint32_t a = LONG_KEYS; a < LONG_KEYS_END; a += 2) MEM16(a) = (uint16_t)((a - LONG_KEYS) / 24u ^ ((a >> 6) % 7u));
     input_memory = malloc(region_bytes()); oracle_memory = malloc(region_bytes());
     assert(input_memory && oracle_memory);
     remove("native-particle-original");
     remove("native-particle-live");
+    remove("particle-build-original");
+    if (argc > 1 && !strncmp(argv[1], "short", 5)) {      /* the short loops' scenarios; short0: marker set */
+        short_mode = 1;
+        if (argv[1][5] == '0') write_file("particle-build-original", "1");
+        argv[1] = argv[0]; ++argv; --argc;
+    }
+    if (argc > 1 && !strncmp(argv[1], "build-mode=", 11)) {
+        /* particle-build-original: read once, one log line; the builder runs natively either way */
+        write_file("particle-build-original", argv[1] + 11);
+        short_mode = 1; log_to_stdout = 1;
+        void_particle_native_init(); logs = 0;
+        for (uint32_t seed = 1; seed < 40; seed++) if (compare(seed)) return 1;
+        remove("particle-build-original");
+        printf("build mode %s: %d logs\n", argv[1] + 11, build_logs);
+        return 0;
+    }
     if (argc > 1 && !strncmp(argv[1], "mode=", 5)) {
         /* native-particle-original: "1" (or "1\n") runs the original, anything else the kernel */
         write_file("native-particle-original", argv[1] + 5);
@@ -1015,7 +1162,7 @@ int main(int argc, char **argv)
         int first = original_calls;
         setup(6); recomp_yield_hook = NULL; hook();
         remove("native-particle-original");
-        printf("router mode %s: original calls %d/%d, logs %d\n", argv[1] + 5, first, original_calls, logs);
+        printf("router mode %s: original calls %d/%d, logs %d, short loops' logs %d\n", argv[1] + 5, first, original_calls, logs, build_logs);
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "live")) {
@@ -1111,12 +1258,14 @@ int main(int argc, char **argv)
     assert(hook);
     unsigned cases = argc > 1 && !strncmp(argv[1], "cases=", 6) ? (unsigned)atoi(argv[1] + 6) : CASES;
     uint32_t first_seed = 1;
+    if (argc > 2 && !strncmp(argv[2], "from=", 5)) first_seed = (uint32_t)atoi(argv[2] + 5);
     if (argc > 1 && !strncmp(argv[1], "seed=", 5)) { first_seed = (uint32_t)atoi(argv[1] + 5); cases = first_seed; }
     for (uint32_t seed = first_seed; seed <= cases; seed++) {
         ++case_number;
         if (compare(seed)) return 1;
     }
-    printf("heaviest native case: seed %u, %u emits\n", heaviest_seed, heaviest_emits);
+    remove("particle-build-original");
+    printf("heaviest native case: seed %u, %u emits, %u aliased (%u without a defined result), %u on the records, %u with tiny sizes\n", heaviest_seed, heaviest_emits, aliased, undefined_cases, on_records, tiny_sizes);
     printf("PASS %u cases (%u native, %u original by design): %u visible positions, %u emits, %u hand-overs, max %u events/case, "
            "%u NaN payload/sign variants; "
            "calls: alloc %u free %u rectangles %u insert %u resize %u atexit %u update %u/%u camera %u depth %u sort %u; "
@@ -1139,6 +1288,7 @@ class ParticleProbe:
     """An edition's oracle (its production bodies, compiled once) and the probes built against it."""
     edition = "toe"
     production = None
+    every = 37                                       # RECOMP_YIELD_EVERY of both sides (the game's: 0x10000)
 
     @classmethod
     def setUpClass(cls):
@@ -1149,7 +1299,8 @@ class ParticleProbe:
             self_proven = sorted(mapping[a] for addresses in UNITS.values() for a in addresses)
             assert located == self_proven, (located, self_proven)
         cls.production = production(edition)
-        cls.base = here(edition) / "base"
+        cls.base = here(edition) / ("base" if cls.every == 37 else "base-%d" % cls.every)
+        cls.quantum = [] if cls.every == 37 else ["/DRECOMP_YIELD_EVERY=%du" % cls.every]
         cls.base.mkdir(parents=True, exist_ok=True)
         builder = address_map(edition).get("00BF4E80", "00BF4E80")
         bodies = cls.production["bodies"]
@@ -1165,7 +1316,10 @@ class ParticleProbe:
             if address == builder:
                 body = body.replace(f"void sub_{builder}(void) {{", "void oracle_00BF4E80(void) {", 1)
             oracle.append(body)
-        files = {"harness.h": HARNESS_H, "recomp_types.h": pc_header((ROOT / "android/runtime/recomp_types.h").read_text()),
+        model = "".join("#define " + flag[2:].replace("=", " ", 1) + "\n" for flag in cls.production["defines"])
+        files = {"harness.h": HARNESS_H, "model.h": model,
+                 "instruction_math.h": (ROOT / "android/runtime/instruction_math.h").read_text(encoding="utf-8"),
+                 "recomp_types.h": '#include "model.h"\n' + pc_header((ROOT / "android/runtime/recomp_types.h").read_text()),
                  "oracle.c": "\n".join(oracle)}
         for name, text in files.items():
             (cls.base / name).write_text(text, encoding="utf-8")
@@ -1173,15 +1327,17 @@ class ParticleProbe:
         stamp = hashlib.sha256("".join(files.values()).encode()).hexdigest()
         stamp_file = cls.base / "stamp"
         if not (cls.base / "oracle.obj").is_file() or not stamp_file.is_file() or stamp_file.read_text() != stamp:
-            command([*compile_flags(), "/c", "oracle.c", "/Fooracle.obj"], cls.base, env)
+            command([*compile_flags(), *cls.quantum, "/c", "oracle.c", "/Fooracle.obj"], cls.base, env)
             stamp_file.write_text(stamp)
         cls.env = env
 
     def build(self, label, source=None, cases=None, leaves=None):
-        out = here(self.edition) / label
+        out = here(self.edition) / (label if self.every == 37 else "%s-%d" % (label, self.every))
         out.mkdir(parents=True, exist_ok=True)
         files = {"harness.h": HARNESS_H, "host.h": HOST_H,
-                 "recomp_types.h": pc_header((ROOT / "android/runtime/recomp_types.h").read_text()),
+                 "model.h": (self.base / "model.h").read_text(),
+                 "instruction_math.h": (ROOT / "android/runtime/instruction_math.h").read_text(encoding="utf-8"),
+                 "recomp_types.h": '#include "model.h"\n' + pc_header((ROOT / "android/runtime/recomp_types.h").read_text()),
                  "native_mode.h": (ROOT / "android/host/native_mode.h").read_text(encoding="utf-8"),
                  "particle_leaves.inc": leaves if leaves is not None else LEAVES.read_text(encoding="utf-8"),
                  "kernel.c": kernel_text(self.edition, source),
@@ -1193,8 +1349,8 @@ class ParticleProbe:
         if not (out / "probe.exe").is_file() or not (out / "stamp").is_file() or (out / "stamp").read_text() != stamp:
             _, linker = environment("x64")
             legacy = [] if self.edition == "toe" else ["/DHOMM5_LEGACY_UI"]
-            command([*compile_flags(), "/DRECOMP_TRACE", *legacy, "/c", "kernel.c", "/Fokernel.obj"], out, self.env)
-            command([*compile_flags(), "/c", "probe.c", "/Foprobe.obj"], out, self.env)
+            command([*compile_flags(), *self.quantum, "/DRECOMP_TRACE", *legacy, "/c", "kernel.c", "/Fokernel.obj"], out, self.env)
+            command([*compile_flags(), *self.quantum, "/c", "probe.c", "/Foprobe.obj"], out, self.env)
             command([linker, "/nologo", "probe.obj", str(self.base / "oracle.obj"), "kernel.obj", "/OUT:probe.exe",
                      "/STACK:8388608"], out, self.env)
             (out / "stamp").write_text(stamp)
@@ -1229,6 +1385,15 @@ class ParticleProbe:
         result = self.run_probe(out, check=False)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("DIFFERENTIAL FAIL", result.stderr)
+        if self.edition == "toe":
+            # The full oracle currently exposes an independent live-ST1 defect
+            # at seed 1. Also require an oracle-clean witness for each mutation,
+            # so that defect cannot make a broken rejection test appear green.
+            seed = {"rounding": 6, "compare": 6, "parity": 6, "edge": 2, "register": 2}[label]
+            self.run_probe(self.build("exact"), (f"seed={seed}",))
+            witness = self.run_probe(out, (f"seed={seed}",), check=False)
+            self.assertNotEqual(witness.returncode, 0, witness.stdout)
+            self.assertIn("DIFFERENTIAL FAIL", witness.stderr)
 
     def ndk_compile(self):
         # the kernel as the edition's engine compiles it: NDK clang, tools/build_android.py's host flags
@@ -1273,7 +1438,8 @@ class ParticleNativeTest(ParticleProbe, unittest.TestCase):
         out = self.build("modes", cases=4)
         for mode, calls in (("1", "1/2"), ("1\n", "1/2"), ("0", "0/0"), ("x", "0/0"), ("11", "0/0")):
             result = self.run_probe(out, ("mode=" + mode,))
-            self.assertIn("router mode %s: original calls %s, logs 1" % (mode, calls), result.stdout)
+            # one line of the router's; one of the short loops' (particle-build-original) where the kernel ran
+            self.assertIn("router mode %s: original calls %s, logs 1, short loops' logs %d" % (mode, calls, calls == "0/0"), result.stdout)
 
     def test_live_switch(self):
         # '0' at the first call: the original; 0.5 s later the file says '1' but is not re-read; 1.1 s later
@@ -1371,6 +1537,172 @@ class LegacyCases(ParticleProbe):
         # a constant of particle_leaves.inc left at ToE's address (the six-digit literal escapes the contract's
         # mapping): the corners read the wrong sine-table scale
         self.mutant("unmapped", "#define PL_VA_00E87918 0x00E87918", "#define PL_VA_00E87918 0xE87918")
+
+
+# Mutants of the short loops: label: (the text, once in particle_native.c, its replacement), or several such pairs.
+POSITION_MUTANTS = {
+    "last-record": ("    return pn_positions(s, inst, inst_off, hidden, last, last + 1, visible);", "    return visible;"),
+    "birth-at-the-time": ("v >= 32767.0 ? 32767 : (int32_t)__builtin_floor(v);", "v >= 32767.0 ? 32767 : (int32_t)__builtin_ceil(v) - 1;"),
+    "effect-limit": ("pn_below((double)ldf(self + 0x5Cu))", "pn_at_most((double)ldf(self + 0x5Cu))"),
+    "four-limit": ("(v > most) | (v < least)", "(v > most) | (v <= least)"),
+    "four-any": ("__builtin_reduce_min((pv_u4)((v > most)", "__builtin_reduce_max((pv_u4)((v > most)"),
+    "four-fourth": ("pv_u32(rec + 0x44), pv_u32(rec + 0x66)}", "pv_u32(rec + 0x44), pv_u32(rec + 0x44)}"),
+    "lane": ("row_x = __builtin_shufflevector(m45, m89, 0, 2)", "row_x = __builtin_shufflevector(m45, m89, 2, 0)"),
+    "order": ("t = pv_c2(pv_c2(t + pv_c2(row_y * pv_all(yz[0]))) + row_t);", "t = pv_c2(pv_c2(t + row_t) + pv_c2(row_y * pv_all(yz[0])));"),
+    "fused": ("pv_d2 t = pv_c2(pv_c2(row_z * pv_all(yz[1])) + ", "pv_d2 t = pv_c2(row_z * pv_all(yz[1]) + "),
+    "float-slot": ("const pv_d2 b = pv_s2(pv_c2(pv_f2d(k.lo + 6) * pv_all(w0)));", "const pv_d2 b = pv_c2(pv_f2d(k.lo + 6) * pv_all(w0));"),
+    "overlap-state": ("        if (!pn_apart(hidden, n, reads[k].va, reads[k].bytes) || !pn_apart(to, 12ull * n, reads[k].va, reads[k].bytes))\n            return 0;", "        (void)to;"),
+    "overlap-records": ("    if (!pn_apart(hidden, n, ld32(s->buffer + 0x20u), 0x22ull * n)) return 0;\n", ""),
+    "division-to-nearest": ("return pv_c(pv_c(time - (double)t0) / (double)(t1 - t0));", "return (double)(float)(pv_c(time - (double)t0) / (double)(t1 - t0));"),
+    "fraction-slot": ("pn_clamp(f, pv_s(f)), w0 = pv_c(1.0 - w1);", "pn_clamp(f, f), w0 = pv_c(1.0 - w1);"),
+    "clamped-nan": ("v = test < 0.0 ? 0.0 : v;", "v = test >= 0.0 ? v : 0.0;"),
+}
+EMIT_MUTANTS = {
+    "missed-flags": ("while (stop - i >= 8) {", "while (stop - i >= 4) {"),
+    "stale-time": ("if (bits != time_bits) {", "if (!time_bits) {"),
+    "one-depth": ("ldf(depth + (slot & mask) * 4u) * pv_f(effect + 0xC0)", "ldf(depth + slot * 4u) * pv_f(effect + 0xC0)"),
+    "wide-weight": ("(pv_s4){(int16_t)weight, (int16_t)weight, (int16_t)weight, (int16_t)weight}", "(pv_s4){weight, weight, weight, weight}"),
+    "mm4": ("            g_mm[4] = pv_words(second);\n", ""),
+    "faint": ("if (!(colour & 0xF8F8F8F8u)) {\n            ++i;", "if (!(colour & 0xFCFCFCFCu)) {\n            ++i;"),
+    "search-edges": ("pn_search(rotation_keys, rotations, 6, key);\n            be.n += k.steps;", "pn_search(rotation_keys, rotations, 6, key);"),
+    "compare-word": ("do { if (compared) void_fpu_cmp = FPU_CMP(comparand, 0.0); compared = 0; } while (0)", "do { compared = 0; } while (0)"),
+    "late-hand-over": ("room < PN_EDGES_2, 0)", "room < 8u, 0)"),
+    "size-slot": ("__builtin_shufflevector(from, pv_s2(from), 0, 3)", "__builtin_shufflevector(from, pv_s2(from), 2, 1)"),
+    "control-word": (("&& pn_chops() && pn_constants();", "&& pn_constants();"), ("!be.chop || pn_room(&be)", "pn_room(&be)"),
+                     ("!be.chop || room", "room")),
+    "constants": ("&& pn_chops() && pn_constants();", "&& pn_chops();"),
+    "wrap-cell": ("pn_short() && !s.wrap && ", "pn_short() && "),
+}
+CORNER_MUTANTS = {
+    "jitter": ("j3 = (odd + j2) & 7u", "j3 = (odd + j1) & 7u"),
+    "lane": ("b23 = __builtin_shufflevector(c2, c3, 1, 3)", "b23 = __builtin_shufflevector(c2, c3, 1, 2)"),
+    "fused": ("pv_c2(pv_c2(pv_c2(pv_c2((z) * pv_all(m67[0])) + ", "pv_c2(pv_c2(pv_c2((z) * pv_all(m67[0]) + "),
+    "order": ("pv_c2((b) * pv_all(m45[0]))) + pv_c2((a) * pv_all(m01[1])))", "pv_c2((a) * pv_all(m01[1]))) + pv_c2((b) * pv_all(m45[0])))"),
+    "turn-fused": ("turn = pv_c2(pv_c2(pv_c2(t1 - t0) * pv_all(rest)) + t0)", "turn = pv_c2(pv_c2(t1 - t0) * pv_all(rest) + t0)"),
+    "centre-slot": ("centre = pv_s2(pv_c2(__builtin_shufflevector(p - q, p + q, 0, 3)))", "centre = pv_c2(__builtin_shufflevector(p - q, p + q, 0, 3))"),
+    "fourth-slot": ("c3 = __builtin_shufflevector(pv_s2(c3k), c3k, 0, 3);", "c3 = c3k;"),
+    "axis-slot": ("const pv_d2 g = pv_s2(pv_c2(__builtin_shufflevector(sc, sc, 1, 0) * pv_all(half_size[0])));",
+                  "const pv_d2 g = pv_c2(__builtin_shufflevector(sc, sc, 1, 0) * pv_all(half_size[0]));"),
+    "reach-slot": ("const double reach = pv_s(pv_c(", "const double reach = (pv_c("),
+    "depth-order": ("double d = pv_c(pv_c(pz * pv_f(cam + 0x38)) + pv_c(pxy[1] * pv_f(cam + 0x34)));\n    d = pv_c(d + pv_c(pxy[0] * pv_f(cam + 0x30)));",
+                    "double d = pv_c(pv_c(pz * pv_f(cam + 0x38)) + pv_c(pxy[0] * pv_f(cam + 0x30)));\n    d = pv_c(d + pv_c(pxy[1] * pv_f(cam + 0x34)));"),
+}
+
+
+class ShortLoops(ParticleProbe):
+    """pn_build's short loops (pn_positions_short, pn_emit_short) against the production code: up to 239 records, long
+    dead runs, curves of many keys, vectors that overlap what the loops read, data the emits and hand-overs change."""
+    every = 211                                      # few enough edges to hand over inside a call, enough for short runs
+    cases = 12000
+
+    def short_run(self, label="exact", source=None, mode="short", cases=None, check=True):
+        out = self.build(label, source=source) if source is None else self.build_mutant(label, source)
+        return self.run_probe(out, (mode, "cases=%d" % (cases or self.cases)), check=check)
+
+    def build_mutant(self, label, source):
+        # the exact probe's objects, another kernel
+        exact, name = self.build("exact"), "mutant-short-" + label
+        out = here(self.edition) / name
+        out.mkdir(parents=True, exist_ok=True)
+        for header in ("harness.h", "host.h", "model.h", "instruction_math.h", "recomp_types.h", "native_mode.h", "particle_leaves.inc", "names.h"):
+            (out / header).write_bytes((exact / header).read_bytes())
+        (out / "kernel.c").write_text(kernel_text(self.edition, source), encoding="utf-8")
+        _, linker = environment("x64")
+        legacy = [] if self.edition == "toe" else ["/DHOMM5_LEGACY_UI"]
+        command([*compile_flags(), *self.quantum, "/DRECOMP_TRACE", *legacy, "/c", "kernel.c", "/Fokernel.obj"], out, self.env)
+        command([linker, "/nologo", str(exact / "probe.obj"), str(self.base / "oracle.obj"), "kernel.obj", "/OUT:probe.exe",
+                 "/STACK:8388608"], out, self.env)
+        return out
+
+    def broken(self, table, label):
+        source = SOURCE.read_text(encoding="utf-8")
+        edits = table[label] if isinstance(table[label][0], tuple) else (table[label],)
+        for old, new in edits:
+            self.assertEqual(source.count(old), 1, old)
+            source = source.replace(old, new)
+        return source
+
+    def reject(self, prefix, table, labels=None):
+        for label in labels or table:
+            with self.subTest(mutant=prefix + label):
+                result = self.short_run(prefix + label, self.broken(table, label), check=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("DIFFERENTIAL FAIL", result.stderr)
+                print("%s mutant %s%s: %s" % (self.edition, prefix, label, result.stderr.split("\n")[0][:110]))
+
+    def check_short_loops(self):
+        result = self.short_run()
+        passed = re.search(r"PASS (\d+) cases \((\d+) native, \d+ original by design\): (\d+) visible positions, (\d+) emits, "
+                           r"(\d+) hand-overs", result.stdout)
+        cases, native, positions, emits, handovers = map(int, passed.groups())
+        self.assertEqual(cases, self.cases)
+        self.assertGreater(native, cases * 9 // 10)
+        self.assertGreater(emits, cases * 3)
+        self.assertGreater(handovers, cases // 10)
+        print("%s, a hand-over every %d edges: %s" % (self.edition, self.every, result.stdout.strip()))
+
+
+class ShortLoopsTest(ShortLoops, unittest.TestCase):
+    def test_short_loops(self):
+        self.check_short_loops()
+
+    def test_marker(self):
+        # particle-build-original = 1: the converted loops, even with short loops that are wrong; one log line
+        self.short_run("marker", self.broken(POSITION_MUTANTS, "last-record"), mode="short0")
+        self.short_run("marker", self.broken(CORNER_MUTANTS, "jitter"), mode="short0")
+        out = self.build("exact")
+        for mode, original in (("1", 1), ("1\n", 1), ("0", 0), ("x", 0), ("11", 0)):
+            result = self.run_probe(out, ("build-mode=" + mode,))
+            self.assertEqual(result.stdout.count("[particle-build] original=%d (cached for this process)" % original), 1, result.stdout)
+            self.assertEqual(result.stdout.count("[particle-build]"), 1, result.stdout)
+        result = self.run_probe(out, ("build-mode=",))
+        self.assertEqual(result.stdout.count("[particle-build] original=0"), 1, result.stdout)
+
+    def test_reject_position_mutants(self):
+        self.reject("position-", POSITION_MUTANTS)
+
+    def test_reject_emit_mutants(self):
+        self.reject("emit-", EMIT_MUTANTS)
+
+    def test_reject_corner_mutants(self):
+        self.reject("corner-", CORNER_MUTANTS)
+
+
+class ShortLoopsGameQuantumTest(ShortLoops, unittest.TestCase):
+    every = 0x10000                                  # the game's
+
+    def test_short_loops(self):
+        self.check_short_loops()
+
+
+class ShortLoopsSmallQuantumTest(ShortLoops, unittest.TestCase):
+    every = 37                                       # below a particle's most edges: the emits run in the converted loop
+
+    def test_short_loops(self):
+        self.check_short_loops()
+
+
+class ShortLoopsLegacy(ShortLoops):
+    cases = 8000
+
+    def test_short_loops(self):
+        self.check_short_loops()
+
+    def test_marker(self):
+        self.short_run("marker", self.broken(POSITION_MUTANTS, "last-record"), mode="short0")
+
+    def test_reject_mutants(self):
+        self.reject("position-", POSITION_MUTANTS, ("last-record", "four-limit"))
+        self.reject("emit-", EMIT_MUTANTS, ("compare-word", "late-hand-over"))
+        self.reject("corner-", CORNER_MUTANTS, ("order", "fused"))
+
+
+class ShortLoopsVanillaTest(ShortLoopsLegacy, unittest.TestCase):
+    edition = "vanilla"
+
+
+class ShortLoopsHofTest(ShortLoopsLegacy, unittest.TestCase):
+    edition = "hof"
 
 
 class ParticleNativeVanillaTest(LegacyCases, unittest.TestCase):

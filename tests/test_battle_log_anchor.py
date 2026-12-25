@@ -36,7 +36,9 @@ class BattleLogAnchorTest(unittest.TestCase):
                 helpers = ('static struct {uint32_t screen;} viewport;\n'
                            'static int void_vm_readable(uint32_t a,uint32_t n) '
                            '{return a>=0x100&&(uint64_t)a+n<=sizeof memory;}\n'
-                           'static uint32_t scale_read32(uint32_t a) {return MEM32(a);}\n') + helpers
+                           'static uint32_t scale_read32(uint32_t a) {return MEM32(a);}\n'
+                           'static void scale_sheet_shift(uint32_t w,uint32_t r,uint32_t p,const float a[4],const float f[4],const float v[2],float s[2])'
+                           '{(void)w;(void)r;(void)p;(void)a;(void)f;(void)v;(void)s;}\n') + helpers
                 actual = '\n'.join(body(edition, spec[key]).replace(f'void sub_{spec[key]:08X}(',
                                      'void ' + label + '(')
                                    for key, label in (('LAYOUT', 'window_layout'), ('AXIS', 'axis_layout')))
@@ -63,7 +65,7 @@ static void anchor(const float row[10],const char *name,uint32_t screen,float or
  MEMF(0x30B0)=row[6];MEMF(0x30B4)=row[7];MEMF(0x30BC)=row[8];MEMF(0x30C0)=row[9];
  viewport.screen=0x6000;MEM32(viewport.screen)=screen;
  float parent[4]={origin,0,origin+frame_w,768},position[2],size[2],shift[2];
- scale_place(0x3000,parent,parent,view_w,view_h,position,size,shift);
+ scale_place(0,0,0x3000,parent,parent,view_w,view_h,position,size,shift);
  float old_y=scale_anchor_shift((uint32_t)row[1],position[1],size[1],0,768,view_h);
  assert(shift[1]==old_y&&size[0]==row[4]&&size[1]==row[5]);
  place(row,origin+shift[0],shift[1],frame_w,768,result);

@@ -12,8 +12,16 @@ sys.path.insert(0, str(ROOT / "tools"))   # the builders' source passes
 from protocol_transform import rewrite_icalls  # noqa: E402
 
 
+original_compile_probe = compile_probe
+def compile_probe(name, harness, headers, extra_flags=(), **kwargs):
+    return original_compile_probe(name, harness, headers,
+        extra_flags=(*extra_flags, "/experimental:c11atomics"), **kwargs)
+
 HARNESS = r'''
 #include <math.h>
+#include <stdatomic.h>
+_Atomic int void_input_live_pending;
+void void_input_live_frame(void) {}
 typedef SRWLOCK pthread_mutex_t;
 #define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
 static void pthread_mutex_lock(pthread_mutex_t *m){AcquireSRWLockExclusive(m);}
@@ -41,6 +49,8 @@ static void *void_com_host(uint32_t guest){
 #define D3D_OK 0u
 #define D3DERR_INVALIDCALL 0x8876086Cu
 /* ACTUAL_COM_MACRO */
+static void void_session_loading(int entering) { (void)entering; }
+static void void_session_scene_poll(void) {}
 void void_touch_render_pump(void);
 void void_touch_scale_pump(void);
 void void_touch_menu_pump(void);
@@ -223,7 +233,7 @@ class RenderFrameBoundaryTests(unittest.TestCase):
         mutants[0]["begin_scene.h"] = mutants[0]["begin_scene.h"].replace("g_cur_func == 0x00A3FB70u && ", "")
         # Target the new frame wrapper, leaving the ordinary input pump intact.
         at = mutants[1]["touch_queue.h"].index("void void_touch_render_frame_pump(")
-        tail = mutants[1]["touch_queue.h"][at:].replace("    void_regs_load(&saved);", "", 1)
+        tail = mutants[1]["touch_queue.h"][at:].replace("    void_port_settings_pump();\n    void_regs_load(&saved);", "    void_port_settings_pump();", 1)
         mutants[1]["touch_queue.h"] = mutants[1]["touch_queue.h"][:at] + tail
         # Without the builder's marker the frame's BeginScene is not recognised.
         mutants[2]["frame_boundary.h"] = frame_function(marked=False)

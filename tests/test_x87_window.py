@@ -179,7 +179,8 @@ def run_projection_probe(thin=False, arm=False, outlined=False):
     obj = out / "probe.obj"
     if arm:
         cc = build_android.CLANG
-        flags = [*build_android.COMMON, "-O2", "-std=gnu11", "-Wall", "-Werror"]
+        flags = [f for f in build_android.COMMON if f != "-DRECOMP_X87_LEAN"]
+        flags += ["-O2", "-std=gnu11", "-Wall", "-Werror"]
         commands = [[str(cc), *flags, "-c", str(source), "-o", str(obj)]]
     else:
         commands = [[str(cc), *flags, "/c", str(source), "/Fo" + str(obj)]]

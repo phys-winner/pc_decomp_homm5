@@ -44,7 +44,8 @@
  * Modes: <data>/native-particle-original = 1 runs the original (cached per process);
  * <data>/native-particle-live: its first byte ('0' original, '1' native, '2' check: both on the same call,
  * compared, see pn_check), read at most once a second, selects the path in the running process
- * (same-process A/B). Default native.
+ * (same-process A/B). Default native. <data>/particle-build-original = 1 keeps the native builder on its converted
+ * loops (cached per process; see "the short loops").
  *
  * Heroes V 1.6 and Hammers of Fate 2.1: their builders (0x00A917C0 and 0x00B8C8D0, slot 0x1C of the effect
  * vtables 0x00E5F97C / 0x00E165E8) and every function particle_leaves.inc converts are this machine code with
@@ -235,17 +236,17 @@ typedef struct pn_call_state {
     uint32_t ox, oy;            /* [esp+0x78], [esp+0x7C]: the wrap origin */
 } pn_call_state;
 
-/* Loop 1 (0x00BF54A0..0x00BF5683): the live particles' positions. Returns the visible count ([esp+0x20]). */
-static uint32_t pn_positions(const pn_call_state *s, uint32_t inst, uint32_t inst_off, uint32_t hidden)
+/* Loop 1 (0x00BF54A0..0x00BF5683) over the particles i..count - 1, `visible` of the ones before them shown: the
+ * live particles' positions. Returns the visible count ([esp+0x20]). */
+static __attribute__((noinline)) uint32_t pn_positions(const pn_call_state *s, uint32_t inst, uint32_t inst_off,
+    uint32_t hidden, int32_t i, int32_t count, uint32_t visible)
 {
     /* the call's state in locals: pointers into it may be the guest stores' aliases as far as the compiler
      * knows, so every s->.. would be loaded again after each store */
     const uint32_t self = s->self, esp0 = s->esp0, buffer = s->buffer, ox = s->ox, oy = s->oy;
-    const int32_t count = (int32_t)s->count;
     const int wrap = s->wrap;
     const float v150 = s->v150;
-    uint32_t visible = 0, rec_off = 0, pos_off = 0;
-    int32_t i = 0;
+    uint32_t rec_off = 0x22u * (uint32_t)i, pos_off = 12u * visible;
     pn_be be;
     pn_be_in(&be);
     do {
@@ -362,17 +363,16 @@ static void pn_resize_positions(uint32_t n, uint32_t esp0, pl_regs *r, int after
     pn_call(sub_00469130, r);
 }
 
-/* Loop 2 (0x00BF58E0..0x00BF5D43): colour, rotation, size and frame of every visible particle, the four
- * corners and the emit. */
-static void pn_emit(const pn_call_state *s, uint32_t inst_off, uint32_t hidden, uint32_t depth, uint32_t mask,
-                    pl_regs *r)
+/* Loop 2 (0x00BF58E0..0x00BF5D43) over the particles i..count - 1, `slot` the last visible one before them (-1:
+ * none): colour, rotation, size and frame of every visible particle, the four corners and the emit. Returns the
+ * last visible one. */
+static __attribute__((noinline)) uint32_t pn_emit(const pn_call_state *s, uint32_t inst_off, uint32_t hidden,
+    uint32_t depth, uint32_t mask, pl_regs *r, int32_t i, int32_t count, uint32_t slot)
 {
     /* the call's state in locals (see pn_positions) */
     const uint32_t self = s->self, esp0 = s->esp0, buffer = s->buffer, cam = s->cam;
-    const int32_t count = (int32_t)s->count;
-    uint32_t rec_off = 0, pos_off = 0, slot = 0xFFFFFFFFu;
-    int32_t i = 0;
-    st32(esp0 + 0x34u, 0);                       /* the position offset the billboard block reads */
+    uint32_t rec_off = 0x22u * (uint32_t)i, pos_off = 12u * (slot + 1u);
+    st32(esp0 + 0x34u, pos_off);                 /* the position offset the billboard block reads */
     pn_be be;
     pn_be_in(&be);
     do {
@@ -436,6 +436,484 @@ static void pn_emit(const pn_call_state *s, uint32_t inst_off, uint32_t hidden, 
         pn_edge_l(&be, esp0);
     } while (i < count);
     pn_be_out(&be);
+    return slot;
+}
+
+/* ------------------------------------------------- the short loops (2026-12-22)
+ * Loops 1 and 2 again, for the control word the game runs with (pn_chops): the same x87 operations in the same
+ * order, each a double operation chopped to 24 bits (pv_c) and each float slot a conversion and back (pv_s), but
+ * without the register model, the frame slots and the published registers of the converted bodies: nothing
+ * between two guest calls or hand-overs can see them. Main menu (tablet, 2026-12-22): 27000 records a frame are
+ * looked at, 3650 of them live.
+ *   - the four compares that hide a record are two integer limits per round (birth and death are int16), tested
+ *     for four records at a time once one is hidden;
+ *   - the integer key of the binary searches is computed once per time;
+ *   - the two-lane operations (clang vectors: the same source on ARM64 and in the x64 test) hold independent
+ *     operations of the original; no operation is fused, dropped or reordered against one it feeds.
+ * A particle takes the short way only if no hand-over can fall into it (pn_room); the others, and the last
+ * record of loop 1 (its compares leave void_fpu_cmp), run in the loops above, one at a time. What a guest call
+ * or a hand-over may change is read again after it. Loop 1 reads the effect, the instance and the vectors once
+ * per round, which needs the vectors it writes apart from them (pn_positions_apart; else the loop above).
+ * <data>/particle-build-original = 1: the loops above for everything (build b16's path). */
+typedef double pv_d2 __attribute__((vector_size(16)));
+typedef uint64_t pv_u2 __attribute__((vector_size(16)));
+typedef float pv_f2 __attribute__((vector_size(8)));
+typedef float pv_f4 __attribute__((vector_size(16)));
+typedef uint8_t pv_b8 __attribute__((vector_size(8)));
+typedef uint16_t pv_h4 __attribute__((vector_size(8)));
+typedef int16_t pv_sh4 __attribute__((vector_size(8)));
+typedef int32_t pv_s4 __attribute__((vector_size(16)));
+typedef uint32_t pv_u4 __attribute__((vector_size(16)));
+typedef int16_t pv_sh8 __attribute__((vector_size(16)));
+#define PV_INLINE static inline __attribute__((always_inline))
+
+PV_INLINE double pv_c(double v) { return fp_bits_and(v, GS_CHOP_MASK); }
+PV_INLINE pv_d2 pv_c2(pv_d2 v) { return (pv_d2)((pv_u2)v & (pv_u2){GS_CHOP_MASK, GS_CHOP_MASK}); }
+/* a chopped value through a float slot: another value only outside a float's normal range */
+PV_INLINE double pv_s(double v) { return (double)(float)v; }
+PV_INLINE pv_d2 pv_s2(pv_d2 v) { return __builtin_convertvector(__builtin_convertvector(v, pv_f2), pv_d2); }
+PV_INLINE pv_d2 pv_all(double v) { return (pv_d2){v, v}; }
+PV_INLINE const uint8_t *pn_at(uint32_t va) { return (const uint8_t *)GPTR(va); }
+PV_INLINE int32_t pv_i16(const uint8_t *p) { int16_t v; memcpy(&v, p, 2); return v; }
+PV_INLINE uint32_t pv_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+PV_INLINE double pv_f(const uint8_t *p) { float v; memcpy(&v, p, 4); return (double)v; }
+PV_INLINE pv_d2 pv_f2d(const uint8_t *p) { pv_f2 v; memcpy(&v, p, 8); return __builtin_convertvector(v, pv_d2); }
+
+/* fistp dword of a float slot with the rounding field 3: chopped, the integer indefinite outside int32 */
+PV_INLINE int32_t pv_fist(double v)
+{
+    return v >= -2147483648.0 && v < 2147483648.0 ? (int32_t)v : INT32_MIN;
+}
+/* the samplers' search key: the low word of the time less a half */
+PV_INLINE int32_t pn_time_key(double time) { return (int16_t)(uint32_t)pv_fist(pv_s(pv_c(time - 0.5))); }
+
+/* The most back edges one particle can take: a search of 32767 keys has 15 steps. */
+enum { PN_EDGES_1 = 16, PN_EDGES_2 = 4 * 15 + 1, PN_ROUND = 256 };
+
+/* How many back edges are certain to pass before a hand-over (0: also when the counter was poked). */
+PV_INLINE uint32_t pn_room(const pn_be *b)
+{
+    if (__atomic_load_n(&g_backedges, __ATOMIC_RELAXED) != b->seen) return 0;
+    if (!__atomic_load_n(&recomp_yield_hook, __ATOMIC_RELAXED)) return UINT32_MAX;
+    return b->n < RECOMP_YIELD_EVERY ? RECOMP_YIELD_EVERY - 1u - b->n : 0;
+}
+
+/* The keys around `key` (stride bytes each, an int16 time first): the original's binary search. */
+typedef struct { const uint8_t *lo, *hi; uint32_t steps; } pn_span;
+PV_INLINE pn_span pn_search(const uint8_t *keys, int32_t count, int32_t stride, int32_t key)
+{
+    int32_t lo = 0, hi = count - 1;
+    uint32_t steps = 0;
+    while (hi - lo > 1) {
+        const int32_t mid = (int32_t)((uint32_t)(hi + lo) >> 1);
+        const int above = pv_i16(keys + (intptr_t)mid * stride) > key;
+        /* branches, not selects: a wrong guess costs less than waiting for every key (measured) */
+        if (above) { hi = mid; __asm__("/* above */" : "+r"(hi)); }     /* two texts: one would be merged */
+        else { lo = mid; __asm__("/* below */" : "+r"(lo)); }
+        ++steps;
+    }
+    return (pn_span){keys + (intptr_t)lo * stride, keys + (intptr_t)hi * stride, steps};
+}
+/* (time - t0) / (t1 - t0), not clamped yet; and the clamp: above 1, else below 0 (a NaN stays) */
+PV_INLINE double pn_fraction(const pn_span *k, double time)
+{
+    const int32_t t0 = pv_i16(k->lo), t1 = pv_i16(k->hi);
+    return pv_c(pv_c(time - (double)t0) / (double)(t1 - t0));
+}
+PV_INLINE double pn_clamp(double test, double v)
+{
+    v = test < 0.0 ? 0.0 : v;
+    return test > 1.0 ? 1.0 : v;
+}
+
+/* the constants of the converted bodies this section has as immediates */
+static int pn_constants(void)
+{
+    return ld32(PL_VA_00E0A7E4) == 0x3F800000u && ld32(PL_VA_00E0AB70) == 0x3F000000u && ld32(PL_VA_00E0BE10) == 0 &&
+           ld32(PL_VA_00E7FF48) == 0x46800000u && ld32(PL_VA_00E87914) == 0x3C23D70Au && ld32(PL_VA_00E87918) == 0x42A2F983u;
+}
+#define PN_K_SCALE 16384.0                          /* 0x00E7FF48 */
+#define PN_K_BIAS ((double)0x1.47ae14p-7f)          /* 0x00E87914: float 0.01 */
+#define PN_K_TURN ((double)0x1.45f306p+6f)          /* 0x00E87918: float 256/pi */
+
+static int pn_short(void)
+{
+    static void_native_mode_cache cache = VOID_NATIVE_MODE_CACHE_INIT;
+    return !void_native_mode_get(&cache, "particle-build-original",
+                                 "[particle-build] original=%d (cached for this process)");
+}
+
+/* Loop 1 writes the hidden flags and the positions: neither may lie on what a round reads once, nor the flags on
+ * the records (four of them are read before the first one's flag is written). */
+PV_INLINE int pn_apart(uint32_t a, uint64_t a_bytes, uint32_t b, uint64_t b_bytes)
+{
+    return (uint64_t)a + a_bytes <= b || (uint64_t)b + b_bytes <= a;
+}
+static int pn_positions_apart(const pn_call_state *s, uint32_t inst, uint32_t hidden)
+{
+    const uint32_t to = ld32(PN_POSITIONS), n = s->count;
+    const struct { uint32_t va, bytes; } reads[] = {
+        {s->self, 0xC8u}, {inst, 12u}, {s->buffer, 0x24u}, {PN_KEEP, PN_INIT_BITS + 4u - PN_KEEP},
+        {s->esp0 - 0x40u, 0x150u},
+    };
+    if (!pn_apart(hidden, n, ld32(s->buffer + 0x20u), 0x22ull * n)) return 0;
+    for (unsigned k = 0; k < sizeof reads / sizeof reads[0]; k++)
+        if (!pn_apart(hidden, n, reads[k].va, reads[k].bytes) || !pn_apart(to, 12ull * n, reads[k].va, reads[k].bytes))
+            return 0;
+    return 1;
+}
+
+/* the largest int16 not above v and not below: limits of an int16 compared with a float (a NaN: none) */
+PV_INLINE int32_t pn_at_most(double v)     /* x <= v  <=>  x <= the result */
+{
+    return !(v >= -32768.0) ? -32769 : v >= 32767.0 ? 32767 : (int32_t)__builtin_floor(v);
+}
+PV_INLINE int32_t pn_below(double v)       /* x < v  <=>  x <= the result */
+{
+    return !(v > -32768.0) ? -32769 : v > 32767.0 ? 32767 : (int32_t)__builtin_ceil(v) - 1;
+}
+
+/* born after birth_max or dead before death_min (one test: which of the two it is follows no pattern) */
+PV_INLINE int pn_hidden(const uint8_t *rec, int32_t birth_max, int32_t death_min)
+{
+    return ((birth_max - pv_i16(rec)) | (pv_i16(rec + 2) - death_min)) < 0;
+}
+
+static uint32_t pn_positions_short(const pn_call_state *s, uint32_t inst, uint32_t inst_off, uint32_t hidden)
+{
+    const uint32_t self = s->self, buffer = s->buffer;
+    const int32_t last = (int32_t)s->count - 1;
+    uint32_t visible = 0;
+    int32_t i = 0;
+    pn_be be;
+    pn_be_in(&be);
+    while (i < last) {
+        if (__builtin_expect(!be.chop || pn_room(&be) < PN_EDGES_1, 0)) {
+            pn_be_out(&be);
+            visible = pn_positions(s, inst, inst_off, hidden, i, i + 1, visible);
+            ++i;
+            pn_be_in(&be);
+            continue;
+        }
+        /* a round: read what a hand-over may have changed */
+        const double when = (double)ldf(inst);
+        int32_t birth_max = pn_at_most(when);
+        const int32_t death_min = pn_at_most(when) + 1;       /* death > time */
+        if (!ld8(inst + 4u)) {
+            const int32_t limit = pn_at_most((double)s->v150);
+            if (limit < birth_max) birth_max = limit;
+        } else if (!(ldf(self + 0x5Cu) < 0.0f)) {
+            const int32_t limit = pn_below((double)ldf(self + 0x5Cu));
+            if (limit < birth_max) birth_max = limit;
+        }
+        /* the same limits on the int16 pairs of four records; a limit outside int16 hides every record */
+        const int fours = birth_max >= -32768 && death_min <= 32767;
+        const pv_sh8 most = (pv_sh8)((pv_u4){1, 1, 1, 1} * ((uint32_t)(uint16_t)birth_max | 0x7FFF0000u));
+        const pv_sh8 least = (pv_sh8)((pv_u4){1, 1, 1, 1} * ((uint32_t)death_min << 16 | 0x8000u));
+        const double time = (double)ldf(ld32(self + 0xA4u) + inst_off);
+        const int32_t key = pn_time_key(time);
+        const uint8_t *const matrix = pn_at(self + 0x64u);
+        const pv_d2 m01 = pv_f2d(matrix), m23 = pv_f2d(matrix + 8);
+        const pv_d2 m45 = pv_f2d(matrix + 16), m67 = pv_f2d(matrix + 24);
+        const pv_d2 m89 = pv_f2d(matrix + 32), mAB = pv_f2d(matrix + 40);
+        const pv_d2 row_x = __builtin_shufflevector(m45, m89, 0, 2), row_y = __builtin_shufflevector(m45, m89, 1, 3);
+        const pv_d2 row_z = __builtin_shufflevector(m67, mAB, 0, 2), row_t = __builtin_shufflevector(m67, mAB, 1, 3);
+        uint8_t *const hide = (uint8_t *)GPTR(hidden);
+        uint8_t *to = (uint8_t *)GPTR(ld32(PN_POSITIONS) + 12u * visible);
+        const uint8_t *rec = pn_at(ld32(buffer + 0x20u) + 0x22u * (uint32_t)i);
+        for (;;) {
+            /* the hidden ones up to the next visible one: one back edge each */
+            const uint32_t room = pn_room(&be);
+            if (__builtin_expect(room < PN_EDGES_1, 0)) break;
+            uint32_t run = (uint32_t)(last - i);
+            if (run > PN_ROUND) run = PN_ROUND;
+            if (run > room - PN_EDGES_1 + 1u) run = room - PN_EDGES_1 + 1u;
+            const int32_t from = i, stop = i + (int32_t)run;
+            if (pn_hidden(rec, birth_max, death_min)) {
+                hide[i++] = 1;
+                rec += 0x22;
+                while (fours && stop - i >= 4) {
+                    const pv_sh8 v = (pv_sh8)(pv_u4){pv_u32(rec), pv_u32(rec + 0x22), pv_u32(rec + 0x44), pv_u32(rec + 0x66)};
+                    if (!__builtin_reduce_min((pv_u4)((v > most) | (v < least)))) break;       /* one is visible */
+                    memset(hide + i, 1, 4);
+                    i += 4;
+                    rec += 4 * 0x22;
+                }
+                while (i < stop && pn_hidden(rec, birth_max, death_min)) {
+                    hide[i++] = 1;
+                    rec += 0x22;
+                }
+            }
+            be.n += (uint32_t)(i - from);
+            if (i == stop) {
+                if (i == last) break;
+                continue;
+            }
+            /* 0x00BF5FC0 with 0x00BF5DB0: the position */
+            const int32_t count = pv_i16(rec + 4);
+            const uint8_t *const keys = pn_at(pv_u32(rec + 6));
+            double x;
+            pv_d2 yz;
+            if (count == 1) {
+                x = pv_f(keys + 2);
+                yz = pv_f2d(keys + 6);
+            } else {
+                const pn_span k = pn_search(keys, count, 14, key);
+                be.n += k.steps;
+                const double f = pn_fraction(&k, time);
+                const double w1 = pn_clamp(f, pv_s(f)), w0 = pv_c(1.0 - w1);
+                const pv_d2 a = pv_c2(pv_f2d(k.hi + 6) * pv_all(w1));
+                const pv_d2 b = pv_s2(pv_c2(pv_f2d(k.lo + 6) * pv_all(w0)));
+                x = pv_s(pv_c(pv_c(w0 * pv_f(k.lo + 2)) + pv_c(w1 * pv_f(k.hi + 2))));
+                yz = pv_s2(pv_c2(b + __builtin_shufflevector(a, pv_s2(a), 0, 3)));
+            }
+            /* 0x00465940 */
+            double tx = pv_c(pv_c(m23[0] * yz[1]) + pv_c(m01[1] * yz[0]));
+            tx = pv_c(pv_c(tx + pv_c(m01[0] * x)) + m23[1]);
+            pv_d2 t = pv_c2(pv_c2(row_z * pv_all(yz[1])) + pv_c2(row_x * pv_all(x)));
+            t = pv_c2(pv_c2(t + pv_c2(row_y * pv_all(yz[0]))) + row_t);
+            const float out_x = (float)tx;
+            const pv_f2 out = __builtin_convertvector(t, pv_f2);
+            memcpy(to, &out_x, 4);
+            memcpy(to + 4, &out, 8);
+            to += 12;
+            ++visible;
+            hide[i] = 0;
+            rec += 0x22;
+            ++be.n;
+            if (++i == last) break;
+        }
+    }
+    pn_be_out(&be);
+    return pn_positions(s, inst, inst_off, hidden, last, last + 1, visible);
+}
+
+/* pmulhw of the codec's words: the high half of the signed product */
+PV_INLINE pv_h4 pv_mulhi(pv_h4 a, int32_t weight)
+{
+    const pv_s4 p = __builtin_convertvector((pv_sh4)a, pv_s4) * (pv_s4){(int16_t)weight, (int16_t)weight, (int16_t)weight, (int16_t)weight};
+    return (pv_h4)__builtin_convertvector(p >> 16, pv_sh4);
+}
+PV_INLINE pv_h4 pv_unpack(uint32_t colour)      /* punpcklbw x, x; psrlw 2 */
+{
+    const pv_b8 v = (pv_b8)(uint64_t)colour;
+    return (pv_h4)__builtin_shufflevector(v, v, 0, 0, 1, 1, 2, 2, 3, 3) >> 2;
+}
+PV_INLINE uint32_t pv_pack(pv_h4 v)             /* psrlw 4; packuswb: 0..0xFFF, so only the upper limit counts */
+{
+    v = v >> 4;
+    const pv_h4 top = {255, 255, 255, 255};
+    v = __builtin_elementwise_min(v, top);
+    const pv_b8 b = (pv_b8)v;
+    return (uint32_t)(uint64_t)__builtin_shufflevector(b, b, 0, 2, 4, 6, 0, 2, 4, 6);
+}
+PV_INLINE uint64_t pv_words(int32_t weight) { return (uint64_t)(uint16_t)weight * 0x0001000100010001ull; }
+
+/* The four corners (0x00BF59AC..0x00BF5D24) into the frame at `out`; returns the emit's depth. */
+PV_INLINE float pn_corners_short(const uint8_t *effect, const uint8_t *cam, const uint8_t *position, uint32_t i,
+                                 uint32_t index, double rotation, pv_d2 size, uint8_t *out)
+{
+    /* the rotation in steps of the sine table, interpolated */
+    const double a = pv_c(rotation * PN_K_TURN);
+    const int32_t step = pv_fist(pv_s(pv_c(a - 0.5)));
+    const double rest = pv_c(pv_s(a) - (double)step);
+    const uint32_t entry = 4u * (((uint32_t)step & 0x1FFu) + 0x80u);
+    const pv_d2 sine = pv_f2d(pn_at(PL_VA_010C3A58 + entry)), cosine = pv_f2d(pn_at(PL_VA_010C3C58 + entry));
+    const pv_d2 t0 = __builtin_shufflevector(sine, cosine, 0, 2), t1 = __builtin_shufflevector(sine, cosine, 1, 3);
+    const pv_d2 turn = pv_c2(pv_c2(pv_c2(t1 - t0) * pv_all(rest)) + t0);
+    const pv_d2 sc = __builtin_shufflevector(turn, pv_s2(turn), 0, 3);     /* sin (kept), cos (a float slot) */
+    /* the half sizes and the centre's offset */
+    const double half = pv_s(pv_c(pv_f(effect + 0x30) * 0.5));
+    const pv_d2 h = pv_c2(size * pv_all(half));
+    const pv_d2 half_size = __builtin_shufflevector(h, pv_s2(h), 0, 3);
+    const pv_d2 uv = -pv_c2(half_size * pv_f2d(effect + 0x24));
+    const pv_d2 us = pv_c2(uv * pv_all(sc[0])), uc = pv_c2(uv * pv_all(sc[1]));
+    const pv_d2 p = __builtin_shufflevector(uc, us, 0, 2), q = __builtin_shufflevector(us, uc, 1, 3);
+    const pv_d2 centre = pv_s2(pv_c2(__builtin_shufflevector(p - q, p + q, 0, 3)));
+    /* the two half axes */
+    const pv_d2 g = pv_s2(pv_c2(__builtin_shufflevector(sc, sc, 1, 0) * pv_all(half_size[0])));
+    const pv_d2 e0 = pv_c2(sc * pv_all(half_size[1]));
+    const pv_d2 e = (pv_d2)((pv_u2)e0 ^ (pv_u2){0x8000000000000000ull, 0});
+    const double reach = pv_s(pv_c(pv_c(__builtin_fabs(size[1]) + __builtin_fabs(size[0])) * half));
+    const pv_d2 eg = pv_c2(e + g);
+    const pv_d2 c0 = pv_c2(centre - eg), c1 = pv_c2(pv_c2(g - e) + centre), c2 = pv_c2(eg + centre);
+    const pv_d2 c3k = pv_c2(pv_c2(e - g) + centre), c3 = __builtin_shufflevector(pv_s2(c3k), c3k, 0, 3);
+    /* the depth jitter of the corners */
+    const uint32_t odd = i | 1u, j0 = (i * i + index) & 7u, j1 = (j0 + odd) & 7u, j2 = (j1 + odd) & 7u, j3 = (odd + j2) & 7u;
+    const uint8_t *const jitter = pn_at(PL_VA_00F78BD4);
+    const pv_d2 z01 = pv_c2((pv_d2){pv_f(jitter + 4u * j0), pv_f(jitter + 4u * j1)} * pv_all(reach));
+    const pv_d2 z23 = pv_c2((pv_d2){pv_f(jitter + 4u * j2), pv_f(jitter + 4u * j3)} * pv_all(reach));
+    const pv_d2 a01 = __builtin_shufflevector(c0, c1, 0, 2), b01 = __builtin_shufflevector(c0, c1, 1, 3);
+    const pv_d2 a23 = __builtin_shufflevector(c2, c3, 0, 2), b23 = __builtin_shufflevector(c2, c3, 1, 3);
+    /* the camera's axes and the position */
+    const pv_d2 m01 = pv_f2d(cam), m23 = pv_f2d(cam + 8), m45 = pv_f2d(cam + 16), m67 = pv_f2d(cam + 24);
+    const double m8 = pv_f(cam + 32);
+    const pv_d2 pxy = pv_f2d(position);
+    const double pz = pv_f(position + 8);
+#define PN_X(a, b, z) pv_c2(pv_c2(pv_c2(pv_c2((z) * pv_all(m67[0])) + pv_c2((a) * pv_all(m01[0]))) + pv_c2((b) * pv_all(m23[1]))) + pv_all(pxy[0]))
+#define PN_Y(a, b, z) pv_c2(pv_c2(pv_c2(pv_c2((z) * pv_all(m67[1])) + pv_c2((b) * pv_all(m45[0]))) + pv_c2((a) * pv_all(m01[1]))) + pv_all(pxy[1]))
+#define PN_Z(a, b, z) pv_c2(pv_c2(pv_c2(pv_c2((a) * pv_all(m23[0])) + pv_c2((z) * pv_all(m8))) + pv_c2((b) * pv_all(m45[1]))) + pv_all(pz))
+    const pv_f2 x01 = __builtin_convertvector(PN_X(a01, b01, z01), pv_f2), x23 = __builtin_convertvector(PN_X(a23, b23, z23), pv_f2);
+    const pv_f2 y01 = __builtin_convertvector(PN_Y(a01, b01, z01), pv_f2), y23 = __builtin_convertvector(PN_Y(a23, b23, z23), pv_f2);
+    const pv_f2 z_01 = __builtin_convertvector(PN_Z(a01, b01, z01), pv_f2), z_23 = __builtin_convertvector(PN_Z(a23, b23, z23), pv_f2);
+#undef PN_X
+#undef PN_Y
+#undef PN_Z
+    const pv_f2 rows[6] = {
+        __builtin_shufflevector(x01, y01, 0, 2), __builtin_shufflevector(z_01, x01, 0, 3), __builtin_shufflevector(y01, z_01, 1, 3),
+        __builtin_shufflevector(x23, y23, 0, 2), __builtin_shufflevector(z_23, x23, 0, 3), __builtin_shufflevector(y23, z_23, 1, 3),
+    };
+    memcpy(out, rows, sizeof rows);
+    /* the emit's depth */
+    double d = pv_c(pv_c(pz * pv_f(cam + 0x38)) + pv_c(pxy[1] * pv_f(cam + 0x34)));
+    d = pv_c(d + pv_c(pxy[0] * pv_f(cam + 0x30)));
+    return (float)pv_c(d + pv_c((double)(int32_t)pv_u32(effect + 0xC4) * PN_K_BIAS));
+}
+
+static void pn_emit_short(const pn_call_state *s, uint32_t inst_off, uint32_t hidden, uint32_t depth, uint32_t mask,
+                          pl_regs *r)
+{
+    const uint32_t self = s->self, esp0 = s->esp0, buffer = s->buffer, cam = s->cam;
+    const int32_t count = (int32_t)s->count;
+    const uint32_t index = ld32(esp0 + 0x28u);
+    const uint8_t *const hide = pn_at(hidden);
+    uint32_t slot = 0xFFFFFFFFu, time_bits = 0;
+    int32_t i = 0, key = pn_time_key(0.0);
+    int compared = 0;                                /* a sampler's last compare not in void_fpu_cmp yet: */
+    double comparand = 0.0;                          /* its operand (against 0) */
+    pn_be be;
+    pn_be_in(&be);
+#define PN_COMPARE_OUT() do { if (compared) void_fpu_cmp = FPU_CMP(comparand, 0.0); compared = 0; } while (0)
+    do {
+        const uint32_t room = pn_room(&be);
+        if (__builtin_expect(!be.chop || room < PN_EDGES_2, 0)) {
+            PN_COMPARE_OUT();
+            pn_be_out(&be);
+            slot = pn_emit(s, inst_off, hidden, depth, mask, r, i, i + 1, slot);
+            ++i;
+            pn_be_in(&be);
+            continue;
+        }
+        if (hide[i]) {                               /* the hidden ones up to the next visible one */
+            uint32_t run = (uint32_t)(count - i);
+            if (run > PN_ROUND) run = PN_ROUND;
+            if (run > room - PN_EDGES_2 + 1u) run = room - PN_EDGES_2 + 1u;
+            const int32_t from = i, stop = i + (int32_t)run;
+            ++i;
+            while (stop - i >= 8) {
+                uint64_t flags;
+                memcpy(&flags, hide + i, 8);
+                if ((flags - 0x0101010101010101ull) & ~flags & 0x8080808080808080ull) break;   /* a zero byte */
+                i += 8;
+            }
+            while (i < stop && hide[i]) ++i;
+            be.n += (uint32_t)(i - from);
+            continue;
+        }
+        const uint8_t *const effect = pn_at(self);
+        const uint8_t *const rec = pn_at(ld32(buffer + 0x20u) + 0x22u * (uint32_t)i);
+        const uint32_t bits = ld32(ld32(self + 0xA4u) + inst_off);
+        const double time = (double)f32(bits);
+        if (bits != time_bits) {
+            time_bits = bits;
+            key = pn_time_key(time);
+        }
+        ++slot;
+        /* 0x00BF5E30 with 0x00B67E50 / 0x00B67DB0: the colour, weighted by the depth */
+        const double weight = pv_s(pv_c((double)ldf(depth + (slot & mask) * 4u) * pv_f(effect + 0xC0)));
+        const int32_t colours = pv_i16(rec + 0x16);
+        const uint8_t *const colour_keys = pn_at(pv_u32(rec + 0x18));
+        uint32_t colour;
+        if (colours == 1) {
+            const int32_t w = pv_fist(pv_s(pv_c(weight * PN_K_SCALE)));
+            colour = pv_pack(pv_mulhi(pv_unpack(pv_u32(colour_keys + 2)), w));
+            g_mm[3] = pv_words(w);
+        } else {
+            const pn_span k = pn_search(colour_keys, colours, 6, key);
+            be.n += k.steps;
+            const double f = pn_fraction(&k, time);
+            compared = 1;
+            comparand = f;
+            const double w1 = pv_s(pv_c(pn_clamp(f, f) * weight)), w0 = pv_s(pv_c(weight - w1));
+            const pv_d2 scaled = pv_s2(pv_c2((pv_d2){w0, pv_c(w0 + w1)} * pv_all(PN_K_SCALE)));
+            const int32_t first = pv_fist(scaled[0]), second = (int32_t)((uint32_t)pv_fist(scaled[1]) - (uint32_t)first);
+            const pv_h4 other = pv_mulhi(pv_unpack(pv_u32(k.hi + 2)), second);
+            colour = pv_pack(pv_mulhi(pv_unpack(pv_u32(k.lo + 2)), first) + other);
+            g_mm[1] = (uint64_t)other;
+            g_mm[3] = pv_words(first);
+            g_mm[4] = pv_words(second);
+        }
+        g_mm[0] = (uint64_t)colour << 32 | colour;
+        if (!(colour & 0xF8F8F8F8u)) {
+            ++i;
+            ++be.n;
+            continue;
+        }
+        /* 0x00BF60E0: the rotation */
+        const int32_t rotations = pv_i16(rec + 0xA);
+        const uint8_t *const rotation_keys = pn_at(pv_u32(rec + 0xC));
+        double rotation;
+        if (rotations == 1) {
+            rotation = pv_f(rotation_keys + 2);
+        } else {
+            const pn_span k = pn_search(rotation_keys, rotations, 6, key);
+            be.n += k.steps;
+            const double f = pn_fraction(&k, time), w1 = pn_clamp(f, f);
+            compared = 1;
+            comparand = f;
+            rotation = pv_s(pv_c(pv_c(pv_c(1.0 - w1) * pv_f(k.lo + 2)) + pv_c(w1 * pv_f(k.hi + 2))));
+        }
+        /* 0x00BF61D0: the size */
+        const int32_t sizes = pv_i16(rec + 0x10);
+        const uint8_t *const size_keys = pn_at(pv_u32(rec + 0x12));
+        pv_d2 size;
+        if (sizes == 1) {
+            size = pv_f2d(size_keys + 2);
+        } else {
+            const pn_span k = pn_search(size_keys, sizes, 10, key);
+            be.n += k.steps;
+            const double f = pn_fraction(&k, time), w1 = pn_clamp(f, f);
+            compared = 1;
+            comparand = f;
+            const pv_d2 to = pv_c2(pv_f2d(k.hi + 2) * pv_all(w1)), from = pv_c2(pv_f2d(k.lo + 2) * pv_all(pv_c(1.0 - w1)));
+            /* one product of each lane goes through a float slot: width's second, height's first */
+            size = pv_s2(pv_c2(__builtin_shufflevector(from, pv_s2(from), 0, 3) + __builtin_shufflevector(to, pv_s2(to), 2, 1)));
+        }
+        /* 0x00BF5F30: the frame */
+        const int32_t frame_count = pv_i16(rec + 0x1C);
+        const uint8_t *frame_keys = pn_at(pv_u32(rec + 0x1E));
+        if (frame_count != 1) {
+            const pn_span k = pn_search(frame_keys, frame_count, 4, key);
+            be.n += k.steps;
+            frame_keys = k.lo;
+        }
+        const uint32_t frame = (uint32_t)pv_i16(frame_keys + 2);
+        if (frame < (uint32_t)((int32_t)(ld32(self + 0x18u) - ld32(self + 0x14u)) >> 2)) {
+            const float away = pn_corners_short(effect, pn_at(cam), pn_at(ld32(PN_POSITIONS) + 12u * slot), (uint32_t)i,
+                                                index, rotation, size, (uint8_t *)GPTR(esp0 + 0xD4u));
+            /* the renderer's slot 1 (corners, colour, rectangle, depth) */
+            const uint32_t renderer = ld32(esp0 + 0x108u);
+            stf(esp0 - 4u, away);
+            st32(esp0 - 8u, ld32(esp0 + 0xBCu) + (frame << 4));
+            st32(esp0 - 12u, colour);
+            st32(esp0 - 16u, esp0 + 0xD4u);
+            r->eax = ld32(renderer);
+            r->ecx = renderer;
+            r->edx = esp0 + 0xD4u;
+            r->esp = esp0 - 16u;
+            PN_COMPARE_OUT();
+            pn_be_out(&be);
+            pn_icall(ld32(r->eax + 4u), r);
+            pn_be_in(&be);
+            pn_edge_l(&be, esp0);                    /* may hand over here, as the original does */
+        } else {
+            ++be.n;
+        }
+        ++i;
+    } while (i < count);
+    PN_COMPARE_OUT();
+    pn_be_out(&be);
+#undef PN_COMPARE_OUT
 }
 
 /* 0x00BF4E80 natively. 0: nothing done, run the original. `positions_final` (may be NULL): whether the last
@@ -605,6 +1083,8 @@ static int pn_build(int *positions_final)
     uint32_t positions_end = ld32(PN_POSITIONS + 4u);
     uint32_t inst_off = 0, inst_index = 0;
     st32(esp0 + 0x28u, 0);                       /* the instance index the billboard block reads */
+    /* the short loops: the wrap cell's rounding and other control words stay with the converted bodies */
+    const int quick = pn_short() && !s.wrap && pn_chops() && pn_constants();
     do {
         const uint32_t hidden = ld32(PN_HIDDEN);
         const uint32_t positions = ld32(PN_POSITIONS);
@@ -624,7 +1104,8 @@ static int pn_build(int *positions_final)
         }
         final_positions = 0;
         if ((int32_t)s.count > 0) {
-            const uint32_t visible = pn_positions(&s, inst, inst_off, hidden);
+            const uint32_t visible = quick && pn_positions_apart(&s, inst, hidden)
+                ? pn_positions_short(&s, inst, inst_off, hidden) : pn_positions(&s, inst, inst_off, hidden, 0, (int32_t)s.count, 0);
             if (visible) {
                 pn_resize_positions(visible, esp0, &r, 0);
                 final_positions = 1;
@@ -710,7 +1191,8 @@ static int pn_build(int *positions_final)
                     depth = esp0 + 0xD0u;
                     mask = 0;
                 }
-                pn_emit(&s, inst_off, hidden, depth, mask, &r);
+                if (quick) pn_emit_short(&s, inst_off, hidden, depth, mask, &r);
+                else pn_emit(&s, inst_off, hidden, depth, mask, &r, 0, (int32_t)s.count, 0xFFFFFFFFu);
             }
             positions_end = ld32(PN_POSITIONS + 4u);
         }

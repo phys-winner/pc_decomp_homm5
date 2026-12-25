@@ -16,6 +16,7 @@
  * host waits on the file system, so FMOD keeps mixing. */
 #define _GNU_SOURCE
 #include "host.h"
+#include "session_log.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1120,6 +1121,7 @@ static uint32_t create_file_guest(char *path)
             return WIN_INVALID_HANDLE;
         }
     }
+    if (path && (access & (GENERIC_WRITE_ | FILE_WRITE_DATA_)) && strcasestr(path, ".sav")) void_session_saving();
     void_blocking_begin();
     uint64_t file_system = void_perf_now_ns();
     uint32_t h = create_file(path, access, disposition, flags, &error);

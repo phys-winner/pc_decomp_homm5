@@ -129,8 +129,8 @@ OPTIONS = (
      "Билинейный", "SGSR 1", (0.0, 1.0, 2.0, 3.0), 2),
     ("port_ui_filter", "port_ui_filter", "port_ui_scale",
      "Фильтр интерфейса",
-     "OpenGL ES: фильтрация текстур интерфейса — чёткие пиксели, билинейная, бикубическая или FSR 1. Работает независимо от фильтра игры.",
-     "Пиксели", "FSR 1", (0.0, 1.0, 2.0, 3.0), 1),
+     "OpenGL ES и Vulkan: фильтрация текстур интерфейса — чёткие пиксели, билинейная, бикубическая, FSR 1 или однопроходный SGSR 1. Работает независимо от фильтра игры.",
+     "Пиксели", "SGSR 1", (0.0, 1.0, 2.0, 3.0, 4.0), 1),
     ("port_sharpness", "port_sharpness", "port_world_filter",
      "Резкость FSR",
      "Интенсивность адаптивной резкости RCAS после масштабирования игры. Ноль отключает резкость.",
@@ -351,7 +351,7 @@ def texts(edition="toe"):
             elif identifier == "port_world_filter":
                 label = ("Билинейный", "Бикубический", "FSR 1 (EASU + RCAS)", "SGSR 1")[index]
             elif identifier == "port_ui_filter":
-                label = ("Чёткие пиксели", "Билинейный", "Бикубический", "FSR 1 (EASU)")[index]
+                label = ("Чёткие пиксели", "Билинейный", "Бикубический", "FSR 1 (EASU)", "SGSR 1")[index]
             elif identifier == "port_cutout_margin":
                 # "Только экраны описаний" wraps in the native 201-wide combobox and shows "Только экраны".
                 label = ("Нет", "Экраны описаний", "Всегда")[index]
@@ -923,6 +923,49 @@ def legacy_widescreen(game_dir, reference_dir, edition, members):
                 for child in children(name):
                     migrate(child, span, seen)
 
+        def own_picture(name):
+            """The full-size picture of a screen as a centred window under the screen's other windows.
+
+            1.6/2.1 draw the LAN "Create game" parchment as the background of the screen itself: a root
+            that spans a wide display left it at the left edge while its centred content moved away. ToE
+            gave the picture a window of its own; this is that window, made from the edition's own files."""
+            node = load(name)
+            shared = linked(name, node.find("Shared").get("href")) if node.find("Shared") is not None else ""
+            if shared.lower() not in originals or shared.lower() not in reference:
+                return
+            picture, guide = load(shared).find("Background"), load(shared, True)
+            if picture is None or not picture.get("href") or guide.find("Background").get("href"):
+                return
+            for item in guide.findall("Children/Item"):
+                window = linked(shared, item.get("href"))
+                if window.lower() in originals or window.lower() not in reference:
+                    continue
+                drawn = linked(window, load(window, True).find("Shared").get("href"))
+                source = load(drawn, True).find("Background")
+                if source is None or not source.get("href") or \
+                        linked(drawn, source.get("href")).lower() != linked(shared, picture.get("href")).lower():
+                    continue
+                base = "UI/SaveLoad/Background.(WindowSimple%s).xdb"
+                frame, content = (ET.fromstring(originals[(base % part).lower()][1].read(originals[(base % part).lower()][0]))
+                                  for part in ("", "Shared"))
+                for part in (frame, content):
+                    part.attrib.pop("ObjectRecordID", None)
+                frame.find("Shared").set("href", "/" + drawn + "#xpointer(/WindowSimpleShared)")
+                for label in ("HorAllign", "VerAllign"):
+                    frame.find("Placement/" + label + "/First").text = "ERA_CENTER"
+                    frame.find("Placement/" + label + "/Second").text = "true"
+                for axis, extent in (("x", "1024"), ("y", "768")):
+                    frame.find("Placement/Size/First/" + axis).text = extent
+                frame.find("Placement/Size/Second").text = "true"
+                content.find("Background").set("href", "/" + linked(shared, picture.get("href")) + "#" + picture.get("href").split("#", 1)[1])
+                for target, part in ((window, frame), (drawn, content)):
+                    changed[target] = ET.tostring(part, encoding="utf-8", xml_declaration=True)
+                ET.SubElement(load(shared).find("Children"), "Item", href="/" + window + "#xpointer(/WindowSimple)")
+                picture.attrib.clear()
+                put(shared)
+                return
+            raise ValueError(edition + ": the background of a full-span screen has no window in ToE: " + name)
+
         for key, (name, _) in originals.items():
             if not key.endswith(".(windowscreen).xdb") or key not in reference:
                 continue
@@ -936,6 +979,8 @@ def legacy_widescreen(game_dir, reference_dir, edition, members):
                     raise ValueError(edition + ": unrecognized ToE widescreen screen policy: " + name)
                 continue
             migrate(name, (1024, 768), set(), [aligns[policy] for policy in policies])
+            if policies == ["ALIGN_SCREEN", "ALIGN_SCREEN"]:
+                own_picture(name)
         # Its ToE resource also retains the old left anchor; native town-name text uses this window.
         migrate("UI/TownScreen/BuildingDesc.(WindowStaticText).xdb", (1024, 768), set(), [1, 0])
         # UIGameRoot creates this five-button hero dial separately from the screen's children.

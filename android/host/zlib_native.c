@@ -169,6 +169,7 @@ static void back_cache_log(void)
     clock_gettime(CLOCK_MONOTONIC, &now);
     if (now.tv_sec < back_cache_report) return;
     back_cache_report = now.tv_sec + 10;
+    if (void_verbose || back_cache_stats.mismatches || back_cache_stats.replay_failures)
     void_log("[zlib-cache] calls %llu hits %llu stores %llu evictions %llu bytes %zu saved %llu MB mismatches %llu replay failures %llu",
              (unsigned long long)back_cache_stats.calls, (unsigned long long)back_cache_stats.hits,
              (unsigned long long)back_cache_stats.stores, (unsigned long long)back_cache_stats.evictions,
@@ -388,6 +389,7 @@ back_no_replay:;
      * we reacquire; callbacks temporarily reacquire before any guest work.
      * Input can arrive entirely via callbacks, so its initial size is no
      * useful threshold. Keep the existing native registration/fallback policy. */
+    void_loader_unpack();
     void_blocking_begin();
     int result = inflateBack(&s->native, back_input, &c, back_output, &c);
     void_blocking_end();

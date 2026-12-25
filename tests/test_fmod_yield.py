@@ -80,6 +80,10 @@ static void lock_owner_begin(void) {InterlockedIncrement(&owner_begins);}
 static void lock_owner_end(void) {InterlockedIncrement(&owner_ends);}
 /* ACTUAL_MACHINE */
 /* ACTUAL_BLOCKING_AND_YIELD */
+enum { LOADER_NONE, LOADER_IDLE, LOADER_BUSY };
+/* the resource loader: tests/test_loader_turn.py */
+static int loader_turn(void) { return 0; }
+static void loader_state(void_thread *t, int state) { (void)t; (void)state; }
 /* ACTUAL_SLEEP */
 static void (*recomp_yield_hook)(void);
 static void_thread audio,render[2];
@@ -229,12 +233,15 @@ class FMODYieldTest(unittest.TestCase):
                 builder.configure_edition(edition)
                 with self.subTest(edition=edition):
                     edges=32768 if edition=="hof" else 16384
-                    self.assertEqual(builder.module_compile_flags("fmod-x86"),[f"-DRECOMP_YIELD_EVERY={edges}u"])
+                    def yield_flags(module):
+                        return [flag for flag in builder.module_compile_flags(module)
+                                if flag.startswith("-DRECOMP_YIELD_EVERY=")]
+                    self.assertEqual(yield_flags("fmod-x86"),[f"-DRECOMP_YIELD_EVERY={edges}u"])
                     for module in builder.MODULES:
-                        if module!="fmod": self.assertEqual(builder.module_compile_flags(module+"-x86"),[])
+                        if module!="fmod": self.assertEqual(yield_flags(module+"-x86"),[])
                     sources=builder.generated_sources()
-                    self.assertEqual(sum(bool(builder.module_compile_flags(p.parent.name)) for p in sources),21)
-                    self.assertFalse(builder.module_compile_flags(sources[-1].parent.name)) # Combined dispatch unchanged.
+                    self.assertEqual(sum(bool(yield_flags(p.parent.name)) for p in sources),21)
+                    self.assertFalse(yield_flags(sources[-1].parent.name)) # Combined dispatch unchanged.
         finally:
             builder.configure_edition(previous)
 

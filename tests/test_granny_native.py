@@ -15,7 +15,7 @@ and the guest stack at the top.
 
 Every case runs the oracle once and then gn_accumulate with prefetch 0, 1 and 2 (modes 4, 2 and 5: no,
 the default and the farther look-ahead) on the same restored input, with the same __rdtsc values, and
-compares the eight registers, the lazy flags, the back-edge counter, void_fpu_cmp, g_fp_top/g_fp_sp, the
+compares the eight registers, the lazy flags, the back-edge counter, void_fpu_cmp, x87 live values/shadows/depth, the
 control word and its masks, the event log (each machine hand-over through recomp_yield_hook, each logger
 call and foreign sampler, with a digest of the live guest state at that moment) and all guest memory
 except the stack below the final ESP. The hand-over hook scribbles below the published ESP and changes
@@ -161,7 +161,10 @@ for name in sorted({where[a] for a in closure}):
     units[name] = "".join(out)
 referenced = sorted({s for t in units.values() for s in re.findall(r"\bsub_([0-9A-F]{8})\b", t)})
 indirect = sorted(a for a in closure if re.search(r"RECOMP_I(?:CALL|TAIL)", body(a)))
-print(json.dumps({"units": units, "closure": sorted(closure), "referenced": referenced, "indirect": indirect}))
+defines = [flag for flag in builder.COMMON + builder.module_compile_flags("granny2-x86")
+           if flag.startswith("-DRECOMP_X87_")]
+print(json.dumps({"units": units, "closure": sorted(closure), "referenced": referenced, "indirect": indirect,
+                  "defines": defines}))
 '''
 
 TRANSFORM_INPUTS = [
@@ -189,7 +192,7 @@ def production_units(edition="toe"):
     """The pruned production units of the oracle (the edition's build), cached by their inputs."""
     cache = here(edition) / "production.json"
     spec = {"roots": ROOTS, "stubs": STUBS, "output": str(here(edition) / "prepared"), "edition": edition}
-    key = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+    key = digest_text(json.dumps(spec, sort_keys=True), EXTRACT)
     generated = generated_digest(edition)
     if cache.is_file():
         stored = json.loads(cache.read_text(encoding="utf-8"))
@@ -374,6 +377,19 @@ static unsigned nevents[2], overflow[2];
 static int side;                        /* 0 the oracle, 1 the kernel */
 static uint32_t watch_lo[24], watch_hi[24];
 static unsigned nwatch;
+static uint32_t comparable_pose_float(uint32_t address, uint32_t bits)
+{
+#ifdef RECOMP_X87_LEAN
+    /* Only the sixteen float TRS fields have LLVM's free NaN payload choice.
+     * Pose flags, counts, IDs, pointers and every other guest byte stay exact. */
+    if (address >= C.entries + 80u * (uint32_t)C.lo && address < C.entries + 80u * (uint32_t)C.hi) {
+        uint32_t field = (address - C.entries) % 80u;
+        if (field >= 0x0Cu && field < 0x4Cu &&
+            (bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu)) return 0x7FC00000u;
+    }
+#endif
+    return bits;
+}
 static void watch(uint32_t lo, uint32_t hi)
 {
     lo &= ~3u; hi = (hi + 3u) & ~3u;
@@ -387,7 +403,7 @@ static uint64_t digest(void)
     uint64_t h = 0x9E3779B97F4A7C15ull;
     for (unsigned w = 0; w < nwatch; ++w)
         for (uint32_t a = watch_lo[w]; a < watch_hi[w]; a += 4u) {
-            h ^= MEM32(a);
+            h ^= comparable_pose_float(a, MEM32(a));
             h *= 0x100000001B3ull;
             h ^= h >> 29;
         }
@@ -484,8 +500,12 @@ recomp_func_t void_resolve(uint32_t va)
 typedef struct {
     uint32_t r[8], f[4], edges, cur;
     int top, sp, cmp;
+    uint16_t status, tags;
+    unsigned bias;
     uint32_t cw;
     uint64_t round_mask, store_mask;
+    double live[8];
+    int64_t integer[8];
 } cpu_t;
 static const char *REG[8] = {"EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"};
 static void take(cpu_t *c)
@@ -495,6 +515,8 @@ static void take(cpu_t *c)
     c->r[7] = g_edi; c->f[0] = g_flag_k; c->f[1] = g_flag_a; c->f[2] = g_flag_b; c->f[3] = g_flag_cf;
     c->edges = g_backedges; c->cur = g_cur_func; c->top = g_fp_top; c->sp = g_fp_sp; c->cmp = void_fpu_cmp;
     c->cw = g_fpu_cw; c->round_mask = g_fp_round_mask; c->store_mask = g_fp_store_mask;
+    c->status = g_fpu_sw; c->tags = g_fpu_tw; c->bias = g_fpu_top_bias;
+    for (int i = 0; i < g_fp_top && i < 8; ++i) { c->live[i] = g_st[i]; c->integer[i] = g_st_i64[i]; }
 }
 static void put(const cpu_t *c)
 {
@@ -502,6 +524,7 @@ static void put(const cpu_t *c)
     g_edi = c->r[7]; g_flag_k = c->f[0]; g_flag_a = c->f[1]; g_flag_b = c->f[2]; g_flag_cf = c->f[3];
     g_backedges = c->edges; g_cur_func = c->cur; g_fp_top = c->top; g_fp_sp = c->sp; void_fpu_cmp = c->cmp;
     g_fpu_cw = (uint16_t)c->cw; g_fp_round_mask = c->round_mask; g_fp_store_mask = c->store_mask;
+    g_fpu_sw = c->status; g_fpu_tw = c->tags; g_fpu_top_bias = c->bias;
 }
 static cpu_t cpu_in;
 static double win_in[RECOMP_X87_SLOTS];
@@ -963,7 +986,20 @@ static int compare_valid(int prefetch, int ret, const cpu_t *a, const cpu_t *o, 
         if (a->f[i] != o->f[i]) { sprintf(line, "lazy flag %d: native %08X original %08X", i, a->f[i], o->f[i]); bad |= report(line); }
     if (a->edges != o->edges) { sprintf(line, "back edges: native %u original %u", a->edges, o->edges); bad |= report(line); }
     if (a->cmp != o->cmp) { sprintf(line, "void_fpu_cmp: native %d original %d", a->cmp, o->cmp); bad |= report(line); }
-    if (a->top != o->top || a->sp != o->sp) { sprintf(line, "x87 top/sp: native %d/%d original %d/%d", a->top, a->sp, o->top, o->sp); bad |= report(line); }
+    /* Compare logical live cells, not their backing-window position or inactive
+     * tail. Tags, C1 and sticky exception bookkeeping were dropped in product. */
+    if (a->top != o->top) { sprintf(line, "x87 depth: native %d original %d", a->top, o->top); bad |= report(line); }
+    for (int i = 0; i < 8; ++i) {
+        if (memcmp(&a->live[i], &o->live[i], sizeof(double)) || a->integer[i] != o->integer[i]) {
+            sprintf(line, "x87 ST%d: native %a/%016llX original %a/%016llX", i, a->live[i],
+                    (unsigned long long)a->integer[i], o->live[i], (unsigned long long)o->integer[i]);
+            bad |= report(line);
+        }
+    }
+    if (((a->status ^ o->status) & (uint16_t)~0x82FFu) || a->bias != o->bias) {
+        sprintf(line, "x87 retained status/bias: native %04X/%u original %04X/%u", a->status, a->bias, o->status, o->bias);
+        bad |= report(line);
+    }
     if (a->cw != o->cw || a->round_mask != o->round_mask || a->store_mask != o->store_mask) {
         sprintf(line, "control word/masks: native %04X %016llX %016llX original %04X %016llX %016llX", a->cw,
                 (unsigned long long)a->round_mask, (unsigned long long)a->store_mask, o->cw,
@@ -990,6 +1026,7 @@ static int compare_valid(int prefetch, int ret, const cpu_t *a, const cpu_t *o, 
         memcpy(&x, now + o4, 4);
         memcpy(&y, oracle_mem + o4, 4);
         if (x == y) continue;
+        if (comparable_pose_float(va, x) == comparable_pose_float(va, y)) continue;
         ++differing;
         if (shown < 8) {
             ++shown;
@@ -1023,8 +1060,24 @@ static int compare_declined(int prefetch, int ret)
     return bad;
 }
 
+static void snapshot_contract(void)
+{
+    const uint16_t status = g_fpu_sw, tags = g_fpu_tw;
+    const unsigned bias = g_fpu_top_bias;
+    cpu_t saved;
+    g_fpu_sw = 0x1234; g_fpu_tw = 0xA55A; g_fpu_top_bias = 7;
+    take(&saved);
+    g_fpu_sw = g_fpu_tw = 0; g_fpu_top_bias = 0;
+    put(&saved);
+    if (g_fpu_sw != 0x1234 || g_fpu_tw != 0xA55A || g_fpu_top_bias != 7) {
+        fprintf(stderr, "snapshot did not restore x87 status/tags/bias\n");
+        exit(6);
+    }
+    g_fpu_sw = status; g_fpu_tw = tags; g_fpu_top_bias = bias;
+}
 int main(int argc, char **argv)
 {
+    snapshot_contract();
     unsigned cases = 4000, only = ~0u, stop = 0, depths = 0, alias = 0, modes = 7;  /* modes: prefetch 0, 1, 2 */
     for (int i = 1; i < argc; ++i) {
         if (!strncmp(argv[i], "cases=", 6)) cases = (unsigned)strtoul(argv[i] + 6, NULL, 10);
@@ -1177,6 +1230,8 @@ def common_objects(extracted, yield_every, env, edition="toe"):
     funcs += "".join("void sub_%s(void);\n" % a for a in sorted(referenced | closure))
     headers = {
         "recomp_types.h": runtime_header(),
+        # Stage the current sibling explicitly; the shared helper preserves old copies.
+        "instruction_math.h": (ROOT / "android/runtime/instruction_math.h").read_text(encoding="utf-8"),
         "granny2_funcs.h": funcs,
         "host.h": HOST_SHIM,
         "native_mode.h": (ROOT / "android/host/native_mode.h").read_text(encoding="utf-8"),
@@ -1189,7 +1244,8 @@ def common_objects(extracted, yield_every, env, edition="toe"):
     mapped = image.get_memory_mapped_image()[:0x86000]
     write_if_changed(common / "image.bin", mapped + bytes(0x86000 - len(mapped)))
     header_digest = digest_text(*headers.values())
-    flags = CLANG_FLAGS + ["/DRECOMP_YIELD_EVERY=%du" % yield_every, "/I" + str(common)]
+    flags = CLANG_FLAGS + [flag.replace("-D", "/D", 1) for flag in extracted["defines"]]
+    flags += ["/DRECOMP_YIELD_EVERY=%du" % yield_every, "/I" + str(common)]
     jobs, objects = [], []
     for unit, text in sorted(extracted["units"].items()):
         source = common / ("oracle_" + unit)
@@ -1219,6 +1275,7 @@ def build_probe(label, kernel_source=None, yield_every=64, edition="toe"):
     kernel_obj = out / "kernel.obj"
     jobs.append((out / "kernel.c", kernel_obj, kernel_flags, out,
                  digest_text(text, KERNEL, (common / "recomp_types.h").read_text(), (common / "granny_samplers.inc").read_text(),
+                             (common / "instruction_math.h").read_text(),
                              (common / "host.h").read_text(), (common / "native_mode.h").read_text(), *kernel_flags)))
     compile_all(jobs, env)
     exe = out / "probe.exe"
@@ -1255,6 +1312,10 @@ def kernel_mutant(old, new):
 
 
 class GrannyNativeTest(unittest.TestCase):
+    def test_snapshot_restores_fpu_status_tags_bias(self):
+        result = run_probe(build_probe("exact"), "cases=0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_samplers_include_is_current(self):
         done = subprocess.run([sys.executable, "-X", "utf8", "-B", "tools/granny_native_gen.py", "--check"], cwd=ROOT,
                               capture_output=True, text=True, timeout=900)

@@ -675,7 +675,8 @@ COM_METHOD(dev, BeginScene, 1)
     /* H5's normal frame has presented and released its old batches at this call. */
     if (g_cur_func == 0x00A3FB70u && !d->in_scene && !d->recording)
         void_touch_render_frame_pump();
-    if (g_d3d_device != d) return D3DERR_INVALIDCALL;
+    /* A developer gfx_recreate at the seam owns a new, already begun device. */
+    if (g_d3d_device != d) return g_d3d_device && g_d3d_device->in_scene ? D3D_OK : D3DERR_INVALIDCALL;
     d->in_scene = 1;
     return D3D_OK;
 }

@@ -194,7 +194,13 @@ class PerfDiagTest(unittest.TestCase):
             for path in ("android/host/threads.c", "android/host/d3d9_gl.c", "android/host/d3d9_dxvk.c", "android/host/perf.c",
                          "android/host/port_settings.c", "android/host/d3d9_thread.c", "android/host/android_main.c"):
                 text = resolved(path, legacy=legacy)
-                self.assertEqual(text, resolved(path), path)
+                reference = resolved(path)
+                if path == "android/host/port_settings.c":
+                    # The developer getter/recreate addresses differ; the display-rate
+                    # follower and all ordinary settings code must remain identical.
+                    text = text.replace(function(text, "static uint32_t port_live_entry("), "")
+                    reference = reference.replace(function(reference, "static uint32_t port_live_entry("), "")
+                self.assertEqual(text, reference, path)
         for name in ("void_frame_monitor", "void_port_effective_fps", "lock_wait_done", "VOID_RT_EARLY",
                      "h5-game", "void_diag_exit", "pin_checked", "slot_register"):
             self.assertTrue(any(name in resolved(path, legacy=True) for path in (

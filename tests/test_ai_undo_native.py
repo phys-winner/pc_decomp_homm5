@@ -123,12 +123,16 @@ void sub_0050C3E0(void) {
     g_esp = entry_esp + 16;                          /* ret 0Ch */
 }
 
+static int commits_told;                             /* the loading picture (undo_snapshot_loading.c) */
+void void_loading_hold_commit(void) { ++commits_told; }
+
 /* 0050C4A0: snapshot every object (flag 0) when a full snapshot is pending. */
 void sub_0050C4A0(void) {
     const uint32_t entry_esp = g_esp, world = g_ecx;
     g_esp -= 4;
     if (full_pending) {
         full_pending = 0;
+        MEM8(world + 0x80) = 0;
         push(0); push(OBJECT); push(entry_of(NAMES_INDEX)); push(RECOMP_RETADDR); g_ecx = world;
         void_ai_snapshot_dispatch();
     }
@@ -215,6 +219,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(s, "noestimate")) ;
     else { fprintf(stderr, "scenario?\n"); return 2; }
     setup();
+    MEM8(WORLD + 0x80) = (uint8_t)full_pending;
     if (prime) { normal_snapshot(); assert(saves == 1 && crcs == 1); saves = crcs = 0; }
     const uint32_t entry = entry_of(NAMES_INDEX);
     MEM32(entry + 28) = 0xAAAA0001u; MEM8(entry + 32) = 1; MEM32(entry + 36) = 0xBBBB0001u;
@@ -234,6 +239,7 @@ int main(int argc, char **argv) {
     } else {
         assert(saves == 1 && crcs == 1 && elided == 0);
     }
+    assert(commits_told == full);
     assert(loads == (strcmp(s, "notpopped") ? 1 : 1));
     if (!broken_pop && strcmp(s, "notpopped")) {   /* the pop put the record back */
         assert(MEM32(entry + 28) == MEM32(RECORD + 28) && MEM8(entry + 32) == MEM8(RECORD + 32) &&

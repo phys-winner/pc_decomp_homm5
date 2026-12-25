@@ -27,6 +27,7 @@
 
 #include "../host/d3d9_internal.h"
 #include "../host/perf_diag.h"
+#include "../host/session_log.h"
 #include "../host/touch.h"
 #include "h5r_shaderlib.h"
 #include <stddef.h>
@@ -86,6 +87,7 @@ typedef struct h5r_image {
     uint32_t samples;
     int autogen;                      /* levels 1.. are made from level 0 */
     int is_backbuffer;
+    int discard;                      /* a depth surface created with Discard = TRUE: its contents are invalid once another one is bound */
     uint64_t bytes;
     void *backend;
 } h5r_image;
@@ -162,14 +164,20 @@ struct h5r_texture {                  /* IDirect3DTexture9 / CubeTexture9 / Volu
     int mips_dirty;
     int native_logged;
     int shadow_logged;                /* first PCF receiver after atlas creation */
-    struct h5r_pending_upload *uploads; /* owned dirty rows, inline Mali GLES only */
-    h5r_texture *upload_next;          /* linked only while uploads is nonempty */
+    uint64_t content;                 /* a new number at each write of its texels (h5r_ui_cache.c); 0: never written */
     /* port_battle_blur (h5r_blur.c): the backing of a transition target (back-buffer size, mips) and its
        depth; xt_dirty: drawn since its mips were made */
     h5r_image xt_img, xt_depth;
     int xt_dirty;
 };
 
+/* Bytes per page bit of the buffers made from now on. The engine's allocations are larger than what is drawn of
+   them (610 vertices for a few quads of the interface), and the rest of a page is memory nobody touched since
+   the last lap of the ring: a page of 4 KiB read it from RAM for nothing. The GLES backend sets 256 where a copy
+   is a plain memcpy (persistent mapping) and the marker gles-pool-page-fine asks for it; elsewhere every run of pages
+   costs a map or a copy command, and 4096 stays. */
+enum { H5R_PAGE_COARSE = 4096, H5R_PAGE_FINE = 256, H5R_PAGED_LEAST = 16384 };
+extern uint32_t h5r_buffer_page;
 typedef struct h5r_buffer {           /* IDirect3DVertexBuffer9 / IndexBuffer9 */
     void_com_object com;
     h5r_device *dev;
@@ -180,13 +188,17 @@ typedef struct h5r_buffer {           /* IDirect3DVertexBuffer9 / IndexBuffer9 *
     /* Writes not on the GPU yet: whole NOOVERWRITE locks of a pooled buffer
      * keep page granularity, the draws upload the pages they read. */
     uint32_t dirty_lo, dirty_hi;
-    uint8_t *dirty_pages;
+    uint64_t *dirty_pages;           /* page bits, then nonempty-word summary bits */
     uint32_t page_count, dirty_page_count;
+    uint32_t page_size;              /* bytes a page bit stands for: h5r_buffer_page at the creation */
     int discard_pending, overwrite_pending;
     /* The engine's user-geometry pool (h5r_pool.c): its logical allocations mark what they write, the
        whole lock nothing; draws read the GPU copy. mirror: the uploads' bytes (debug.homm5.h5r_pool=2). */
     int span_tracked;
     uint8_t *mirror;
+    /* h5r_gather.h: a number no other buffer had, and for the pool the number of the last write of every
+       4 KiB (H5R_STAMP_PAGE): a kept copy of gathered vertices is current while no page of them has a newer one. */
+    uint32_t serial, stamp, *page_stamps;
     void *backend;
 } h5r_buffer;
 
@@ -257,6 +269,9 @@ typedef struct h5r_draw {
     uint32_t count;                   /* vertices or indices */
     int32_t base_vertex;
     uint32_t min_index, num_vertices;
+    int range_valid;                  /* actual index bounds checked against vertex capacity */
+    unsigned geometry_class;          /* sampled eligible draw: 1 dense, 2 sparse */
+    uint64_t geometry_prepare_ns;      /* sampled game-thread scan/remap cost */
     uint32_t pool_index_span;         /* original hi - lo + 1 when the tracked pool's indices were measured */
     const h5r_lib_shader *vs, *ps;    /* NULL: fixed function for that stage */
     h5r_ff_key ff;                    /* valid for the fixed-function stages */
@@ -270,6 +285,10 @@ typedef struct h5r_draw {
     const uint32_t *up_vertex_order;  /* sparse Vulkan upload: source vertex for each dense vertex */
     uint32_t up_stride, up_vertex_bytes, up_index_bytes;
     int up_index32;
+    struct h5r_gather *gathered;      /* the kept list behind up_vertex_order and up_indices (h5r_gather.h) */
+    struct h5r_shape *shape;          /* or the one that is the same at another place: its indices only */
+    int up_index_placed;              /* GLES: the indices are in the stream ring already, at up_index_at */
+    uint32_t up_index_at;
     /* The interface's texture filter (h5r_spec.h H5R_UI_*), and the battle transition's layers: `parts`
        draws of count / parts vertices each (one quad), part i with the step to its neighbour
        (part_blur[i]: duv = xy * uv + zw) and the uv rectangle it fades out at (part_rect[i]). */
@@ -343,6 +362,12 @@ typedef struct h5r_backend {
 extern const h5r_backend h5r_gles_backend;
 extern const h5r_backend h5r_vulkan_backend;
 int h5r_vk_prefers_pool_indices(void);
+/* The programs (GLES) or pipelines (Vulkan) a later start will find: their folder, a mark of the driver they belong to, and
+ * how much there is now (files, bytes). NULL: nothing is kept, or not all of what this session has built.
+ * h5r_host.c asks the active backend; for android/host/map_warmup_native.c. */
+const char *h5r_programs_kept(uint64_t *driver, uint64_t *amount);
+const char *h5r_gl_programs_kept(uint64_t *driver, uint64_t *amount);
+const char *h5r_vk_programs_kept(uint64_t *driver, uint64_t *amount);
 
 /* ------------------------------------------------------------ device */
 struct h5r_device {
@@ -354,6 +379,8 @@ struct h5r_device {
     h5r_surface *rt[4];
     h5r_surface *ds;
     d3d_state st;
+    uint64_t constant_generation[2];  /* native constant setters/state blocks; VS, PS */
+    int constants_tracked;           /* GLES installed the native setter dispatch hooks */
     h5r_stateblock *recording;
     int in_scene;
     uint32_t frame;
@@ -384,6 +411,8 @@ struct h5r_device {
     /* frame statistics */
     uint32_t frame_draws, frame_prims, frame_streamed;
     uint32_t frame_passes, frame_loads;    /* backend render passes begun, attachments they loaded */
+    uint32_t frame_depth_drops;            /* passes whose depth was not written to memory (Vulkan) */
+    uint32_t backend_draws;                /* draws the backend recorded: not those it drops (no program, no space) */
     uint64_t query_wait_ns;                /* the game's thread asleep in GetData polls */
     uint64_t query_event_polls, query_occlusion_polls;
     uint64_t query_poll_flushes, query_event_flushes;
@@ -395,6 +424,8 @@ struct h5r_device {
     uint32_t pool_spans, pool_discards, pool_mismatch;
     /* Indexed pool draws measured during this frame-report window. */
     uint32_t pool_range_draws, pool_compact_draws;
+    uint32_t gather_kept_draws, gather_placed_draws;   /* of the gathered draws: a kept list, vertices on the GPU too */
+    uint32_t gather_twice_draws;                       /* and those that read the vertices of an earlier pass */
     uint64_t pool_input_vertices, pool_output_vertices;
 };
 
@@ -413,11 +444,6 @@ int h5r_surface_target(h5r_surface *s, h5r_target *out);
 void h5r_surface_upload_rect(h5r_surface *s, uint32_t mem, const uint32_t *rect);
 int h5r_surface_write_rgba(h5r_surface *s, const uint32_t *rect, const float *rgba);
 void h5r_texture_generate_mips(h5r_texture *t);
-extern int h5r_upload_coalescing;
-void h5r_texture_flush_uploads(h5r_texture *t);
-void h5r_image_flush_uploads(h5r_image *img);
-void h5r_flush_uploads(void);
-void h5r_discard_uploads(void);
 void h5r_update_surface(h5r_surface *src, uint32_t src_rect, h5r_surface *dst, uint32_t dst_point);
 void h5r_update_texture(h5r_texture *src, h5r_texture *dst);
 int h5r_read_surface(h5r_surface *src, uint32_t dst_mem, uint32_t dst_pitch, uint32_t dst_format);
@@ -452,7 +478,7 @@ extern uint32_t h5r_msaa_counts;
 uint32_t h5r_msaa_count(uint32_t type, uint32_t quality);
 
 /* The game's UI quads are drawing (android/host/d3d9_gl.c, its sub_00A46BC0 wrapper), and the player's
-   UI filter for them (port_ui_filter: 0 nearest, 1 bilinear, 2 bicubic, 3 FSR1; -1 for a font's glyph
+   UI filter for them (port_ui_filter: 0 nearest, 1 bilinear, 2 bicubic, 3 FSR1, 4 SGSR1; -1 for a font's glyph
    atlas with bicubic or FSR1, whose coverage keeps the original sampler). */
 int d3d_gl_ui_quads_drawing(void);
 int d3d_gl_ui_filter_for_draw(void);
@@ -492,6 +518,14 @@ int h5r_xt_capture(h5r_device *d, const h5r_surface *src_surface, const h5r_targ
     const h5r_target *dst, const uint32_t dr[4], uint32_t filter);
 void h5r_xt_release_texture(h5r_device *d, h5r_texture *t);
 void h5r_xt_release(h5r_device *d);
+
+/* h5r_ui_cache.c: the filtered texels of the interface's quads that did not change (marker ui-filter-original) */
+void h5r_ui_cache_written(h5r_texture *t);                        /* its texels change */
+void h5r_ui_cache_forget(const h5r_texture *t);                   /* it goes away */
+int h5r_ui_cache_draw(h5r_device *d, const h5r_draw *draw);       /* 1: drawn; 0: the caller draws it */
+extern uint32_t h5r_ui_grid;                                 /* the vertex grid of the device, steps of a pixel */
+void h5r_ui_cache_frame(h5r_device *d);                           /* before the present */
+void h5r_ui_cache_release(h5r_device *d);
 
 /* debug.homm5.h5r_keep=1: the backends keep empty memory blocks and idle buffer copies (the A/B of the
    memory return); debug.homm5.h5r_depthpass=1: the interface's depth by the depth pass even where blits work. */
@@ -577,12 +611,35 @@ void h5r_route_drawn(void);
 void h5r_gamma_table(h5r_device *d);
 
 /* h5r_present.c: pacing and statistics shared by the backends */
-void h5r_frame_presented(h5r_device *d, const char *backend, double swap_ms, double pace_ms);
+/* Nanoseconds since the start in the backend's present and in the limiter's sleep. */
+void h5r_frame_presented(h5r_device *d, const char *backend, uint64_t present_ns, uint64_t pace_ns);
 /* GLES submit worker counters (cumulative). 0 when the worker is off, and on the legacy editions. */
 int h5r_gles_submit_counters(uint64_t *replies, uint64_t *reply_ns, uint64_t *present_ns, uint64_t *busy_ns);
 int h5r_gles_vsync_paced(const h5r_device *d, float fps, uint64_t now);
+void h5r_gles_device_created(h5r_device *d);
+/* Prepare while the guest machine is owned; wait consumes its retained status.
+ * The caller pins the query/device across blocking_begin/end. */
+typedef struct h5r_query_wait { void *event; uint64_t generation; } h5r_query_wait;
+int h5r_gles_query_wait_prepare(h5r_query *q, h5r_query_wait *wait);
+void h5r_gles_query_wait(h5r_query_wait *wait);
 void h5r_pace_reset(void);
 void h5r_pace_frame(void);
+/* h5r_slots.c: a limit below the refresh rate gives every frame a refresh of its own. slot 0: none;
+ * wanted 0: the limit has no slots, the backend asks and tells the compositor nothing. */
+typedef struct h5r_frame_slot { int64_t slot, start, interval; int wanted; } h5r_frame_slot;
+int h5r_slots_frame(void);
+void h5r_slots_timer_started(void);
+h5r_frame_slot h5r_slots_current(void);
+void h5r_slots_reset(void);
+int h5r_slots_queue(void);             /* 1: images may wait for their slot, so none may replace another */
+void h5r_slots_grid(int64_t anchor, int64_t interval, int64_t latency);
+void h5r_slots_done(int64_t start, int64_t slot, int64_t ready, int64_t shown);
+void h5r_slots_live(int on);
+#ifdef H5R_SLOTS_TRACE
+typedef struct h5r_slot_trace { int64_t start, slot, queued, ready, shown, grid; } h5r_slot_trace;
+void h5r_slots_trace(const h5r_slot_trace *t);
+void h5r_slots_trace_write(void);
+#endif
 void h5r_fit(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, int32_t *x, int32_t *y, int32_t *w, int32_t *h);
 
 #ifdef __cplusplus

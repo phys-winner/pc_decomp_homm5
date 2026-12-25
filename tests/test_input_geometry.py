@@ -44,6 +44,7 @@ static void void_log(const char *format, ...) { (void)format; }
 static int native_w = 2944, native_h = 1750;
 static int window_lock;
 static void *window = &native_w;
+static uint32_t measured_serial = 1, window_serial; static int display_width, display_height;   /* not measured: the window is asked */
 static int ANativeWindow_getWidth(void *p) { (void)p; return native_w; }
 static int ANativeWindow_getHeight(void *p) { (void)p; return native_h; }
 #include "touch_mapping.h"

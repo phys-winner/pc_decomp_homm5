@@ -33,4 +33,21 @@ static int h5r_gl_black_present(h5r_gl_black_guard *g, unsigned draws, int black
     if (++g->frames >= 600 || fire) g->done = 1;
     return fire;
 }
+
+/* The same window and the same count for samples that arrive some frames after their picture, so that nothing waits
+ * for the GPU: `late` is -1 (none), 0 or 1 (a picture that was black). Returns 1 when the guard fires. */
+static int h5r_gl_black_late(h5r_gl_black_guard *g, unsigned draws, int late)
+{
+    if (g->done) return 0;
+    int fire = 0;
+    if (late >= 0) {
+        g->black_samples = late ? g->black_samples + 1 : 0;
+        fire = g->black_samples >= 8;
+    }
+    if (!g->started && !draws) return 0;
+    if (!draws && h5r_gl_black_due(g, draws)) g->black_samples = 0;
+    g->started = 1;
+    if (++g->frames >= 600 || fire) g->done = 1;
+    return fire;
+}
 #endif

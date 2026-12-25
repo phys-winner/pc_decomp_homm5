@@ -35,6 +35,7 @@ static _Atomic uint64_t h5q_head __attribute__((aligned(128)));
 static _Atomic uint64_t h5q_tail __attribute__((aligned(128)));
 static uint64_t h5q_written __attribute__((aligned(128)));
 static unsigned h5q_unpublished;
+static unsigned h5q_held;      /* producer only: commands published while the worker slept, without a wake */
 static _Atomic int h5q_sleeping __attribute__((aligned(128)));
 static _Atomic int h5q_waiting __attribute__((aligned(128)));
 static _Atomic int h5q_quit;
@@ -44,6 +45,24 @@ static cpu_set_t h5q_creator_mask; /* stable until h5q_stop joins the worker */
 static pthread_mutex_t h5q_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t h5q_to_worker = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t h5q_to_game = PTHREAD_COND_INITIALIZER;
+static pthread_once_t h5q_condition_once = PTHREAD_ONCE_INIT;
+static clockid_t h5q_idle_clock = CLOCK_REALTIME;
+static clockid_t h5q_game_clock = CLOCK_REALTIME;
+static int h5q_condition_ok = 1;
+static void h5q_init_condition(void)
+{
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr)) return;
+    if (!pthread_condattr_setclock(&attr, CLOCK_MONOTONIC)) {
+        pthread_cond_destroy(&h5q_to_worker);
+        if (!pthread_cond_init(&h5q_to_worker, &attr)) h5q_idle_clock = CLOCK_MONOTONIC;
+        else if (pthread_cond_init(&h5q_to_worker, NULL)) h5q_condition_ok = 0;
+        pthread_cond_destroy(&h5q_to_game);
+        if (!pthread_cond_init(&h5q_to_game, &attr)) h5q_game_clock = CLOCK_MONOTONIC;
+        else if (pthread_cond_init(&h5q_to_game, NULL)) h5q_condition_ok = 0;
+    }
+    pthread_condattr_destroy(&attr);
+}
 
 static void h5q_wake(_Atomic int *flag, pthread_cond_t *condition)
 {
@@ -55,7 +74,26 @@ static void h5q_wake(_Atomic int *flag, pthread_cond_t *condition)
 static void h5q_publish(void)
 {
     atomic_store_explicit(&h5q_head, h5q_written, memory_order_release);
+    h5q_unpublished = h5q_held = 0;
+    h5q_wake(&h5q_sleeping, &h5q_to_worker);
+}
+/* The queue's own publication, every 48 commands. A sleeping worker is woken for a batch of them: in a battle it
+ * emptied the queue faster than the game fills it and was woken 40 times a frame, a system call and a thread switch
+ * each. Whatever waits for the worker or has to reach the driver at once uses h5q_publish, which always wakes it.
+ * The marker submit-wake-original keeps the wake every 48 commands and the short waits for an event. */
+enum { H5Q_PUBLISH = 48, H5Q_BATCH = 512, H5Q_BATCH_BYTES = 64u << 10 };
+static int h5q_batch = 1;     /* immutable while the worker runs */
+static uint64_t h5q_held_from;
+static void h5q_publish_commands(void)
+{
+    atomic_store_explicit(&h5q_head, h5q_written, memory_order_release);
     h5q_unpublished = 0;
+    if (h5q_batch && atomic_load_explicit(&h5q_sleeping, memory_order_acquire)) {
+        if (!h5q_held) h5q_held_from = h5q_written;
+        h5q_held += H5Q_PUBLISH;
+        if (h5q_held < H5Q_BATCH && h5q_written - h5q_held_from < H5Q_BATCH_BYTES) return;
+    }
+    h5q_held = 0;
     h5q_wake(&h5q_sleeping, &h5q_to_worker);
 }
 static cpu_set_t h5q_worker_cpus; /* requested target, immutable while the worker runs */
@@ -66,11 +104,17 @@ static uint64_t h5q_yield_cached_at;
 static int h5q_yield_cached;
 static uint64_t h5q_stat_replies, h5q_stat_reply_ns, h5q_stat_present_ns;
 static _Atomic uint64_t h5q_stat_busy_ns;
+/* The busy time is a figure of the log alone (h5r_present.c, a sum over many frames). Its clock was read after every
+ * GL command, 0.5-1.5 % of the process (2026-12-23); now after 32 commands and when the queue runs dry, which
+ * loses nothing: the sum runs on. Marker gles-submit-clock-original: every command. */
+static _Atomic int h5q_clock_each;
+#ifndef H5Q_BACKEND_ONLY
 static uint64_t h5q_swap_ticket;
 static int h5q_swap_open;
 static _Atomic int h5q_swap_error;
 static int h5q_retired_flag;
 static EGLint h5q_retired_error;
+#endif
 static void h5q_affinity_reset(void)
 {
     atomic_store_explicit(&h5q_worker_cpus_ready, 0, memory_order_release);
@@ -170,8 +214,20 @@ static void h5q_wait_for(uint64_t target, int present)
     uint64_t dt = h5q_now_ns() - t0;
     if (present) h5q_stat_present_ns += dt;
     else { h5q_stat_replies += 1; h5q_stat_reply_ns += dt; }
+#ifdef H5Q_WAIT_RETURN
+    H5Q_WAIT_RETURN();
+#endif
 }
 static void h5q_wait(uint64_t target) { h5q_wait_for(target, 0); }
+#ifdef H5Q_BACKEND_ONLY
+static int h5q_background_pending(void) { return 0; }
+static int h5q_event_idle_worker(uint64_t done) { (void)done; return 0; }
+static void h5q_background_poll(void) {}
+#else
+static int h5q_background_pending(void);
+static int h5q_event_idle_worker(uint64_t done);
+static void h5q_background_poll(void);
+#endif
 static void *h5q_worker(void *creator_mask)
 {
     if (h5r_split_on) h5q_worker_cpus = h5r_split_worker;
@@ -184,17 +240,29 @@ static void *h5q_worker(void *creator_mask)
     uint64_t done = 0;
     uint64_t busy = 0, slice = 0;
     int running = 0;
+    unsigned commands = 0;
     for (;;) {
         if (done == atomic_load_explicit(&h5q_head, memory_order_acquire)) {
+            h5q_background_poll();
             if (running) {
                 busy += h5q_now_ns() - slice;
                 atomic_store_explicit(&h5q_stat_busy_ns, busy, memory_order_relaxed);
                 running = 0;
             }
+            if (h5q_event_idle_worker(done)) { h5q_reassert_worker(); continue; }
             pthread_mutex_lock(&h5q_lock);
             atomic_store(&h5q_sleeping, 1);
-            while (done == atomic_load_explicit(&h5q_head, memory_order_acquire) && !atomic_load(&h5q_quit))
-                pthread_cond_wait(&h5q_to_worker, &h5q_lock);
+            while (done == atomic_load_explicit(&h5q_head, memory_order_acquire) && !atomic_load(&h5q_quit)) {
+                if (!h5q_background_pending()) pthread_cond_wait(&h5q_to_worker, &h5q_lock);
+                else {
+                    struct timespec deadline;
+                    clock_gettime(h5q_idle_clock, &deadline);
+                    deadline.tv_nsec += 250000; /* Bounded fence observation while otherwise idle. */
+                    if (deadline.tv_nsec >= 1000000000) { ++deadline.tv_sec; deadline.tv_nsec -= 1000000000; }
+                    int error = pthread_cond_timedwait(&h5q_to_worker, &h5q_lock, &deadline);
+                    if (error == ETIMEDOUT) break;
+                }
+            }
             atomic_store(&h5q_sleeping, 0);
             int quit = atomic_load(&h5q_quit);
             pthread_mutex_unlock(&h5q_lock);
@@ -204,11 +272,21 @@ static void *h5q_worker(void *creator_mask)
         }
         if (!running) { slice = h5q_now_ns(); running = 1; }
         h5q_record *r = (h5q_record *)(h5q_ring + done % H5Q_BYTES);
+#ifdef H5Q_EXECUTE
+        if (r->run) H5Q_EXECUTE(r->run, r + 1);
+#else
         if (r->run) r->run(r + 1);
+#endif
         done += r->size;
+#ifdef H5Q_BACKEND_ONLY
+        atomic_store_explicit(&h5q_stat_busy_ns, busy + (h5q_now_ns() - slice), memory_order_relaxed);
+#endif
         atomic_store_explicit(&h5q_tail, done, memory_order_release);
         h5q_wake(&h5q_waiting, &h5q_to_game);
-        atomic_store_explicit(&h5q_stat_busy_ns, busy + (h5q_now_ns() - slice), memory_order_relaxed);
+        int round = ++commands % 32 == 0;
+        if (round) h5q_background_poll();
+        if (round || atomic_load_explicit(&h5q_clock_each, memory_order_relaxed))
+            atomic_store_explicit(&h5q_stat_busy_ns, busy + (h5q_now_ns() - slice), memory_order_relaxed);
     }
     return NULL;
 }
@@ -236,15 +314,17 @@ static void h5q_end(void *payload, int reply)
     h5q_record *r = (h5q_record *)payload - 1;
     h5q_written += r->size;
     if (reply) h5q_wait(h5q_written);
-    else if (++h5q_unpublished >= 48) h5q_publish();
+    else if (++h5q_unpublished >= H5Q_PUBLISH) h5q_publish_commands();
 }
 static int h5q_start(void)
 {
     if (h5q_active) return 1;
+    pthread_once(&h5q_condition_once, h5q_init_condition);
+    if (!h5q_condition_ok) { LOGGL("submit condition initialization failed"); return 0; }
     h5q_affinity_reset();
     h5q_ring = (uint8_t *)malloc(H5Q_BYTES);
     if (!h5q_ring) return 0;
-    h5q_written = 0; h5q_unpublished = 0;
+    h5q_written = 0; h5q_unpublished = h5q_held = 0;
     atomic_store(&h5q_head, 0); atomic_store(&h5q_tail, 0); atomic_store(&h5q_quit, 0);
     if (sched_getaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask))
         CPU_ZERO(&h5q_creator_mask);
@@ -261,6 +341,7 @@ static int h5q_start(void)
     h5q_active = 1;
     return 1;
 }
+#ifndef H5Q_BACKEND_ONLY
 /* Block until swap N-1 has run, then apply its result the way a synchronous
  * eglSwapBuffers did: success counts a presented frame, EGL_CONTEXT_LOST ends
  * the start. A swap that is still queued stays the only one in flight. */
@@ -276,20 +357,25 @@ static void h5q_retire_open_swap(void)
     if (h5q_retired_error == EGL_CONTEXT_LOST)
         h5r_renderer_failed(1, "eglSwapBuffers: EGL_CONTEXT_LOST");
 }
+
+#endif
 static void h5q_stop(void)
 {
     if (!h5q_active) return;
+#ifndef H5Q_BACKEND_ONLY
     h5q_retire_open_swap();
+#endif
     h5q_wait(h5q_written);
     atomic_store(&h5q_quit, 1);
     h5q_wake(&h5q_sleeping, &h5q_to_worker);
     pthread_join(h5q_thread, NULL);
+#ifndef H5Q_BACKEND_ONLY
     h5r_dxt_stop();
+#endif
     h5q_affinity_reset();
     h5q_active = 0;
     free(h5q_ring); h5q_ring = NULL;
-    /* Init starts the worker before the GPU is known and stops it on Mali.
-     * Give the game thread its creator mask back when the worker is gone. */
+    /* Give the game thread its creator mask back when the worker is gone. */
     if (h5r_split_on) {
         h5r_split_on = 0;
         if (!sched_setaffinity(0, sizeof h5q_creator_mask, &h5q_creator_mask))
@@ -312,15 +398,17 @@ copy_inputs = {'glInvalidateFramebuffer':('attachments','numAttachments * sizeof
                'glDeleteRenderbuffers':('renderbuffers','n * sizeof(GLuint)'),
                'glDeleteQueries':('ids','n * sizeof(GLuint)')}
 custom_wrappers = {
-    'eglSwapBuffers': r'''typedef struct { EGLDisplay dpy; EGLSurface surface; EGLBoolean result; } h5q_args_eglSwapBuffers;
+    'eglSwapBuffers': r'''typedef struct { EGLDisplay dpy; EGLSurface surface; h5r_frame_slot frame; EGLBoolean result; } h5q_args_eglSwapBuffers;
 static void h5q_run_eglSwapBuffers(void *data)
 {
     h5q_args_eglSwapBuffers *p = data;
     h5q_reassert_worker();
+    gl_slots_before_swap(p->dpy, p->surface, &p->frame);
     p->result = eglSwapBuffers(p->dpy, p->surface);
     /* Sequenced before the worker's release store of the tail, so the retire
      * that observes the tail also observes this error. */
     atomic_store_explicit(&h5q_swap_error, p->result ? EGL_SUCCESS : eglGetError(), memory_order_relaxed);
+    if (p->result) gl_slots_after_swap(p->dpy, p->surface, &p->frame);
 }
 static EGLBoolean h5q_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface)
 {
@@ -330,6 +418,7 @@ static EGLBoolean h5q_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface)
     h5q_args_eglSwapBuffers *p = h5q_begin(h5q_run_eglSwapBuffers, sizeof *p);
     p->dpy = dpy;
     p->surface = surface;
+    p->frame = h5r_slots_current();
     h5q_end(p, 0);
     h5q_swap_ticket = h5q_written;
     h5q_swap_open = 1;
@@ -370,8 +459,20 @@ for name in names + list(extensions):
                        'void_native_worker_affinity_end(); return result;')
     else:
         inline_call = f'{"return " if ret != "void" else ""}{inline_name}({inline_args}); {"return;" if ret == "void" else ""}'
-    body=[f'typedef struct {{ {"; ".join(declarations) + ";" if declarations else "int unused;"} {ret+" result;" if ret != "void" else ""} }} h5q_args_{name};',
-          f'static void h5q_run_{name}(void *data) {{ h5q_args_{name} *p = data; {"p->result = " if ret != "void" and not scoped else ""}{callback}; }}',
+    timed = name in ('glDrawElements', 'glDrawElementsBaseVertex', 'glDrawRangeElements', 'glDrawRangeElementsBaseVertex')
+    timing_fields = ' unsigned geometry_kind, geometry_span;' if timed else ''
+    run_body = f'{"p->result = " if ret != "void" and not scoped else ""}{callback};'
+    if timed:
+        # A separate begin/end command can include queue starvation. Put both
+        # clocks in the driver callback and snapshot classification by value.
+        run_body = (f'uint64_t started = p->geometry_kind ? h5q_geometry_cpu_ns() : 0; {callback}; '
+                    'if (p->geometry_kind) h5q_geometry_record(p->geometry_kind, (unsigned)p->count, '
+                    'p->geometry_span, h5q_geometry_cpu_ns() - started);')
+        inline_call = (f'unsigned kind = h5q_geometry_draw_kind, span = h5q_geometry_draw_span; '
+                       f'uint64_t started = kind ? h5q_geometry_cpu_ns() : 0; {inline_name}({inline_args}); '
+                       'if (kind) h5q_geometry_record(kind, (unsigned)count, span, h5q_geometry_cpu_ns() - started); return;')
+    body=[f'typedef struct {{ {"; ".join(declarations) + ";" if declarations else "int unused;"} {ret+" result;" if ret != "void" else ""}{timing_fields} }} h5q_args_{name};',
+          f'static void h5q_run_{name}(void *data) {{ h5q_args_{name} *p = data; {run_body} }}',
           f'static {ret} {wrapper_name}({args})', '{',
           f'    if (!h5q_active) {{ {inline_call} }}']
     if name in name_pools:
@@ -380,6 +481,8 @@ for name in names + list(extensions):
     if extra: body += [f'    size_t extra = (size_t)({extra[1]});']
     body += [f'    h5q_args_{name} *p = h5q_begin(h5q_run_{name}, sizeof *p'+(' + extra' if extra else '')+');']
     body += [f'    p->{f} = {f};' for f in fields]
+    if timed:
+        body += ['    p->geometry_kind = h5q_geometry_draw_kind;', '    p->geometry_span = h5q_geometry_draw_span;']
     if extra: body += [f'    if (extra) memcpy(p + 1, {extra[0]}, extra);', f'    p->{extra[0]} = (const void *)(p + 1);']
     if name in ('glBufferData', 'h5q_buffer_storage'):
         # Null storage allocation owns no caller memory. Non-null uploads keep
@@ -510,7 +613,7 @@ static int h5q_upload_dxt(GLenum target, GLint level, GLint x, GLint y, uint32_t
 }
 '''
 out=WT/'android/render/h5r_gles_submit.h'
-text=core+'\n\n#include "h5r_gles_async.h"\n\n'+'\n\n'.join(wrappers)+'\n\n'+extra_functions+'\n\n'+'\n'.join(defines)+'\n'
+text=core+'\n\n#ifndef H5Q_BACKEND_ONLY\n#include "h5r_gles_event_wait.h"\n#include "h5r_gles_async.h"\n\n'+'\n\n'.join(wrappers)+'\n\n'+extra_functions+'\n\n'+'\n'.join(defines)+'\n\n#endif /* !H5Q_BACKEND_ONLY */\n'
 if cli_args.check:
     if out.read_text(encoding='utf8')!=text:raise SystemExit('GLES submit proxies are stale')
     print('GLES submit proxies match',len(names),'GL/EGL calls')

@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "native_mode.h"
+#include "session_log.h"
 
 extern void sub_0086DD40(void);
 void void_ai_undo_counts(uint64_t *estimates, uint64_t *elided, uint64_t *failures);   /* ai_undo_native.c */
@@ -266,6 +267,7 @@ void void_ai_step(void)
     ++turn->calls;
     ++turn->state_calls[before & 15u];
     turn->state_ns[before & 15u] += end - start;
+    void_session_ai_time(end, end - start);
     if (after == 0u) ai_turn_end(turn, end, "");
 }
 

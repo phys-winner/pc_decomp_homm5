@@ -19,6 +19,27 @@ def unwrap_lf_canonical(text):
     return text
 
 
+def lean_source(text):
+    """Use the pinned private stack when the product has no physical tag model.
+
+    Only recognised canonical wrappers are removed; unknown wrappers fail closed.
+    The operation order, double rounding and integer shadows remain unchanged.
+    """
+    from lift32_math_cache import RELOAD, SPILL, cached
+    pattern = re.compile(r"\{ /\* H5_LF_CANONICAL \*/ " + re.escape(SPILL)
+                         + r" " + re.escape(_FPU_BARRIER) + r" (.*?) "
+                         + re.escape(_FPU_BARRIER) + r" " + re.escape(RELOAD) + r" \}")
+    def private(match):
+        code = cached(match[1])
+        code = re.sub(r"\bfp_occupy\([0-7]\)", "((void)0)", code)
+        code = code.replace("lift32_status()", "lift32_status_depth(_h5_fp.top)")
+        return code
+    text = pattern.sub(private, text)
+    if "H5_LF_CANONICAL" in text:
+        raise ValueError("unrecognised canonical x87 cache wrapper")
+    return text
+
+
 _FPU_BARRIER = '__asm__ __volatile__("" ::: "memory");'
 
 

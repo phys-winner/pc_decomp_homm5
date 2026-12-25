@@ -67,6 +67,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private static native void nativeStart(String game, String data, String images, String overlay, String cache,
             int width, int height, boolean verbose);
     private static native void nativeSurface(Object surface);
+    private static native void nativeSurfaceChanged();
     private static native void nativeKey(int scanCode, boolean down);
     private static native void nativeHardwareKey(int virtualKey, boolean down);
     private static native void nativePointer(float x, float y, boolean relative);
@@ -510,9 +511,11 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
            or Vulkan, its shaders from the library the build translated from this edition's exe;
            Direct3DCreate9 starts it. */
         if (nativeBackend != 0) {
-            if (nativeBackend == NATIVE_VULKAN)
+            if (nativeBackend == NATIVE_VULKAN) {
+                LauncherHooks.vulkanRecoveryEnvironment(this);
                 nativeVulkanDriver(VulkanDrivers.kind(launch != null ? launch.renderer() : null),
                     vulkanDrivers != null ? vulkanDrivers.getAbsolutePath() : null);
+            }
             nativeRenderer(nativeBackend, shaderLibrary != null ? shaderLibrary.getAbsolutePath() : null,
                 getCacheDir().getAbsolutePath());
             android.util.Log.i("HeroesV", "renderer " + rendererLabel());
@@ -530,6 +533,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         /* Every edition keeps its previous sessions' logs and how they ended, in its own userdata
            folder (the engine appends to this one: <userdata>/homm5.log). */
         SessionLog.begin(this, data);
+        SessionLog.passport(this, gameEdition(), base, data, gameDir, rendererLabel(),
+            launch != null ? launch.chosenLanguage() : null, optionOn("new_creature_framework"), skipIntro());
         /* Every edition's engine has the frame monitor (android/host/perf_diag.c). */
         perf = PerfMonitor.start(this, base, gameDir, rendererLabel(), new File(base, "verbose").exists());
         if (resumed) perf.resume();
@@ -580,18 +585,15 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         });
     }
 
-    static boolean shouldOfferRenderScaleRestore(boolean vulkan, int driver, float scale, boolean test) {
-        return vulkan && (driver == 1 || test) && Float.isFinite(scale) && scale > 0 && scale < 1.0f;
+    static boolean shouldOfferRenderScaleRestore(boolean vulkan, int driver, float scale) {
+        return vulkan && driver == 1 && Float.isFinite(scale) && scale > 0 && scale < 1.0f;
     }
 
     private void offerRenderScaleRestore() {
         if (!firstFrameShown || renderScalePromptShown || isFinishing() || isDestroyed()) return;
-        // Debug QA on PanVK/system Vulkan: create /sdcard/HeroesV/turnip-prompt-test
-        // or <edition userdata>/turnip-prompt-test. GLES is always excluded. Remove after testing.
-        boolean test = new File(baseDir(), "turnip-prompt-test").isFile()
-            || new File(new File(baseDir(), Games.userdata(gameEdition())), "turnip-prompt-test").isFile();
+        // Recorded A650/Turnip battle terrain corruption at 0.8/0.9; 1.0 is correct.
         if (!shouldOfferRenderScaleRestore(nativeBackend == NATIVE_VULKAN,
-                VulkanDrivers.kind(launch != null ? launch.renderer() : null), effectiveRenderScale, test)) return;
+                VulkanDrivers.kind(launch != null ? launch.renderer() : null), effectiveRenderScale)) return;
         renderScalePromptShown = true;
         showStartupDialog(new android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle(text(T_RENDER_SCALE))
@@ -722,6 +724,33 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         });
     }
 
+    /* Developer preview: no saved seeds or render-scale suggestion dialog. */
+    private static void onPortSettingPreview(int which, float value) {
+        GameActivity activity = currentActivity.get();
+        if (activity == null || !Float.isFinite(value)) return;
+        if (which == 4) {
+            activity.runOnUiThread(() -> {
+                if (currentActivity.get() == activity && activity.armyActions != null)
+                    activity.armyActions.setEnabled(value >= .5f);
+            });
+            return;
+        }
+        String key = which == 0 ? "ui_scale" : which == 1 ? "render_scale" : which == 2 ? "camera_sensitivity"
+                : which == 3 ? "fps_limit" : null;
+        if (key == null || which == 3 && (value < 10 || value > 240)) return;
+        if (which == 3) activity.runOnUiThread(() -> {
+            if (currentActivity.get() != activity || value < 10 || value > 240) return;
+            activity.frameRate = value;
+            activity.requestHighRefresh();
+        });
+        if (which == 0) activity.runOnUiThread(() -> {
+            if (currentActivity.get() != activity) return;
+            activity.stylusLayoutEpoch++;
+            if (activity.cancelStylus != null) activity.cancelStylus.run();
+            if (activity.combatOverlay != null) activity.combatOverlay.setUiScale(value);
+        });
+    }
+
     /* The native exit has saved the profile (android_main.c calls this on the game thread right
        before exit()): the launcher opens in its own process, and starts the edition chosen in the
        switch dialog. The engine ends this process itself, so Android records its own exit status
@@ -826,7 +855,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         surfaceHidden = false;
         nativeSurface(holder.getSurface());
     }
-    @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) { requestHighRefresh(); }
+    @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        requestHighRefresh();
+        if (nativeReady) nativeSurfaceChanged();       // the renderer asks for the window's size again
+    }
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         refreshSurface = null;
         if (perf != null) perf.surface("destroyed");

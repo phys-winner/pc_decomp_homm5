@@ -316,7 +316,7 @@ int main(void) {
     memcpy(GPTR(0x1000),"WindowFadedText",15);MEM32(0x2058)=0x1000;MEM32(0x205C)=0x100F;
     MEMF(0x208C)=150;MEMF(0x20A4)=512;MEMF(0x20A8)=128;MEM32(0x209C)=1;
     float fr[4]={0,0,1024,768},position[2],size[2],shift[2];
-    scale_place(0x2000,fr,fr,985,439,position,size,shift);near(position[1]+shift[1],44);
+    scale_place(0,0,0x2000,fr,fr,985,439,position,size,shift);near(position[1]+shift[1],44);
     viewport.screen=0;
     near(scale_anchor_shift(2,774,256,0,1024,985),-39);
     near(scale_anchor_shift(2,528,256,0,768,439),-329);
@@ -550,7 +550,7 @@ int main(void) {
     int combat_fit=scale_fits(root,0,967.4418f,446.5116f,1664,768,200);
     assert(combat_fit==164);
     float combat_view=1664.0f*100/(float)combat_fit,row_pos[2],row_size[2],row_shift[2];
-    scale_place(MEM32(elements[1]+0x140),unshifted,unshifted,combat_view,768.0f*100/(float)combat_fit,row_pos,row_size,row_shift);
+    scale_place(0,0,MEM32(elements[1]+0x140),unshifted,unshifted,combat_view,768.0f*100/(float)combat_fit,row_pos,row_size,row_shift);
     assert(row_pos[0]+row_shift[0]>=21+766); /* no initiative/dial overlap */
     MEM8(MEM32(elements[1]+0x140)+0x70)=0;
     assert(scale_fits(root,0,832,384,1664,768,200)==200); /* no hidden dial reservation */

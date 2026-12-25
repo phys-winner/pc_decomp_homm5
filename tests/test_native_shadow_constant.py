@@ -7,12 +7,22 @@ from test_legacy_shaders import Angle
 
 ROOT = Path(__file__).resolve().parents[1]
 
+def helper_source():
+    source = (ROOT / 'android/render/h5r_translate.c').read_text()
+    part = source[source.index('"float vpShadowCoverage('):]
+    part = part[:part.index('";\n') + 1]
+    return ''.join(ast.literal_eval(s) for s in re.findall(r'"(?:\\.|[^"\\])*"', part))
+
+
 class NativeShadowConstantTest(unittest.TestCase):
+    def test_gather_runs_before_the_branch(self):
+        """A Vulkan driver returned garbage from a gather behind the early return (black blocks in the scene)."""
+        helper = helper_source()
+        self.assertEqual(helper.count('textureGather('), 1)
+        self.assertLess(helper.index('textureGather('), helper.index('if ('))
+
     def test_constant_map_ignores_unused_nan_coordinates(self):
-        source = (ROOT / 'android/render/h5r_translate.c').read_text()
-        part = source[source.index('"float vpShadowCoverage('):]
-        part = part[:part.index('";\n') + 1]
-        helper = ''.join(ast.literal_eval(s) for s in re.findall(r'"(?:\\.|[^"\\])*"', part))
+        helper = helper_source()
         angle = Angle()
         upload = angle.gl.glTexImage2D
         try:

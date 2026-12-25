@@ -1,6 +1,7 @@
 """libhomm5_common.so selection and ABI checks (tools/common_lib.py) without a device."""
 import json
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tempfile
@@ -50,6 +51,35 @@ def tiny_elf(needed=(), soname=None, runpath=None, symbols=()):
 
 
 class CommonLibraryTest(unittest.TestCase):
+    def test_config_tracks_every_runtime_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = root / "tools"
+            tools.mkdir()
+            for name in ("build_android.py", "common_lib.py", "dedup_transform.py", "guest_addressing.py"):
+                (tools / name).write_bytes(b"builder fixture")
+            clang = root / "clang.exe"
+            clang.write_bytes(b"compiler fixture")
+            runtime = root / "android/runtime"
+            shutil.copytree(ROOT / "android/runtime", runtime)
+            baseline = cl.config(clang, ["thinlto"], False, root)
+            expected = {p.relative_to(runtime).as_posix(): cl.sha_file(p)
+                        for p in runtime.rglob("*.h")}
+            self.assertEqual(baseline["runtime_sha256"], expected)
+            header = runtime / "instruction_math.h"
+            original = header.read_bytes()
+            header.write_bytes(original + b"\n/* changed instruction helper */\n")
+            self.assertNotEqual(baseline, cl.config(clang, ["thinlto"], False, root))
+            header.write_bytes(original)
+            self.assertEqual(baseline, cl.config(clang, ["thinlto"], False, root))
+            extra = runtime / "nested" / "new_helper.h"
+            extra.parent.mkdir()
+            extra.write_bytes(b"/* new included helper */\n")
+            added = cl.config(clang, ["thinlto"], False, root)
+            self.assertNotEqual(baseline, added)
+            extra.write_bytes(b"/* changed included helper */\n")
+            self.assertNotEqual(added, cl.config(clang, ["thinlto"], False, root))
+
     def test_elf_reader_and_pair_check(self):
         with tempfile.TemporaryDirectory() as directory:
             engine, common = Path(directory) / "engine.so", Path(directory) / "common.so"
@@ -107,6 +137,7 @@ class CommonLibraryTest(unittest.TestCase):
             root = Path(directory)
             for relative, data in {"tools/build_android.py": b"builder", "tools/common_lib.py": b"selector",
                                    "tools/dedup_transform.py": b"dedup",
+                                   "tools/guest_addressing.py": b"addressing",
                                    "android/runtime/recomp_types.h": b"runtime", "clang.exe": b"compiler",
                                    "generated/fmod-x86/fmod_funcs.h": b"#pragma once\nvoid sub_11001000(void);\nvoid sub_00401000(void);\n",
                                    "generated/fmod-x86/fmod_0000.c": b"original",

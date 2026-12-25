@@ -55,6 +55,7 @@ extern int void_verbose;
 #define GUEST_THUNK_LIMIT 0x7FFD0000u
 
 int void_guest_reserve(void);
+#define VOID_GUEST_GUARD 0x20000u   /* inaccessible bytes above the window: an address + a displacement (memory.c) */
 /* Win32 VirtualAlloc semantics on the guest window. Returns 0 on failure. */
 uint32_t void_vm_alloc(uint32_t address, uint32_t size, uint32_t type, uint32_t protect);
 int void_vm_free(uint32_t address, uint32_t size, uint32_t type);
@@ -161,6 +162,9 @@ void_thread *void_thread_self(void);
 void void_machine_enter(void);
 /* Nanoseconds the calling thread has waited for the machine lock. */
 uint64_t void_lock_wait_ns(void);
+void void_loader_frame(void);   /* the calling thread presented a frame (threads.c: loader_turn) */
+uint64_t void_loader_wait_ns(void);   /* time the calling thread slept in Sleep(0) so that the loader could work */
+void void_loader_unpack(void);  /* the calling thread unpacks a resource: it is a loader from now on */
 void void_machine_leave(void);
 /* Release the machine around a blocking host operation. */
 void void_blocking_begin(void);

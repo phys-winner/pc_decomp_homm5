@@ -1,8 +1,11 @@
 """Run the production lazy-stage/program path and disk cache with host GL spies."""
 import unittest
 import re
+import sys
 from test_static_tls import ROOT, compile_probe
 from test_d3d_lifecycle import function
+
+sys.path.insert(0, str(ROOT / "tools"))
 
 
 # Only adapt POSIX directory enumeration to the Windows host. File contents,
@@ -60,6 +63,10 @@ static const char *void_data_dir(void) {return userdata;}
 static void void_blocking_begin(void) {}
 static void void_blocking_end(void) {}
 #define LOGGL(...) ((void)0)
+static int void_verbose;
+enum { VOID_PERF_PROGRAM_LINK = 5 };
+#define void_perf_now_ns() 0ull
+#define void_perf_add(kind, ns, bytes) ((void)(ns))
 static const unsigned char *glGetString(GLenum type) {
  return (const unsigned char *)(type==GL_RENDERER?renderer:type==GL_VENDOR?"ARM":"OpenGL ES test");
 }
@@ -101,7 +108,7 @@ typedef struct {const h5r_lib_shader *vs,*ps;FF ff;unsigned alpha_func,fog,fog_d
 typedef struct {int unused;} h5r_device;
 /*TYPES*/
 static struct {gl_stage *stages[256];gl_program *programs[256];unsigned next_uid;int simulate_black;uint64_t frame;} G;
-static int h5r_trace_frame, void_verbose;
+static int h5r_trace_frame;
 static uint64_t test_clock(void) {static uint64_t n;return ++n;}
 #define H5GL_NOW_NS test_clock
 #include "timing.h"
@@ -136,44 +143,56 @@ static void new_process(void) {reset_programs();memset(&h5pc,0,sizeof h5pc);h5pc
 static void write_file(const char *path,const char *text) {
  FILE *f=fopen(path,"wb");assert(f);assert(fwrite(text,1,strlen(text),f)==strlen(text));assert(!fclose(f));
 }
+// What map_warmup_native.c is told: how many programs a later start will find, -1 when they are not all kept.
+static int kept(uint64_t *driver) {
+ uint64_t mark=0,amount=0;const char *folder=h5r_gl_programs_kept(&mark,&amount);
+ if(driver) *driver=mark;
+ if(folder) assert(folder==h5pc.dir);
+ return folder?(int)amount:-1;
+}
 int main(void) {
- char base[900],path[1200],flag[1200];
+ uint64_t driver,driver2;
+ char base[900],path[1200],flag[1200],other[1200];
  const char *tmp=getenv("TEMP");assert(tmp);
  snprintf(base,sizeof base,"%s/h5pc-test-%ld",tmp,(long)_getpid());assert(!_mkdir(base));
  snprintf(test_root,sizeof test_root,"%s/gl",base);assert(!_mkdir(test_root));
  snprintf(userdata,sizeof userdata,"%s/userdata",base);assert(!_mkdir(userdata));
  h5r_lib_shader vs={"vs","vertex"},ps={"ps","pixel"};
  h5r_draw draw={0};draw.vs=&vs;draw.ps=&ps;h5r_device d={0};
- new_process();assert(h5pc.enabled && h5pc.entries==0);
- assert(program_get(&d,&draw));assert(compiles==2 && links==1 && hints==1 && binary_stores==1 && h5pc.stores==1);
+ new_process();assert(h5pc.enabled && h5pc.entries==0);assert(kept(&driver)==0);
+ assert(program_get(&d,&draw));assert(compiles==2 && links==1 && hints==1 && binary_stores==1 && h5pc.stores==1);assert(kept(&driver2)==1 && driver2==driver);
  gl_stage *v=stage_get(0,&vs,0,NULL,0,&draw,NULL),*p=stage_get(1,&ps,0,NULL,0,&draw,NULL);
  h5pc_hash key=h5pc_key(v->source,p->source);h5pc_path(key,path);assert(!_access(path,0));
  assert(program_get(&d,&draw));assert(compiles==2 && links==1);
  new_process();assert(h5pc.entries==1);assert(program_get(&d,&draw));
- assert(binary_loads==1 && compiles==2 && links==1 && h5pc.hits==1);
+ assert(binary_loads==1 && compiles==2 && links==1 && h5pc.hits==1);assert(kept(&driver2)==1 && driver2==driver);
+ // Anything else in the folder is not a program.
+ snprintf(flag,sizeof flag,"%s/map-warmup.txt",h5pc.dir);write_file(flag,"x");
+ snprintf(other,sizeof other,"%s/h5r-1.bin.77.tmp",h5pc.dir);write_file(other,"x");
+ assert(kept(NULL)==1);assert(!_unlink(flag) && !_unlink(other));
  puts("PASS store after link; persistent hit skips shader compilation and linking");
  // Driver rejection deletes its file before compile fallback. Fail the compile
  // to keep the deletion visible rather than immediately replacing the file.
  new_process();reject_binary=1;fail_compile=1;assert(!program_get(&d,&draw));
- assert(_access(path,0) && deletes==1 && h5pc.failures==1);
+ assert(_access(path,0) && deletes==1 && h5pc.failures==1);assert(kept(NULL)==-1);
  reject_binary=0;fail_compile=0;new_process();assert(program_get(&d,&draw));
  write_file(path,"corrupt");new_process();fail_compile=1;
  int loads=binary_loads;assert(!program_get(&d,&draw));assert(_access(path,0) && binary_loads==loads);
  fail_compile=0;new_process();assert(program_get(&d,&draw));
  // Valid header, corrupted payload: checksum rejects it before the driver.
  FILE *f=fopen(path,"r+b");assert(f);assert(!fseek(f,(long)sizeof(h5pc_header),SEEK_SET));fputc('X',f);fclose(f);
- new_process();assert(program_get(&d,&draw));assert(h5pc.failures==1 && h5pc.stores==1);
+ new_process();assert(program_get(&d,&draw));assert(h5pc.failures==1 && h5pc.stores==1);assert(kept(NULL)==-1);
  puts("PASS rejected/truncated/corrupt binaries delete and fall back");
  h5pc_hash before=key;renderer="PowerVR-test";new_process();
  v=stage_get(0,&vs,0,NULL,0,&draw,NULL);p=stage_get(1,&ps,0,NULL,0,&draw,NULL);
  key=h5pc_key(v->source,p->source);assert(key.a!=before.a || key.b!=before.b);
- assert(program_get(&d,&draw));assert(h5pc.misses==1 && h5pc.stores==1);
- char other[1200];h5pc_path(key,other);assert(!_unlink(other));
+ assert(program_get(&d,&draw));assert(h5pc.misses==1 && h5pc.stores==1);assert(kept(&driver2)==2 && driver2!=driver);
+ h5pc_path(key,other);assert(!_unlink(other));
  puts("PASS renderer identity changes program key");
  // Sources and the simulate-black replacement also determine the key.
  h5pc_hash changed=h5pc_key("different vertex",p->source);assert(changed.a!=key.a || changed.b!=key.b);
  G.simulate_black=1;assert(strstr(program_source(GL_FRAGMENT_SHADER,"#version 310 es\noriginal"),"h5r_black"));G.simulate_black=0;
- snprintf(flag,sizeof flag,"%s/gl-program-cache-off",userdata);write_file(flag,"");new_process();assert(!h5pc.enabled);
+ snprintf(flag,sizeof flag,"%s/gl-program-cache-off",userdata);write_file(flag,"");new_process();assert(!h5pc.enabled);assert(kept(NULL)==-1);
  assert(!_unlink(flag));h5pc_init();assert(!h5pc.enabled); // once per process
  new_process();assert(h5pc.enabled);test_formats=0;new_process();assert(!h5pc.enabled);
  int stores=binary_stores;assert(program_get(&d,&draw));assert(binary_stores==stores);
@@ -181,7 +200,7 @@ int main(void) {
  // A sparse file fills the budget without allocating 32 MiB in the probe.
  snprintf(other,sizeof other,"%s/budget",h5pc.dir);f=fopen(other,"wb");assert(f);
  assert(!fseek(f,(long)H5PC_LIMIT-1,SEEK_SET));fputc(0,f);fclose(f);
- assert(program_get(&d,&draw));assert(h5pc.stores==0);assert(!_unlink(other));
+ assert(program_get(&d,&draw));assert(h5pc.stores==0);assert(kept(NULL)==-1);assert(!_unlink(other));
  // Builtin programs share the same lookup; their callers still set uniforms.
  GLuint builtin=link_program("builtin-vs","builtin-ps");assert(builtin);
  int compiled=compiles;links=0;assert(link_program("builtin-vs","builtin-ps"));assert(compiles==compiled && !links);

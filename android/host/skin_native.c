@@ -1,10 +1,12 @@
-/* CVBCombiner's indexed packed-attribute weight selection. Allocation and
- * submission keep their boundaries; MMX math has an independent selector. */
+/* CVBCombiner's indexed packed-attribute pipeline. Allocation and submission
+ * keep their guest boundaries; pure packed leaves share one mesh region. */
 #define RECOMP_GENERATED_CODE
 #define RECOMP_LOCAL_REGS
 #include "host.h"
 #include <stdio.h>
 #include "native_mode.h"
+#include "skin_math_native.h"
+#include <string.h>
 
 extern void sub_00C6B0B0(void);
 extern void sub_00C6AEF0(void);
@@ -13,7 +15,7 @@ extern void void_skin_math_one_dispatch(void);
 extern void void_skin_math_two_dispatch(void);
 extern void void_skin_math_three_dispatch(void);
 extern void sub_00BA3B00(void);
-extern void sub_00CF9BE0(void);
+extern void void_vertex_stream_dispatch(void);
 
 typedef struct skin_weight_record {
     uint8_t vertex[16], weight[3], reserved, bone[3], padding;
@@ -31,6 +33,23 @@ _Static_assert(sizeof(skin_weight_record)==24,"original weight-record stride");
 #define SKIN_TEST(a) ((void)0)
 #define SKIN_BYTE_TEST(a) ((void)0)
 #define SKIN_ADD(a,b) ((void)0)
+#endif
+
+/* Debug protocol checking observes every guest call; keep that literal route.
+ * In production the packed leaf has no callback, backedge, or FP operation. */
+#ifdef RECOMP_PROTOCOL_CHECK
+#define SKIN_MATH_CALL(bones,func,site) RECOMP_CALL_P(func,0x17u,0x17u,0,site)
+#else
+#define SKIN_MATH_CALL(bones,func,site) do { \
+    skin_math_regs _r={eax,ecx,edx,esp-4u}; \
+    PUSH32(esp,RECOMP_RETADDR); \
+    if(void_skin_math_mesh(bones,&_r,mesh_mm)) { \
+        eax=_r.a;ecx=_r.c;edx=_r.d;esp=_r.sp;mesh_math=1; \
+    } else { \
+        esp+=4u;RECOMP_CALL_P(func,0x17u,0x17u,0,site); \
+        memcpy(mesh_mm,g_mm,sizeof mesh_mm); \
+    } \
+} while(0)
 #endif
 
 void void_skin_native_combine(void)
@@ -89,12 +108,24 @@ void void_skin_native_combine(void)
     MEM32(esp+0x48)=ebx;
     RECOMP_CALL_P(sub_00C6A930,0x17u,0x17u,0,0x00C6B141u);
     RECOMP_FLAGS_IN();
+    uint64_t mesh_mm[8];
+    memcpy(mesh_mm,g_mm,sizeof mesh_mm);
+    int mesh_math=0;
     eax=MEM32(0x010D9E38u);
     ebp=MEM32(0x010D9E34u);
     eax=(uint32_t)((int32_t)(eax-ebp)>>2);
     MEM32(esp+0x34)=eax;
     SKIN_CMP(eax,esi);
-    if((int32_t)eax>(int32_t)esi) {
+    int batched=0;
+#ifndef RECOMP_PROTOCOL_CHECK
+    skin_mesh_regs batch={{eax,ecx,edx,esp},ebx,ebp,esi,edi};
+    batched=void_skin_math_batch(&batch,0x010D9E34u);
+    if(batched) {
+        eax=batch.call.a;ecx=batch.call.c;edx=batch.call.d;esp=batch.call.sp;
+        ebx=batch.b;ebp=batch.bp;esi=batch.si;edi=batch.di;
+    }
+#endif
+    if(!batched&&(int32_t)eax>(int32_t)esi) {
         edi=MEM32(esp+0x30);
         SKIN_ADD(edi,8u);
         edi+=8;
@@ -116,7 +147,7 @@ void void_skin_native_combine(void)
                 PUSH32(esp,ecx);
                 ecx=ebp+esi*4u;
                 edx=edi;
-                RECOMP_CALL_P(void_skin_math_one_dispatch,0x17u,0x17u,0,0x00C6B1A5u);
+                SKIN_MATH_CALL(1,void_skin_math_one_dispatch,0x00C6B1A5u);
                 RECOMP_FLAGS_IN();
             } else {
                 edx=(edx&0xFFFFFF00u)|WEIGHTS(eax)->weight[2];
@@ -137,7 +168,7 @@ void void_skin_native_combine(void)
                     PUSH32(esp,edx);
                     ecx=ebp+esi*4u;
                     edx=edi;
-                    RECOMP_CALL_P(void_skin_math_two_dispatch,0x17u,0x17u,0,0x00C6B1DFu);
+                    SKIN_MATH_CALL(2,void_skin_math_two_dispatch,0x00C6B1DFu);
                     RECOMP_FLAGS_IN();
                 } else {
                     ecx=MEM32(MEM32(esp+0x48));
@@ -156,7 +187,7 @@ void void_skin_native_combine(void)
                     PUSH32(esp,edx);
                     ecx=ebp+esi*4u;
                     edx=edi;
-                    RECOMP_CALL_P(void_skin_math_three_dispatch,0x17u,0x17u,0,0x00C6B21Eu);
+                    SKIN_MATH_CALL(3,void_skin_math_three_dispatch,0x00C6B21Eu);
                     RECOMP_FLAGS_IN();
                 }
             }
@@ -167,11 +198,17 @@ void void_skin_native_combine(void)
             edi+=0x14;
             SKIN_CMP(esi,MEM32(esp+0x34));
             more=(int32_t)esi<(int32_t)MEM32(esp+0x34);
+            const int mesh_yield=mesh_math&&recomp_yield_hook&&g_backedges+1u>=RECOMP_YIELD_EVERY;
+            if(mesh_yield)
+                memcpy(g_mm,mesh_mm,sizeof mesh_mm);
             RECOMP_BACKEDGE();
+            if(mesh_yield)
+                memcpy(mesh_mm,g_mm,sizeof mesh_mm);
             if(more)ebp=MEM32(0x010D9E34u);
         } while(more);
         edi=MEM32(esp+0x10);
     }
+    if(mesh_math)memcpy(g_mm,mesh_mm,sizeof mesh_mm);
     /* EMMS is intentionally a no-op in this runtime's explicit FP model. */
     ecx=MEM32(esp+0x3C);
     edx=MEM32(esp+0x38);
@@ -191,7 +228,7 @@ void void_skin_native_combine(void)
     PUSH32(esp,0x010D9E34u);
     PUSH32(esp,ebx);
     PUSH32(esp,eax);
-    RECOMP_CALL_P(sub_00CF9BE0,0x17u,0x17u,0,0x00C6B26Bu);
+    RECOMP_CALL_P(void_vertex_stream_dispatch,0x17u,0x17u,0,0x00C6B26Bu);
     RECOMP_FLAGS_IN();
     esi=POP32_VAL(esp);
     ebp=POP32_VAL(esp);
@@ -204,6 +241,6 @@ void void_skin_native_combine(void)
 void void_skin_native_dispatch(void)
 {
     static void_native_mode_cache cache = VOID_NATIVE_MODE_CACHE_INIT;
-    int mode = void_native_mode_get(&cache, "native-skin", "[skin-native] mode=%d (cached for this process)");
-    if(mode)void_skin_native_combine();else sub_00C6B0B0();
+    int original = void_native_mode_get(&cache, "native-skin-original", "[skin-native] original=%d (cached for this process)");
+    if(original)sub_00C6B0B0();else void_skin_native_combine();
 }

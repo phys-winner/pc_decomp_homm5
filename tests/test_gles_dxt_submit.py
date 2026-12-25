@@ -12,9 +12,7 @@ class DxtSubmitTests(unittest.TestCase):
         gl = (ROOT / 'android/render/h5r_gles.c').read_text(encoding='utf8')
         vk = (ROOT / 'android/render/h5r_vulkan.c').read_text(encoding='utf8')
         queue = (ROOT / 'android/render/h5r_gles_submit.h').read_text(encoding='utf8')
-        upload = function(objects, 'static void texture_upload_rect_now(')
-        deferred = function(objects, 'static void texture_upload_rect(')
-        self.assertLess(deferred.index('texture_defer_upload'), deferred.index('texture_upload_rect_now'))
+        upload = function(objects, 'static void texture_upload_rect(')
         self.assertLess(upload.index('try_image_upload_guest'), upload.index('gpu_rows('))
         self.assertLess(upload.index('if (t->img.native)'), upload.index('try_image_upload_guest'))
         self.assertIn('if (!queued)', upload)
@@ -26,7 +24,7 @@ class DxtSubmitTests(unittest.TestCase):
         self.assertIn('img->gpu != H5R_GPU_RGBA8 && img->gpu != H5R_GPU_ETC2_RGBA', hook)
         self.assertLess(hook.index('bind_scratch(t)'), hook.index('h5q_upload_dxt('))
         self.assertIn('GL_UNPACK_ROW_LENGTH, 0', hook)
-        self.assertIn('vk_finish,\n    NULL,', vk)
+        self.assertIn('vks_finish,\n    NULL,', vk)
         producer = function(queue, 'static int h5q_upload_dxt(')
         worker = function(queue, 'static void h5q_run_dxt(')
         self.assertNotIn('d3d_format_convert', producer)
@@ -78,11 +76,13 @@ typedef struct h5q_record { uint32_t size, unused; void (*run)(void *); } h5q_re
 static uint8_t *h5q_ring;
 static uint64_t h5q_written, h5q_tail;
 static unsigned h5q_unpublished;
+enum { H5Q_PUBLISH = 48 };
 static int h5q_active = 1;
 #define memory_order_acquire 0
 #define atomic_load_explicit(p, order) (*(p))
 static void h5q_reassert_game(int force) { (void)force; }
 static void h5q_publish(void) {}
+static void h5q_publish_commands(void) {}
 static void h5q_wait(uint64_t target) {
     ++replies;
     while (h5q_tail < target) {

@@ -286,6 +286,11 @@ class LaunchFadeNativeTest(unittest.TestCase):
 static int busy,yielded,scheduled,begun,ended,slept,interrupt_once;
 static struct timespec requested;
 static int machine_contended(void){return busy;}
+enum { LOADER_NONE, LOADER_IDLE, LOADER_BUSY };
+/* the resource loader: tests/test_loader_turn.py */
+static int loader_turn(void) { return 0; }
+typedef struct void_thread void_thread;static void_thread *t_self;
+static void loader_state(void_thread *t, int state) { (void)t; (void)state; }
 static void yield_hook(void){++yielded;}
 static int sched_yield(void){++scheduled;return 0;}
 static void void_blocking_begin(void){++begun;}

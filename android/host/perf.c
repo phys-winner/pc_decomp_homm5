@@ -23,6 +23,16 @@ uint64_t void_perf_calls(int kind)
     return kind >= 0 && kind < VOID_PERF_COUNT ? atomic_load_explicit(&perf_calls[kind], memory_order_relaxed) : 0;
 }
 
+#include "session_log.h"
+void void_perf_snapshot(void_perf_count *out)
+{
+    for (int i = 0; i < VOID_PERF_COUNT; ++i) {
+        out[i].ns = atomic_load_explicit(&perf_ns[i], memory_order_relaxed);
+        out[i].calls = atomic_load_explicit(&perf_calls[i], memory_order_relaxed);
+        out[i].bytes = atomic_load_explicit(&perf_bytes[i], memory_order_relaxed);
+    }
+}
+
 #include "perf_diag.h"
 /* The calling thread's file work for the frame monitor (perf_diag.c). A file operation releases
  * the machine around its system call; the wait to take it back (the last one, inside this

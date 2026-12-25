@@ -3,7 +3,7 @@
 Heroes of Might and Magic V, Hammers of Fate and Tribes of the East on Android ARM64 through static
 x86 recompilation, with native touch controls and a Direct3D 9 to OpenGL ES bridge.
 
-**Current version: 0.10-dev.** All three engines use ThinLTO and their own device-trained PGO profiles.
+**Current version: 0.11-dev.** All three engines use ThinLTO and their own device-trained PGO profiles.
 This is an experimental port for sideloading.
 The original game's menus, adventure maps, towns, battles, sound and saves run
 through a local Win32 compatibility host. The game and eight DLLs are translated
@@ -130,9 +130,15 @@ a LAN game between a native Vulkan host and a native OpenGL ES client on a Mali-
 With a render scale below 100% the native renderers draw the interface at the screen's
 resolution over the smaller scene, which they enlarge with the game filter (bilinear,
 bicubic, FSR 1 EASU with adjustable RCAS, or single-pass SGSR 1). The game's anti-aliasing
-option draws the picture with 2x or 4x multisampling. The interface filter (nearest, bilinear, bicubic or
-FSR 1 EASU) applies to the interface's textures, and the smooth battle-entry blur replaces
-the blocky zoom into a battle, as on the OpenGL ES renderer.
+option draws the picture with 2x or 4x multisampling. The interface filter (nearest, bilinear, bicubic,
+FSR 1 EASU or single-pass SGSR 1) applies to the interface's textures in all three editions
+with OpenGL ES and Vulkan. SGSR 1 keeps alpha coverage and uses premultiplied bilinear
+filtering at transparency edges to avoid colour fringes. Existing saved filter choices
+and the bilinear default are unchanged. Each filter runs inside the existing UI draws.
+At texel-aligned UI samples without minification, the filters retain the original
+texel; EASU no longer smooths those texel centres. UI scale 100% is a layout setting
+and does not imply that every interface texture maps 1:1 to display pixels.
+The smooth battle-entry blur replaces the blocky zoom into a battle, as on the OpenGL ES renderer.
 
 On a Helio G90T / Mali-G76 MC4 phone (Android 11, 2340x1080, 21 November 2026, the main
 menu without a frame cap) native Vulkan draws 26 FPS at render scale 80% with bilinear
@@ -689,8 +695,8 @@ for comparisons: `perf-diag` turns them on on any phone, `no-perf-diag` off.
 
 ## Versions and local release files
 
-The current version is `0.10-dev` / code `22`. Earlier development builds used
-`0.1-dev`, `0.2-dev`, `0.3-dev`, `0.3.1-dev`, `0.3.2-dev`, `0.4-dev`, `0.5-dev`, `0.5.1-dev`, `0.6-dev`, `0.7-dev`, `0.8-dev`, `0.8.1-dev`, `0.8.2-dev`, `0.8.3-dev`, `0.9-dev`, `0.9.1-dev` and `0.9.2-dev`. The version is stored in
+The current version is `0.11-dev` / code `23`. Earlier development builds used
+`0.1-dev`, `0.2-dev`, `0.3-dev`, `0.3.1-dev`, `0.3.2-dev`, `0.4-dev`, `0.5-dev`, `0.5.1-dev`, `0.6-dev`, `0.7-dev`, `0.8-dev`, `0.8.1-dev`, `0.8.2-dev`, `0.8.3-dev`, `0.9-dev`, `0.9.1-dev`, `0.9.2-dev`, `0.9.3-dev`, `0.9.4-dev` and `0.10-dev`. The version is stored in
 `android/app/AndroidManifest.xml`; increase `android:versionCode` for every
 subsequent published build. Version `0.3-dev` uses code `5` (the replacement
 build supersedes the earlier code `4` APK); `0.3.1-dev` uses code `6`, and
@@ -698,10 +704,35 @@ build supersedes the earlier code `4` APK); `0.3.1-dev` uses code `6`, and
 `0.5.1-dev` uses code `10`, `0.6-dev` uses code `11`, `0.7-dev` uses code `12`, and
 `0.8-dev` uses code `13`, `0.8.1-dev` uses code `14`, `0.8.2-dev` uses code `15`, `0.8.3-dev` uses code `16`, `0.9-dev` uses code `17`, `0.9.1-dev` uses code `18`, and `0.9.2-dev` uses code `19`.
 
-Local release copies use `heroes-v-0.10-dev-<sha256-prefix>.apk`, where the suffix
+Local release copies use `heroes-v-0.11-dev-<sha256-prefix>.apk`, where the suffix
 is the first eight characters of the APK's SHA-256, with a companion `.sha256`
 file. The `pub/` directory is ignored. Building and naming an APK does not
 automatically publish it or create a Git tag.
+
+## Changes in 0.11-dev
+
+- speed up battles and adventure maps in all three editions: static shadows are kept between
+  frames, move-range highlighting, bone poses, unit picking and interface quads run natively,
+  and geometry uploads are cheaper;
+- keep the Hammers of Fate campaign map from slowing down as object animations accumulate;
+- pace capped frames more evenly on slow phones with OpenGL ES;
+- use the OpenGL ES render worker by default on every GPU and in every edition;
+- add SGSR 1 as an interface filter for OpenGL ES and Vulkan;
+- decode Vorbis audio natively, smooth the battle camera rotation, and fix touch targeting,
+  save/load highlights and tooltip placement.
+- shorten loading and the pauses behind it: the map no longer freezes right after it appears,
+  and the second and later loads of a map are faster than the first one;
+- fix windows whose contents moved off their parchment sheet, including "Scenarios" and the LAN
+  "Create game" window, and the button scroll that covered the last sliders at 125% and above;
+- fix black squares on the map and in battle with Vulkan and shadows enabled (seen on Adreno 610);
+- fix a slow vertex-upload mode that could stay on for a minute after one long frame, and a draw
+  list that kept growing during long sessions;
+- extend the session log with screens, frame times and hitch causes, and add a launcher button that
+  shares a report ZIP without saves and with profile names, addresses and paths removed;
+- reduce the APK from about 74 MB to 54 MB.
+- Known issues: with Vulkan the Mali-G76 loses the device while a map loads (use OpenGL ES there);
+  the first load of each map after an installation is longer because its shaders are built.
+- Set Android version to `0.11-dev` / code `23`.
 
 ## Changes in 0.10-dev
 

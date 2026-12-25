@@ -1,8 +1,9 @@
 /* Guest-visible COM objects implemented by the host.
  *
- * A guest object is 8 bytes of guest memory: the vtable VA (a table of
- * synthetic method VAs) and an index into the host object table. Methods are
- * stdcall with `this` as the first stack argument. */
+ * A guest object is 16 bytes of guest memory: the vtable VA (a table of
+ * synthetic method VAs), an index into the host object table and the host
+ * object's address (com.c). Methods are stdcall with `this` as the first stack
+ * argument. */
 #ifndef VOID_COM_H
 #define VOID_COM_H
 #include "host.h"
@@ -23,7 +24,7 @@ typedef struct void_com_object {
 
 uint32_t void_com_vtable(void_com_class *cls);
 /* Allocate the guest half of host object `object` (which must start with a
- * void_com_object header). extra_guest bytes follow the 8-byte header. */
+ * void_com_object header). extra_guest bytes follow the 16-byte header. */
 uint32_t void_com_wrap(void_com_object *object, void_com_class *cls, uint32_t extra_guest);
 void *void_com_host(uint32_t guest_this);
 uint32_t void_com_addref(void_com_object *object);

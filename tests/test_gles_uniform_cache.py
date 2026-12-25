@@ -21,6 +21,9 @@ HARNESS = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+/* h5r_gather.h needs clang; its copy is checked by test_h5r_gather.py. */
+static void h5r_gather_copy(uint8_t *dst,const uint8_t *src,const uint32_t *order,uint32_t n,uint32_t stride)
+{ for(uint32_t i=0;i<n;++i) memcpy(dst+(size_t)i*stride,src+(size_t)order[i]*stride,stride); }
 enum { RING_CHUNKS = /*CHUNKS*/, SLOT_N = /*SLOTS*/, SLOT_BYTES = /*SLOT_BYTES*/ };
 typedef unsigned GLenum;
 typedef unsigned GLuint;
@@ -41,17 +44,21 @@ typedef struct gl_ring {
     uint8_t *ptr;
     GLsync fence[RING_CHUNKS];
     uint64_t fence_frame[RING_CHUNKS];
+    uint32_t turn[RING_CHUNKS];
 } gl_ring;
+static uint32_t ring_turns;
 typedef struct gl_state {
     uint64_t frame;
     gl_ring uniforms, stream, ib;
     uint64_t ib_epoch[RING_CHUNKS];
     uint8_t last_block[SLOT_N][SLOT_BYTES];
     uint32_t last_block_size[SLOT_N];
+    uint64_t uniform_epoch; void *constant_bound[2];
 } gl_state;
 static gl_state G;
 static int h5q_active;
 #define ring_worker_reuse(r,n) assert(0)
+#define ring_left(r,c) assert(0)
 static void void_blocking_begin(void) {}
 static void void_blocking_end(void) {}
 static unsigned n_bind_range, n_fence, n_map, n_map_fail, n_draws, n_skip_calls;
@@ -342,8 +349,8 @@ class GlesUniformCacheTest(unittest.TestCase):
         text = _source()
         upload = _body(text, "static void upload_block(")
         ring = _body(text, "static int ring_next_chunk(")
-        put = _body(text, "static uint32_t ring_put_ordered(")
-        self.assertEqual(text.count("glBindBufferRange("), 1)
+        put = _body(text, "static uint32_t ring_take(") + _body(text, "static uint32_t ring_put_ordered(")
+        self.assertEqual(text.count("glBindBufferRange("), 2)
         self.assertIn("glBindBufferRange(", upload)
         self.assertIn("memcmp(G.last_block[binding], data, size)", upload)
         self.assertNotIn("hash", upload.lower())
@@ -370,7 +377,7 @@ class GlesUniformCacheTest(unittest.TestCase):
         self.assertNotIn("upload_block", gamma)
         self.assertNotIn("upload_block", blit)
         self.assertIn("upload_block(0, b, sizeof *b)", route)
-        for slot in ("upload_block(0,", "upload_block(1,", "upload_block(2,", "upload_block(3,"):
+        for slot in ("upload_shader_block(d, p, draw->vs, 0)", "upload_shader_block(d, p, draw->ps, 1)", "upload_block(2,", "upload_block(3,"):
             self.assertIn(slot, draw)
         self.assertIn("memset(&G, 0, sizeof G)", init)
         self.assertIn("memset(&G, 0, sizeof G)", shutdown)
@@ -378,7 +385,7 @@ class GlesUniformCacheTest(unittest.TestCase):
         self.assertNotIn("last_block", frames)
         # glUseProgram in a draw must not drop the range cache; indexed bindings outlive the program.
         use = draw.index("glUseProgram")
-        self.assertLess(use, draw.index("upload_block(0,"))
+        self.assertLess(use, draw.index("upload_shader_block(d, p, draw->vs, 0)"))
         self.assertNotIn("last_block", draw)
 
     def test_extracted_cache_and_negative_control(self):
@@ -395,6 +402,7 @@ class GlesUniformCacheTest(unittest.TestCase):
         self.assertNotIn("memcmp", negative)
         ring = (_body(text, "static int ring_leave_held(")
                 + _body(text, "static int ring_next_chunk(")
+                + _body(text, "static uint32_t ring_take(")
                 + _body(text, "static uint32_t ring_put_ordered(")
                 + _body(text, "static uint32_t ring_put("))
         harness = (HARNESS.replace("/*CHUNKS*/", str(chunks))

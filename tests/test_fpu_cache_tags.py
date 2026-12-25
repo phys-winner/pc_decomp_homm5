@@ -14,10 +14,10 @@ includes, generated sources) is the tag-aware form.
 """
 import pathlib
 import re
-import shutil
-import subprocess
 import sys
 import unittest
+
+from android_probe import DeviceProbe, compile_probe, require_serial
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -25,7 +25,6 @@ import fpu_cache  # noqa: E402
 from lift32_math_cache import NEW_HELPERS  # noqa: E402
 
 OUT = ROOT / "build" / "test-fpu-cache-tags"
-DISTRO = "Ubuntu-22.04"
 
 PROBE = r'''#define RECOMP_GENERATED_CODE 1
 #include <stdint.h>
@@ -146,20 +145,6 @@ def helper_block(text):
     return text[start:end]
 
 
-def _wsl_ok():
-    if not shutil.which("wsl"):
-        return False
-    try:
-        return subprocess.run(["wsl", "-d", DISTRO, "--", "clang", "--version"], capture_output=True, timeout=120).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-
-def linux(path):
-    p = pathlib.Path(path).resolve()
-    return "/mnt/" + p.drive[0].lower() + p.as_posix()[2:]
-
-
 class HelperCopies(unittest.TestCase):
     def test_new_helpers_match_fpu_cache_push_pop(self):
         a, b = helper_block(NEW_HELPERS), helper_block(fpu_cache.HELPERS)
@@ -211,27 +196,22 @@ class HelperCopies(unittest.TestCase):
         self.assertGreater(blocks, 0)
 
 
-@unittest.skipUnless(_wsl_ok(), "needs WSL Ubuntu-22.04 with clang")
 class SequenceDifferential(unittest.TestCase):
     def run_probe(self, name, helpers, window):
+        require_serial()
         OUT.mkdir(parents=True, exist_ok=True)
         src = OUT / f"{name}.c"
         src.write_text(PROBE.replace("@HELPERS@", helpers), encoding="utf-8", newline="\n")
         binary = OUT / name
-        # The runtime header refuses non-ARM64 builds; the stack/tag helpers are
-        # portable C, so the probe compiles a copy without that guard on x86-64.
-        header = (ROOT / "android/runtime/recomp_types.h").read_text(encoding="utf-8")
-        guard = '#if defined(_MSC_VER) || !defined(__aarch64__)\n#error "This header is the ARM64 runtime model; x86 builds use native/recomp_types.h"\n#endif\n'
-        self.assertIn(guard, header.replace("\r\n", "\n"))
-        (OUT / "recomp_types.h").write_text(header.replace("\r\n", "\n").replace(guard, ""), encoding="utf-8", newline="\n")
-        cmd = ["wsl", "-d", DISTRO, "--", "clang", "-O1", "-fno-strict-aliasing", "-fwrapv",
-               "-Wno-unused-function", "-I" + linux(OUT), "-I" + linux(ROOT / "android/runtime"), linux(src), "-lm", "-o", linux(binary)]
+        flags = ["-fno-strict-aliasing", "-fwrapv", "-Wno-unused-function",
+                 "-I" + str(ROOT / "android/runtime"), "-lm"]
         if window:
-            cmd.insert(cmd.index("-O1"), "-DRECOMP_X87_WINDOW")
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
-        r = subprocess.run(["wsl", "-d", DISTRO, "--", linux(binary)], capture_output=True, text=True)
-        return r.returncode, r.stdout.strip()
+            flags.append("-DRECOMP_X87_WINDOW")
+        built = compile_probe(src, binary, flags, timeout=90)
+        self.assertEqual(built.returncode, 0, built.stderr[-2000:])
+        with DeviceProbe(binary) as device:
+            result = device.run(timeout=180)
+        return result.returncode, result.stdout.strip()
 
     def test_fpu_cache_helpers_window(self):
         code, out = self.run_probe("tags_fpu_cache_window", fpu_cache.HELPERS, True)

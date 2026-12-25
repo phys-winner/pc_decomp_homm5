@@ -106,6 +106,32 @@ void h5r_renderer_presented(void)
 
 int h5r_renderer_has_presented(void) { return atomic_load(&frames_shown) > 0; }
 
+/* Private recovery metadata, never a permanent GPU blacklist. Java consumes only a
+ * matching edition/build/system/driver record and leaves Vulkan available for retry. */
+static void system_vulkan_failure_marker(const char *record)
+{
+    const char *edition = getenv("PORT_DISTRIBUTION");
+    const char *slash = strrchr(record, '/');
+    if (!slash || !edition || (strcmp(edition, "toe") && strcmp(edition, "vanilla") && strcmp(edition, "hof"))) return;
+    char path[PORT_RENDERER_FAILURE_PATH_MAX], part[PORT_RENDERER_FAILURE_PATH_MAX];
+    int n = snprintf(path, sizeof path, "%.*s/homm5-system-vulkan-lost-%s", (int)(slash - record), record, edition);
+    if (n <= 0 || (size_t)n >= sizeof path || snprintf(part, sizeof part, "%s.tmp", path) >= (int)sizeof part) return;
+    FILE *f = fopen(part, "w");
+    if (!f) return;
+    fprintf(f, "event=%lld-%d\nedition=%s\n", (long long)port_renderer_failure_uptime(), (int)getpid(), edition);
+    const char *keys[] = { "build", "system", "device", "driver", "driver_version" };
+    const char *env[] = { "HOMM5_VK_BUILD", "HOMM5_VK_SYSTEM", "HOMM5_VK_DEVICE", "HOMM5_VK_DRIVER", "HOMM5_VK_DRIVER_VERSION" };
+    for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; ++i) {
+        const char *value = getenv(env[i]);
+        fprintf(f, "%s=", keys[i]);
+        if (value) for (; *value; ++value) fputc((unsigned char)*value < 32 ? ' ' : *value, f);
+        fputc('\n', f);
+    }
+    int ok = !ferror(f) && !fflush(f) && !fsync(fileno(f));
+    if (fclose(f)) ok = 0;
+    if (ok && rename(part, path)) H5R_LOG("could not record system Vulkan recovery: %d", errno);
+}
+
 void h5r_renderer_failed(int device_lost, const char *reason)
 {
     /* One report: a lost device fails every call that follows on any thread. */
@@ -115,23 +141,11 @@ void h5r_renderer_failed(int device_lost, const char *reason)
         renderer && *renderer ? renderer : "?", atomic_load(&frames_shown), reason);
     int written = port_renderer_failed(reason, device_lost);
     if (written) H5R_LOG("renderer failure record not written (%d): started without the launcher?", written);
-#ifdef HOMM5_LEGACY_UI
-    /* A live D3D9 device cannot move to GLES. Disable the failed system driver on the next
-       launcher visit, which persists its normal replacement choice for unavailable modes. */
+    /* A live D3D9 device cannot move to GLES. Recover at the next launcher visit,
+     * in this edition only, then allow an explicit Vulkan retry. QA never quarantines. */
     if (device_lost && !written && renderer && !strcmp(renderer, "vulkan") && strncmp(reason, "QA ", 3)) {
-        const char *record = port_renderer_failure_global.path;
-        const char *slash = strrchr(record, '/');
-        if (slash) {
-            char marker[PORT_RENDERER_FAILURE_PATH_MAX];
-            int len = snprintf(marker, sizeof marker, "%.*s/homm5-legacy-system-vulkan-lost", (int)(slash - record), record);
-            if (len > 0 && (size_t)len < sizeof marker) {
-                int fd = open(marker, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
-                if (fd >= 0) close(fd);
-                else H5R_LOG("could not disable system Vulkan: %d", errno);
-            }
-        }
+        system_vulkan_failure_marker(port_renderer_failure_global.path);
     }
-#endif
     /* The game's own exit: the launcher opens (GameActivity.onGameExit) and offers the next renderer. */
     void_android_return_to_launcher();
     void_process_exit(device_lost ? 3u : 2u, 0);

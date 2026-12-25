@@ -7,6 +7,8 @@ from test_user32_startup import body
 
 MAIN = r'''
 static unsigned slow_calls;
+static const char *strcasestr(const char *text, const char *part) { (void)part; return strstr(text, ".sav"); }
+static void void_session_saving(void) {}
 static uint32_t create_file(const char *path, uint32_t access, uint32_t disposition, uint32_t flags, uint32_t *error) {
     (void)access; (void)disposition; (void)flags;
     assert(released && path); ++slow_calls; *error=0; return 0x6000;

@@ -28,6 +28,7 @@ static int selected;                 /* H5R_BACKEND_*: the launcher's choice */
 static int backend_ready;            /* the backend's context exists (kept for the process) */
 static int backend_failed;
 extern int void_android_display_size(int *w, int *h) __attribute__((weak));
+extern void void_android_display_refresh(void) __attribute__((weak));
 void void_android_window_ack(uint32_t serial);
 void *void_android_window_current(uint32_t *serial, int wait);
 
@@ -393,19 +394,35 @@ static void make_backbuffer(h5r_device *dev)
     uint32_t format = dev->pp[2] ? dev->pp[2] : 22;
     h5r_ui_release(dev);
     h5r_xt_release(dev);
-    if (dev->backbuffer) void_com_release(&dev->backbuffer->com);
     /* D3DPRESENT_PARAMETERS MultiSampleType/Quality: the swap chain's colour and depth draw multisampled
        and the back buffer holds their resolved colour; every other target stays single sample. */
     uint32_t samples = h5r_msaa_count(dev->pp[4], dev->pp[5]);
     if (dev->pp[4]) H5R_LOG("multisample type %u quality %u: %u samples", dev->pp[4], dev->pp[5], samples ? samples : 1u);
-    dev->backbuffer = h5r_surface_new(dev, w, h, format, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT, samples);
-    dev->backbuffer->img.is_backbuffer = 1;
-    if (samples) { dev->backbuffer->ms_type = dev->pp[4]; dev->backbuffer->ms_quality = dev->pp[5]; }
-    if (dev->auto_depth) { void_com_release(&dev->auto_depth->com); dev->auto_depth = NULL; }
-    if (dev->pp[9]) dev->auto_depth = h5r_surface_new(dev, w, h, dev->pp[10], D3DUSAGE_DEPTHSTENCIL, D3DPOOL_DEFAULT, samples);
-    if (dev->auto_depth && samples) { dev->auto_depth->ms_type = dev->pp[4]; dev->auto_depth->ms_quality = dev->pp[5]; }
+    h5r_surface *color, *depth;
+    for (;;) {
+        color = h5r_surface_new(dev, w, h, format, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT, samples);
+        depth = dev->pp[9] ? h5r_surface_new(dev, w, h, dev->pp[10], D3DUSAGE_DEPTHSTENCIL, D3DPOOL_DEFAULT, samples) : NULL;
+        if (color && color->has_gpu && (!dev->pp[9] || (depth && depth->has_gpu))) break;
+        if (color) void_com_release(&color->com);
+        if (depth) void_com_release(&depth->com);
+        if (!samples) h5r_renderer_failed(0, "Backbuffer colour/depth allocation failed at one sample");
+        H5R_LOG("multisampled colour/depth allocation failed; retrying both at one sample");
+        samples = 0;
+        dev->pp[4] = dev->pp[5] = 0;
+    }
+    color->img.is_backbuffer = 1;
+    if (samples) {
+        color->ms_type = dev->pp[4]; color->ms_quality = dev->pp[5];
+        if (depth) { depth->ms_type = dev->pp[4]; depth->ms_quality = dev->pp[5]; }
+    }
+    /* Publish only a complete matching pair; unbind before dropping the old
+     * owning references (the bindings themselves hold additional references). */
     for (int i = 0; i < 4; ++i) bind_surface(&dev->rt[i], NULL);
     bind_surface(&dev->ds, NULL);
+    if (dev->backbuffer) void_com_release(&dev->backbuffer->com);
+    if (dev->auto_depth) void_com_release(&dev->auto_depth->com);
+    dev->backbuffer = color;
+    dev->auto_depth = depth;
     bind_surface(&dev->rt[0], dev->backbuffer);
     if (dev->auto_depth) bind_surface(&dev->ds, dev->auto_depth);
     dev->be->backbuffer(dev);
@@ -523,6 +540,7 @@ static void wait_window(const char *what)
     if (void_android_window_current(&serial, 0)) return;
     void_android_window_ack(serial);
     H5R_LOG("%s: no surface, the game waits for the activity", what);
+    void_session_suspend();
     void_blocking_begin();
     void_android_window_current(&serial, 1);
     void_blocking_end();
@@ -530,13 +548,17 @@ static void wait_window(const char *what)
 }
 
 static uint64_t present_ns, pace_ns;
+int void_loading_hold(void);            /* undo_snapshot_loading.c: the loading picture until the first commit is done */
 uint32_t h5r_device_present(h5r_device *d)
 {
     port_adpf_end();
     wait_window("present");
     uint64_t begin = void_perf_now_ns();
     h5r_xt_flush(d);
-    h5r_present_hold = void_touch_present_hold();
+    h5r_ui_cache_frame(d);
+    h5r_present_hold = void_touch_present_hold() | void_loading_hold();
+    /* The next frame's window size: OpenGL ES measures the window in its present anyway. */
+    if (d->be == &h5r_vulkan_backend && void_android_display_refresh) void_android_display_refresh();
     d->be->present(d);
     h5r_present_hold = 0;
     h5r_journal_present();
@@ -548,14 +570,15 @@ uint32_t h5r_device_present(h5r_device *d)
     d->shadow.frame = d->frame;
     void_audio_frame_presented();
     void_touch_frame_presented();
-    h5r_pace_frame();
+    if (h5r_slots_frame()) h5r_pace_reset();
+    else { h5r_pace_frame(); h5r_slots_timer_started(); }
     pace_ns += void_perf_now_ns() - presented;
     if (void_frame_monitor_on) {
         void_frame_in in = { .frame = d->frame - 1u, .surface_live = 1, .pace_ns = pace_ns, .swap_ns = present_ns,
                              .cap = void_port_fps_limit(), .eff_cap = void_port_effective_fps() };
         void_frame_monitor(&in);
     }
-    h5r_frame_presented(d, d->be->name, (double)(presented - begin) / 1e6, 0);
+    h5r_frame_presented(d, d->be->name, present_ns, pace_ns);
     if (recomp_yield_hook) recomp_yield_hook();
     port_adpf_begin(void_port_fps_limit());
     return D3D_OK;
@@ -646,6 +669,7 @@ COM_METHOD(dev, CreateDepthStencilSurface, 9)
     h5r_device *d = DEV;
     if (!d3d_format_find(ARG(3))) return D3DERR_INVALIDCALL;
     h5r_surface *s = h5r_surface_new(d, ARG(1), ARG(2), ARG(3), D3DUSAGE_DEPTHSTENCIL, D3DPOOL_DEFAULT, 0);
+    if (s) s->img.discard = ARG(6) != 0;
     MEM32(ARG(7)) = s->com.guest;
     return D3D_OK;
 }
@@ -743,10 +767,16 @@ COM_METHOD(dev, GetRenderTarget, 3)
     MEM32(ARG(2)) = d->rt[index]->com.guest;
     return D3D_OK;
 }
+extern void h5r_gles_depth_released(h5r_device *d, h5r_image *img);
 COM_METHOD(dev, SetDepthStencilSurface, 2)
 {
     h5r_device *d = DEV;
-    bind_surface(&d->ds, ARG(1) ? (h5r_surface *)void_com_host(ARG(1)) : NULL);
+    h5r_surface *s = ARG(1) ? (h5r_surface *)void_com_host(ARG(1)) : NULL;
+    /* A surface made with Discard = TRUE has no contents after another one is set (Direct3D 9). The engine makes
+       the depth of all its texture targets so (0x009AF96D; the shadow textures, the reflection). */
+    if (d->ds && d->ds != s && d->ds->img.discard && d->ds->has_gpu && d->be == &h5r_gles_backend)
+        h5r_gles_depth_released(d, &d->ds->img);
+    bind_surface(&d->ds, s);
     return D3D_OK;
 }
 COM_METHOD(dev, GetDepthStencilSurface, 2)
@@ -1345,6 +1375,7 @@ static uint32_t device_create(uint32_t d3d9, uint32_t window, uint32_t behavior,
     *out = void_com_wrap(&dev->com, &device_class, 0);
     dev->com.destroy = device_destroy;
     void_com_addref((void_com_object *)void_com_host(d3d9));
+    if (dev->be == &h5r_gles_backend) h5r_gles_device_created(dev);
     make_backbuffer(dev);
     for (int i = 0; i < 14; ++i) MEM32(pp + 4u * (uint32_t)i) = dev->pp[i];
     default_state(dev, &dev->st);

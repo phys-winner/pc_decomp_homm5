@@ -15,6 +15,7 @@ HARNESS = r'''
 static unsigned char memory[0x1000000];
 #define VOID_GUEST_BASE ((uintptr_t)memory)
 #define VOID_GUEST_SPAN 0x100000000ull
+#define VOID_GUEST_GUARD 0x20000u
 #define GUEST_USER_TOP 0x7FFE0000u
 #define GUEST_THUNK_BASE 0x7FF00000u
 #define GUEST_THUNK_LIMIT 0x7FFD0000u
@@ -65,7 +66,7 @@ static int mprotect(void *p,size_t n,int prot) {
 }
 static void *mmap(void *p,size_t n,int prot,int flags,int fd,off_t offset) {
     (void)fd;(void)offset;assert(prot==PROT_NONE);
-    if(!(flags&MAP_FIXED)){assert(p==memory && n==VOID_GUEST_SPAN);return p;}
+    if(!(flags&MAP_FIXED)){assert(p==memory && n==VOID_GUEST_SPAN+VOID_GUEST_GUARD);return p;}
     if(fail_remap){--fail_remap;errno=ENOMEM;return MAP_FAILED;}
     uint32_t address=(uint32_t)((unsigned char *)p-memory);
     size_t rounded=(n+page_size-1)&~(size_t)(page_size-1);

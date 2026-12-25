@@ -46,7 +46,7 @@ def norm_fixture(source):
     result = result.replace(function(result, "static void cached("), fn)
     header = (ROOT / "android/runtime/recomp_types.h").read_text()
     names = ("_fpu_cmp", "HI8", "CMP_B", "FK_NARROW", "FPU_CMP", "RECOMP_PF")
-    helpers = "\n".join(line for line in header.splitlines() if any(
+    helpers = "\n".join(line for line in [line for line in header.splitlines() if 'lift32_compare' not in line] if any(
         line.startswith("#define " + n + "(") or line.startswith("#define " + n + " ") for n in names))
     helpers += "\n" + body(header, "static inline uint32_t recomp_parity8(uint8_t v) {")
     helpers += "\n" + function(HELPERS, "static inline void h5_fpu_cache_xch(")
@@ -115,7 +115,9 @@ def norm_fixture(source):
 }''')
     start = result.index("assert(expected.regs[0]==0x10000")
     stop = result.index("restore(&entry);cached();take(&actual);", start)
-    result = result[:start] + r'''assert(expected.regs[4]==entry.regs[4]+4 && expected.top==entry.top+1);
+    result = result[:start] + r'''assert(expected.regs[4]==entry.regs[4]+4);
+        /* Incoming empty tags can suppress logical pops. The full snapshot
+         * comparison below checks the exact depth, tags and all eight cells. */
         for(unsigned i=1;i<8;++i)if(i!=4)assert(expected.regs[i]==entry.regs[i]);
         assert(expected.flags[0]==0 && expected.flags[1]==FK_ADD && expected.flags[2]==entry.regs[4]-0x1C && expected.flags[3]==0x1C);
         unsigned before=fast_calls;
@@ -138,7 +140,7 @@ def plane_fixture(source):
     flag_enum = header[start:header.index("};", start) + 2]
     helpers = "\n".join(body(header, "static inline " + sig) for sig in ("void fp_push_impl(", "double fp_pop_impl("))
     names = ("_fpu_cmp", "HI8", "FK_NARROW", "FPU_CMP")
-    helpers += "\n" + "\n".join(line for line in header.splitlines() if any(
+    helpers += "\n" + "\n".join(line for line in [line for line in header.splitlines() if 'lift32_compare' not in line] if any(
         line.startswith("#define " + n + "(") or line.startswith("#define " + n + " ") for n in names))
     local_helpers = HELPERS.replace(function(HELPERS, "static inline void h5_fpu_cache_xch("), "")
     result = HARNESS.replace("/* ACTUAL_FLAG_ENUM */", flag_enum).replace("/* ACTUAL_FPU_HELPERS */", helpers)

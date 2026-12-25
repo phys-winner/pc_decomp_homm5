@@ -103,6 +103,8 @@ static int test_init(z_streamp s, int bits, unsigned char *window, const char *v
     if (fail_native) return Z_MEM_ERROR;
     int result = dll_init(s, bits, window, version, size); if (result == Z_OK) ++native_live; return result;
 }
+static unsigned loader_calls;
+static void void_loader_unpack(void) { assert(machine_owned); ++loader_calls; }
 static int test_back(z_streamp s, in_func in, void *in_desc, out_func out, void *out_desc) {
     assert(!machine_owned);
     int result = dll_back(s, in, in_desc, out, out_desc);

@@ -50,6 +50,16 @@
  * since most VC6 code uses FPO (Frame Pointer Omission).
  * ============================================================ */
 
+/* RECOMP_STATE_BLOCK (Android engines): the guest state that lifted code reads and writes is one object,
+ * recomp_state, instead of a global per register. A body takes its address once (from the GOT, so that the
+ * compiler keeps it in a register instead of folding it into a page address per field), and neighbouring
+ * registers move in pairs. It is an object of its own on purpose: an address computed below g_guest_mem would
+ * be out of that object, and the optimiser then drops stores to it (seen in sub_1301A28F: DSE).
+ * Without the switch every name below is the separate global it was. */
+#if defined(RECOMP_STATE_BLOCK) && !(defined(__ANDROID__) && defined(__aarch64__))
+#undef RECOMP_STATE_BLOCK
+#endif
+#ifndef RECOMP_STATE_BLOCK
 /* Volatile (caller-saved) registers */
 extern VOID_HIDDEN uint32_t g_eax, g_ecx, g_edx, g_esp;
 
@@ -61,6 +71,7 @@ extern VOID_HIDDEN uint32_t g_eax, g_ecx, g_edx, g_esp;
  * caller's through, which is exactly the behaviour we want. */
 extern VOID_HIDDEN uint32_t g_ebx, g_esi, g_edi, g_ebp;
 extern VOID_HIDDEN uint64_t g_mm[8];
+#endif
 
 /* The x87 FPU stack is GLOBAL (8 shared registers), not per-function: helpers
  * like __ftol receive their argument on the FPU stack from the caller, and the
@@ -69,18 +80,24 @@ extern VOID_HIDDEN uint64_t g_mm[8];
 #ifdef RECOMP_X87_WINDOW
 /* Adapted from NFSU2 patch 0014; keep array semantics for register snapshots. */
 #define RECOMP_X87_SLOTS 256
+#ifndef RECOMP_STATE_BLOCK
 extern VOID_HIDDEN double g_st_win[RECOMP_X87_SLOTS];
 extern VOID_HIDDEN int64_t g_st_i64_win[RECOMP_X87_SLOTS];
 extern VOID_HIDDEN int g_fp_sp;
+#endif
 #define g_st (*(double (*)[8])(g_st_win + g_fp_sp))
 #define g_st_i64 (*(int64_t (*)[8])(g_st_i64_win + g_fp_sp))
+#ifndef RECOMP_STATE_BLOCK
 _Static_assert(sizeof g_st == 8 * sizeof(double), "x87 snapshot array size");
 _Static_assert(sizeof g_st_i64 == 8 * sizeof(int64_t), "x87 shadow snapshot array size");
+#endif
 #else
 extern VOID_HIDDEN double   g_st[8];
 #endif
+#ifndef RECOMP_STATE_BLOCK
 extern VOID_HIDDEN int      g_fp_top;
 extern VOID_HIDDEN uint16_t g_fpu_cw;
+#endif
 extern uint16_t g_fpu_sw, g_fpu_tw;
 extern unsigned g_fpu_top_bias;
 
@@ -94,13 +111,17 @@ extern unsigned g_fpu_top_bias;
  * Defined here, weakly, so no project's runtime has to. */
 #define RECOMP_WEAK __attribute__((weak))
 /* Ordinary globals here: the machine lock swaps them with the registers. */
+#ifndef RECOMP_STATE_BLOCK
 extern VOID_HIDDEN uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;
+#endif
 #define RECOMP_FLAGS_OUT() (g_flag_k = _flag_k, g_flag_a = _flag_a, g_flag_b = _flag_b, g_flag_cf = _cf)
 #define RECOMP_FLAGS_IN()  (_flag_k = g_flag_k, _flag_a = g_flag_a, _flag_b = g_flag_b, _cf = g_flag_cf)
 
 /* The project's shared x87 condition encoding (native/recomp_types.h): the
  * generated FCOM/FNSTSW pairs may sit in different functions. */
+#ifndef RECOMP_STATE_BLOCK
 extern VOID_HIDDEN int void_fpu_cmp;
+#endif
 void void_fpu_remainder(uint32_t address, int nearest);
 #ifdef RECOMP_GENERATED_CODE
 #define _fpu_cmp void_fpu_cmp
@@ -142,7 +163,11 @@ extern const uint32_t recomp_dispatch_count;
 #define esi l_esi
 #define edi l_edi
 #define ebp l_ebp
+#ifndef RECOMP_WIDE_STACK
 #define RECOMP_REGS_LOCALS uint32_t l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp;
+#else   /* ESP as RECOMP_ESP_T (below) */
+#define RECOMP_REGS_LOCALS uint32_t l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp; RECOMP_ESP_T l_esp = g_esp;
+#endif
 #define RECOMP_REGS_OUT() (g_eax = l_eax, g_ecx = l_ecx, g_edx = l_edx, g_ebx = l_ebx, g_esp = l_esp, g_esi = l_esi, g_edi = l_edi, g_ebp = l_ebp, RECOMP_XMM_OUT(), RECOMP_BACKEDGE_OUT())
 #define RECOMP_REGS_IN() (l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp, RECOMP_XMM_IN(), RECOMP_BACKEDGE_IN())
 /* The SSE file travels the same way in the bodies that use it:
@@ -236,6 +261,52 @@ extern __attribute__((visibility("default"))) uint8_t g_guest_mem[];
 #define ADDR(va)     ((uintptr_t)(uint32_t)(va) + (uintptr_t)VOID_GUEST_BASE)
 #define RECOMP_GUEST_PTR(va) ((void *)ADDR(va))
 #endif
+#ifdef RECOMP_STATE_BLOCK
+/* Registers first: a pair of words reaches 252 bytes. Order: neighbours are what calls hand over together. */
+typedef struct {
+    _Alignas(64) uint32_t r_edi;
+    uint32_t r_esi, r_ebp, r_ebx, r_eax, r_ecx, r_esp, r_edx;
+    uint32_t flag_k, flag_a, flag_b, flag_cf;
+    uint64_t round_mask, store_mask;
+    int32_t  fp_top, fp_sp, fpu_cmp;
+    uint32_t backedges;
+    void   (*yield_hook)(void);
+    uint32_t fs_base;
+    uint16_t fpu_cw, pad;
+    _Alignas(16) uint8_t xmm[8][16];
+    uint64_t mm[8];
+    double   st_win[256];
+    int64_t  st_i64_win[256];
+} recomp_state_t;
+_Static_assert(__builtin_offsetof(recomp_state_t, r_edx) == 28 && __builtin_offsetof(recomp_state_t, xmm) == 96 &&
+               __builtin_offsetof(recomp_state_t, st_win) == 288, "guest state block layout");
+extern __attribute__((visibility("default"))) recomp_state_t recomp_state;
+#define g_eax (recomp_state.r_eax)
+#define g_ecx (recomp_state.r_ecx)
+#define g_edx (recomp_state.r_edx)
+#define g_ebx (recomp_state.r_ebx)
+#define g_esp (recomp_state.r_esp)
+#define g_ebp (recomp_state.r_ebp)
+#define g_esi (recomp_state.r_esi)
+#define g_edi (recomp_state.r_edi)
+#define g_flag_k (recomp_state.flag_k)
+#define g_flag_a (recomp_state.flag_a)
+#define g_flag_b (recomp_state.flag_b)
+#define g_flag_cf (recomp_state.flag_cf)
+#define g_st_win (recomp_state.st_win)
+#define g_st_i64_win (recomp_state.st_i64_win)
+#define g_fp_sp (recomp_state.fp_sp)
+#define g_fp_top (recomp_state.fp_top)
+#define g_fpu_cw (recomp_state.fpu_cw)
+#define g_fp_round_mask (recomp_state.round_mask)
+#define g_fp_store_mask (recomp_state.store_mask)
+#define void_fpu_cmp (recomp_state.fpu_cmp)
+#define g_mm (recomp_state.mm)
+#define g_xmm (*(xmm_t (*)[8])(void *)recomp_state.xmm)
+#define g_fs_base (recomp_state.fs_base)
+#define g_backedges (recomp_state.backedges)
+#define recomp_yield_hook (recomp_state.yield_hook)
+#endif
 #if defined(RECOMP_GUEST_STATE_SEPARATE) && defined(__ANDROID__) && defined(__aarch64__) && defined(RECOMP_GENERATED_CODE) && \
     !defined(RECOMP_GUEST_PROVENANCE)
 #if !__has_builtin(__builtin_assume_separate_storage)
@@ -282,7 +353,9 @@ static inline int recomp_movs_fast(uint32_t d, uint32_t s, uint32_t count, uint3
 /* Thread-relative segment bases. In Win32, fs: points at the TIB/TEB; gs is
  * unused on x86. The lifter emits fs:/gs: accesses as FS_BASE/GS_BASE + addr,
  * so the runtime points g_fs_base at a simulated TIB (VA). cs/ds/es/ss are flat. */
+#ifndef RECOMP_STATE_BLOCK
 extern VOID_HIDDEN uint32_t g_fs_base;
+#endif
 extern VOID_HIDDEN uint32_t g_gs_base;
 /* generated/fs-x86/fs_entry.h reuses the name FS_BASE for FS.dll's image
  * base; host code that needs both reads the module base through its own
@@ -331,6 +404,40 @@ void     recomp_set_seg(int sreg, uint32_t selector);
 #define MEMF(addr)   (*(RECOMP_MEM_QUAL float    *)RECOMP_MEM_ADDR(addr))
 #define MEMD(addr)   (*(RECOMP_MEM_QUAL double   *)RECOMP_MEM_ADDR(addr))
 
+/* tools/guest_addressing.py writes `MEM32(reg + 0x10)` as MEM32_AT(reg, 0x10). x86 adds the displacement
+ * modulo 2^32; RECOMP_FLAT_DISP adds it to the 64-bit host address, which the CPU's addressing modes take for
+ * free and the optimiser can compare. Both name the same byte whenever the access does not fault: with
+ * |d| <= 64 KiB the sum can only wrap into the first or the last 64 KiB of the guest space, which are never
+ * accessible (void_guest_reserve: null guard, nothing above the user top), and the window's neighbours are
+ * unmapped guards. MEM32_SP is the same with ESP, which RECOMP_WIDE_STACK keeps zero-extended in 64 bits. */
+#ifdef RECOMP_FLAT_DISP
+#define RECOMP_ADDR_AT(va, d) ((void *)((uint8_t *)RECOMP_MEM_ADDR(va) + (ptrdiff_t)(d)))
+#else
+#define RECOMP_ADDR_AT(va, d) RECOMP_MEM_ADDR((uint32_t)(va) + (uint32_t)(d))
+#endif
+#if defined(RECOMP_WIDE_STACK) && defined(RECOMP_FLAT_DISP) && defined(RECOMP_GENERATED_CODE) && \
+    defined(RECOMP_GUEST_PROVENANCE) && defined(RECOMP_LOCAL_REGS)
+#define RECOMP_ESP_T uint64_t
+#define RECOMP_ADDR_SP(sp, d) ((void *)(g_guest_mem + (sp) + (ptrdiff_t)(d)))
+#else
+#define RECOMP_ESP_T uint32_t
+#define RECOMP_ADDR_SP(sp, d) RECOMP_ADDR_AT(sp, d)
+#endif
+#define ADDR_AT(va, d)  ((uintptr_t)RECOMP_ADDR_AT(va, d))
+#define ADDR_SP(va, d)  ((uintptr_t)RECOMP_ADDR_SP(va, d))
+#define MEM8_AT(va, d)  (*(RECOMP_MEM_QUAL uint8_t  *)RECOMP_ADDR_AT(va, d))
+#define MEM16_AT(va, d) (*(RECOMP_MEM_QUAL uint16_t *)RECOMP_ADDR_AT(va, d))
+#define MEM32_AT(va, d) (*(RECOMP_MEM_QUAL uint32_t *)RECOMP_ADDR_AT(va, d))
+#define MEM64_AT(va, d) (*(RECOMP_MEM_QUAL uint64_t *)RECOMP_ADDR_AT(va, d))
+#define MEMF_AT(va, d)  (*(RECOMP_MEM_QUAL float    *)RECOMP_ADDR_AT(va, d))
+#define MEMD_AT(va, d)  (*(RECOMP_MEM_QUAL double   *)RECOMP_ADDR_AT(va, d))
+#define MEM8_SP(va, d)  (*(RECOMP_MEM_QUAL uint8_t  *)RECOMP_ADDR_SP(va, d))
+#define MEM16_SP(va, d) (*(RECOMP_MEM_QUAL uint16_t *)RECOMP_ADDR_SP(va, d))
+#define MEM32_SP(va, d) (*(RECOMP_MEM_QUAL uint32_t *)RECOMP_ADDR_SP(va, d))
+#define MEM64_SP(va, d) (*(RECOMP_MEM_QUAL uint64_t *)RECOMP_ADDR_SP(va, d))
+#define MEMF_SP(va, d)  (*(RECOMP_MEM_QUAL float    *)RECOMP_ADDR_SP(va, d))
+#define MEMD_SP(va, d)  (*(RECOMP_MEM_QUAL double   *)RECOMP_ADDR_SP(va, d))
+
 /* Set 32-bit values in memory (for rep stosd) */
 static inline void MEMSET32(void* dst, uint32_t val, uint32_t count) {
     uint32_t* p = (uint32_t*)dst;
@@ -376,6 +483,22 @@ static inline uint32_t _pop32(uint32_t* sp) {
 #define POP32_VAL(sp) _pop32(&(sp))
 #endif
 
+#if defined(RECOMP_FLAT_DISP) && !defined(_MSC_VER)
+/* The same two through MEM32_SP. */
+#undef PUSH32
+#undef POP32_VAL
+#define PUSH32(sp, val) do { \
+    uint32_t _pv = (uint32_t)(val); \
+    (sp) -= 4; \
+    MEM32_SP(sp, 0) = _pv; \
+} while(0)
+#define POP32_VAL(sp) ({ \
+    uint32_t _v = MEM32_SP(sp, 0); \
+    (sp) += 4; \
+    _v; \
+})
+#endif
+
 /* Two-arg pop: store the popped value into an lvalue destination (register or
  * MEM32(...)). The lifter emits this form for `pop r/m32`. Defined via POP32_VAL
  * so it picks up the GCC statement-expr / MSVC inline-function variant above. */
@@ -403,7 +526,11 @@ static inline uint16_t _pop16(uint32_t *sp) {
     *sp += 2;
     return v;
 }
+#ifdef RECOMP_WIDE_STACK
+#define POP16_VAL(sp) ({ uint16_t _v = MEM16_SP(sp, 0); (sp) += 2; _v; })
+#else
 #define POP16_VAL(sp) _pop16(&(sp))
+#endif
 
 #define PUSHAD() do { \
     uint32_t _tmp_esp = esp; \
@@ -596,7 +723,31 @@ decide:
  * the cmp's CF, which the lifted code still has in _cf; deriving it from the
  * inc's operands is wrong (it corrupted MSVC 6's small-block heap). */
 /* x87 compare outcome: -1 less, 0 equal, 1 greater, 2 unordered (a NaN). */
+#ifdef RECOMP_X87_LEAN
+static inline __attribute__((always_inline, const)) int lift32_compare(double x, double y) {
+    return (x > y) - (x < y) + 2 * __builtin_isunordered(x, y);
+}
+static inline __attribute__((always_inline, const)) unsigned lift32_cmp_test(double x, double y, unsigned mask) {
+    switch(mask) {
+    case 1: case 5: return !__builtin_isgreaterequal(x,y);
+    case 0x41: return !__builtin_isgreater(x,y);
+    default: return !__builtin_islessgreater(x,y);
+    }
+}
+static inline __attribute__((always_inline, const)) unsigned lift32_cmp_parity(double x, double y, unsigned mask) {
+    switch(mask) {
+    case 1: return __builtin_isgreaterequal(x,y);
+    case 5: return !__builtin_isless(x,y);
+    case 0x41: return !__builtin_islessequal(x,y);
+    case 0x40: return __builtin_islessgreater(x,y);
+    default: return x != y;
+    }
+}
+/* Preserve the trained guest CFG; identical pure results fold before codegen. */
+#define FPU_CMP(x, y) ((x) < (y) ? lift32_compare((x),(y)) : (x) > (y) ? lift32_compare((x),(y)) : (x) == (y) ? lift32_compare((x),(y)) : lift32_compare((x),(y)))
+#else
 #define FPU_CMP(x, y) ((x) < (y) ? -1 : (x) > (y) ? 1 : (x) == (y) ? 0 : 2)
+#endif
 
 static inline int recomp_cond_cf(uint32_t kind, uint32_t a, uint32_t b, int cc,
                                  uint32_t cf) {
@@ -1017,8 +1168,14 @@ static inline uint64_t mmx_psrad(uint64_t a, uint32_t c) {
 #endif
 }
 /* Pack with saturation, a's elements low. */
-/* These packed forms have a different CFG from their scalar PGO ancestors. */
-static inline __attribute__((no_profile_instrument_function)) uint64_t mmx_packssdw(uint64_t a, uint64_t b) {
+/* These packed forms have a different CFG from their scalar PGO ancestors. Without a profile the inliner sees
+ * callers with counters and a callee without, and leaves the call: RECOMP_MMX_INLINE decides for it. */
+#ifdef RECOMP_MMX_INLINE
+#define RECOMP_MMX_HELPER __attribute__((always_inline, no_profile_instrument_function))
+#else
+#define RECOMP_MMX_HELPER __attribute__((no_profile_instrument_function))
+#endif
+static inline RECOMP_MMX_HELPER uint64_t mmx_packssdw(uint64_t a, uint64_t b) {
 #ifdef RECOMP_MMX_PACKED
     mmx_s32x4 values = __builtin_shufflevector(MMX_VIEW(signed_dwords, a), MMX_VIEW(signed_dwords, b), 0, 1, 2, 3);
     values = __builtin_elementwise_max(values, (mmx_s32x4){-32768,-32768,-32768,-32768});
@@ -1055,7 +1212,7 @@ static inline uint64_t mmx_pcmpeqw(uint64_t a, uint64_t b) {
     return r;
 #endif
 }
-static inline __attribute__((no_profile_instrument_function)) uint64_t mmx_pcmpgtw(uint64_t a, uint64_t b) {
+static inline RECOMP_MMX_HELPER uint64_t mmx_pcmpgtw(uint64_t a, uint64_t b) {
 #ifdef RECOMP_MMX_PACKED
     return MMX_RAW(signed_words, MMX_VIEW(signed_words, a) > MMX_VIEW(signed_words, b));
 #else
@@ -1122,7 +1279,9 @@ typedef union {
     uint8_t  u8[16];
 } xmm_t;
 
+#ifndef RECOMP_STATE_BLOCK
 extern VOID_HIDDEN xmm_t    g_xmm[8];
+#endif
 extern VOID_HIDDEN uint32_t g_mxcsr;
 
 static inline xmm_t xmm_ld(uint32_t a) { xmm_t v; memcpy(&v, (const void*)ADDR(a), 16); return v; }
@@ -1198,8 +1357,7 @@ static inline void lift32_clear_c1(void);
 /* A tag of 11 is empty. 00/01/10 are occupied (valid, zero, special). */
 static inline int lift32_tags_have_empty(void) {
     uint16_t tw = g_fpu_tw;
-    for (unsigned i = 0; i < 8; i++) if (((tw >> (2 * i)) & 3) == 3) return 1;
-    return 0;
+    return (tw & (tw >> 1) & 0x5555u) != 0;
 }
 /* `*top` is already the post-push depth. The architectural tag word has eight
  * registers. Past that, or when every tag is already occupied (a contiguous
@@ -1209,6 +1367,7 @@ static inline int lift32_tags_have_empty(void) {
  * masked overflow into a non-empty register while some other register is
  * empty (a real 8-deep overflow with a hole, or a non-contiguous FLDENV). */
 static inline void lift32_stack_push_tag(int *top) {
+#ifndef RECOMP_X87_LEAN
     lift32_clear_c1();
     unsigned p=(g_fpu_top_bias-(unsigned)*top)&7;
     int occupied=((g_fpu_tw>>(2*p))&3)!=3;
@@ -1216,6 +1375,12 @@ static inline void lift32_stack_push_tag(int *top) {
         --*top; g_fpu_top_bias=(g_fpu_top_bias-1)&7;
     }
     g_fpu_tw &= ~(3u<<(2*p));
+#else
+    (void)top;
+#ifdef RECOMP_X87_OBSERVED_STATUS
+    lift32_clear_c1();
+#endif
+#endif
 }
 /* `*top` is the pre-pop depth. A pop below or at 8 whose ST(0) tag is empty
  * is a masked underflow or a hole: depth stays, bias moves so physical TOP
@@ -1223,15 +1388,19 @@ static inline void lift32_stack_push_tag(int *top) {
  * tag is not an underflow, and tags stay occupied while eight live values
  * remain in the architectural file. */
 static inline unsigned lift32_stack_pop_tag(int *top) {
+#ifdef RECOMP_X87_LEAN
+    (void)top;
+    return 0;
+#else
     unsigned p=(g_fpu_top_bias-(unsigned)*top)&7;
     unsigned empty=((g_fpu_tw>>(2*p))&3)==3;
     if(empty && *top<=8) {
-        g_fpu_tw |= 3u<<(2*p);
         g_fpu_top_bias=(g_fpu_top_bias+1)&7;
         return 1;
     }
     if(*top-1<8) g_fpu_tw |= 3u<<(2*p);
     return 0;
+#endif
 }
 static inline void fp_push_impl(double* st, int* top, double val) {
     /* Shift stack down, push new value */
@@ -1275,17 +1444,30 @@ static inline void fp_window_push(double value) {
 
 static inline double fp_window_pop(void) {
     double value = g_st[0];
+#ifndef RECOMP_X87_LEAN
     int64_t shadow = g_st_i64[0];
+#endif
     unsigned empty=lift32_stack_pop_tag(&g_fp_top);
     ++g_fp_sp;
     if (__builtin_expect(g_fp_sp > RECOMP_X87_SLOTS - 9, 0)) fp_window_recentre();
     /* Preserve the old model's inactive slots, including exact integer shadows. */
+#ifndef RECOMP_X87_LEAN
     g_st[7] = value;
     g_st_i64[7] = shadow;
+#endif
     --g_fp_top;
     if(empty) ++g_fp_top;
     return value;
 }
+#ifdef RECOMP_X87_LEAN
+static inline double fp_window_detach(void) {
+    double value = g_st[0];
+    ++g_fp_sp;
+    if (__builtin_expect(g_fp_sp > RECOMP_X87_SLOTS - 9, 0)) fp_window_recentre();
+    --g_fp_top;
+    return value;
+}
+#endif
 #define fp_push(val) fp_window_push((val))
 #define fp_pop() fp_window_pop()
 #else
@@ -1299,8 +1481,16 @@ static inline double fp_window_pop(void) {
 #define X87_SET(s, i, v) ((s) = (double)(v), (i) = 0)
 #define X87_SET_I64(s, i, v) do { int64_t _pv = (int64_t)(v); (s) = (double)_pv; (i) = _pv; } while (0)
 #define X87_XCH(a, ai, b, bi) do { double _t = (a); (a) = (b); (b) = _t;     int64_t _ti = (ai); (ai) = (bi); (bi) = _ti; } while (0)
+#ifdef RECOMP_X87_LEAN
+#define X87_LEAN_GPUSH(s, i) (fp_push(s), g_st_i64[0] = (i))
+#define X87_LEAN_GPOP(s, i) ((i) = g_st_i64[0], (s) = fp_window_detach())
+#endif
 #define X87_GPUSH(s, i) do { fp_push(s); g_st_i64[0] = (i); } while (0)
+#ifdef RECOMP_X87_LEAN
+#define X87_GPOP(s, i) do { (i) = g_st_i64[0]; (s) = fp_window_detach(); } while (0)
+#else
 #define X87_GPOP(s, i) do { (i) = g_st_i64[0]; (s) = fp_pop(); } while (0)
+#endif
 #ifdef RECOMP_PROTOCOL_CHECK
 /* Validation builds: a rewritten body must leave the global window exactly
  * c values lower and p values higher than it found it. */
@@ -1378,12 +1568,24 @@ static inline double fp_round24(double v, unsigned rc) {
  * keeps the double (53/64-bit precision; a store rounding to nearest), ~0x1FFFFFFF
  * chops to 24 bits (H5's 0x0C7F), 0 takes the exact rounding of the other
  * modes. H5's main thread runs chopping: one load and one AND per result. */
+#ifndef RECOMP_STATE_BLOCK
 extern VOID_HIDDEN uint64_t g_fp_round_mask, g_fp_store_mask;
+#endif
 static inline void fp_cw_masks(uint16_t cw) {
     unsigned rc = (cw >> 10) & 3u;
     g_fp_round_mask = (cw & 0x300) ? ~0ull : rc == 3 ? ~0x1FFFFFFFull : 0;
     g_fp_store_mask = rc == 0 ? ~0ull : rc == 3 ? ~0x1FFFFFFFull : 0;
 }
+#ifdef RECOMP_X87_ONE_MASK
+/* 53-bit chopping (the CRT's __ftol before the first Direct3D device) stores through the exact path (0)
+ * instead of its mask; fp_store_other then applies that mask. Everything else is fp_cw_masks. */
+static inline __attribute__((no_profile_instrument_function)) void fp_cw_masks_one(uint16_t cw) {
+    unsigned rc = (cw >> 10) & 3u;
+    g_fp_round_mask = (cw & 0x300) ? ~0ull : rc == 3 ? ~0x1FFFFFFFull : 0;
+    g_fp_store_mask = rc == 0 ? ~0ull : rc == 3 && !(cw & 0x300) ? ~0x1FFFFFFFull : 0;
+}
+#define fp_cw_masks(cw) fp_cw_masks_one(cw)
+#endif
 #define fp_set_cw(v) (_fpu_cw = (uint16_t)(v), fp_cw_masks(_fpu_cw))
 static inline double fp_bits_and(double v, uint64_t mask) {
 #if defined(__aarch64__)
@@ -1411,6 +1613,28 @@ static inline float fp_f32_round(double v) {
     return (float)fp_bits_and(v, mask);
 }
 #define fp_f32(v) fp_f32_round(v)
+#ifdef RECOMP_X87_ONE_MASK
+/* One value for both roundings. With fp_cw_masks_one the masks are equal, or one of them is 0: both chop
+ * in 24-bit chopping (H5's 0x0C7F), both keep the double in 53-bit nearest (0x027F). Their AND is then the
+ * mask of either mode and 0 in every other one, so a chain of operations and stores needs one test, and a
+ * result that only a store takes is chopped once. 0 goes to the calls below, which round by the control
+ * word itself; they are pure and keep the registers (preserve_all), so the hot path around them reloads
+ * and spills nothing. No conditional is added to the callers: their profile hashes stay. */
+__attribute__((cold, noinline, preserve_all, pure)) double fp_pc_other(double v);
+__attribute__((cold, noinline, preserve_all, pure)) double fp_store_other(double v);
+static inline __attribute__((always_inline, no_profile_instrument_function)) double fp_pc_one(double v) {
+    uint64_t mask = g_fp_round_mask & g_fp_store_mask;
+    return __builtin_expect(mask != 0, 1) ? fp_bits_and(v, mask) : fp_pc_other(v);
+}
+static inline __attribute__((always_inline, no_profile_instrument_function)) float fp_f32_one(double v) {
+    uint64_t mask = g_fp_round_mask & g_fp_store_mask;
+    return (float)(__builtin_expect(mask != 0, 1) ? fp_bits_and(v, mask) : fp_store_other(v));
+}
+#undef fp_pc
+#undef fp_f32
+#define fp_pc(v) fp_pc_one(v)
+#define fp_f32(v) fp_f32_one(v)
+#endif
 
 /* fistp qword: the exact shadow while st0 is still the value fild loaded;
  * otherwise the rounded value, or the 64-bit integer indefinite. */
@@ -1471,11 +1695,26 @@ static inline void CPUID_impl(uint32_t eax_val, uint32_t ebx_val, uint32_t ecx_v
 
 /* RDTSC: the ARM64 virtual counter rescaled to the 3.4 GHz invariant TSC of
  * the processor in the CPUID table, so cycle budgets keep their PC length. */
+#if defined(__aarch64__)
+static __attribute__((noinline,cold)) uint64_t recomp_tsc_wide(uint64_t ticks, uint64_t freq) {
+    return (uint64_t)(((unsigned __int128)ticks * 3400000000u) / freq);
+}
+static inline uint64_t recomp_tsc_scale(uint64_t ticks, uint64_t freq) {
+    if (!freq) return ticks;
+    if (__builtin_expect(freq <= UINT32_MAX, 1)) {
+        /* r < 2^32, so r*3.4GHz fits in uint64_t without approximation. */
+        uint64_t q=ticks/freq, r=ticks%freq;
+        return q*3400000000u + r*3400000000u/freq;
+    }
+    return recomp_tsc_wide(ticks,freq);
+}
+#endif
 static inline uint64_t __rdtsc(void) {
     uint64_t ticks, freq;
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-    return freq ? (uint64_t)(((unsigned __int128)ticks * 3400000000u) / freq) : ticks;
+    /* Keep the trained frequency branch while using the exact fast scaler. */
+    return freq ? recomp_tsc_scale(ticks,freq) : ticks;
 }
 
 /* ============================================================
@@ -1755,8 +1994,10 @@ void recomp_eh_pop(recomp_ehframe_t* f);
  * there. The registers go back to the globals around the hand-over, which is
  * all a native call does. The counter is global and unsynchronised on purpose:
  * only the thread holding the machine runs lifted code. */
+#ifndef RECOMP_STATE_BLOCK
 extern VOID_HIDDEN void (*recomp_yield_hook)(void);
 extern VOID_HIDDEN uint32_t g_backedges;
+#endif
 #ifndef RECOMP_YIELD_EVERY
 #define RECOMP_YIELD_EVERY 0x10000u
 #endif

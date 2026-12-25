@@ -139,7 +139,7 @@ int void_guest_reserve(void)
         return 0;
     }
     void *want = (void *)(uintptr_t)VOID_GUEST_BASE;
-    void *got = mmap(want, VOID_GUEST_SPAN, PROT_NONE,
+    void *got = mmap(want, VOID_GUEST_SPAN + VOID_GUEST_GUARD, PROT_NONE,
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (got == MAP_FAILED) {
         void_log("[void] guest window reservation failed: %s", strerror(errno));
@@ -147,7 +147,7 @@ int void_guest_reserve(void)
     }
     if (got != want) {
         void_log("[void] guest window landed at %p instead of %p", got, want);
-        munmap(got, VOID_GUEST_SPAN);
+        munmap(got, VOID_GUEST_SPAN + VOID_GUEST_GUARD);
         return 0;
     }
     /* Null guard: the first 64 KiB are never allocatable, as on Windows. */

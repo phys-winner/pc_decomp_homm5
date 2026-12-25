@@ -80,6 +80,7 @@ static int h5r_xt_scale(const h5r_device *d, double *x, double *y)
     return 1;
 }
 static void h5r_xt_flush(h5r_device *d) { (void)d; ++flushes; }
+static void h5r_ui_cache_release(h5r_device *d) { (void)d; }
 int h5r_targets(h5r_device *d, h5r_target color[4], h5r_target *depth);
 int h5r_ui_redirected(const h5r_device *d);
 static int fake_create(h5r_device *d, h5r_image *img) { (void)d; ++images; img->backend = img; return 1; }
@@ -443,7 +444,12 @@ class NativeUiSplitTest(unittest.TestCase):
         for name in ("h5r_gles.c", "h5r_vulkan.c"):
             text = (RENDER / name).read_text(encoding="utf-8")
             prefix = "gl" if name == "h5r_gles.c" else "vk"
-            self.assertIn(f"{prefix}_fill, {prefix}_filter, {prefix}_present,", text)
+            registered = "vks" if prefix == "vk" else prefix
+            self.assertRegex(text, rf"{registered}_fill, {registered}_filter, {registered}_present(?:_measured)?,")
+            if prefix == "vk":
+                for operation, result_type in (("fill", "void"), ("filter", "int"), ("present", "void")):
+                    entry = function(text, f"static {result_type} vks_{operation}(")
+                    self.assertRegex(entry, rf"VKS_PRODUCER_SCOPE;\s+(?:return )?vk_{operation}(?:_measured)?\(")
             present_fn = function(text, f"static void {prefix}_present(")
             self.assertIn("h5r_present_image(d)", present_fn)
             # a transition target's backing samples trilinearly with the game's addressing
@@ -552,7 +558,7 @@ int main(void) {
         self.assertIn("plain_fbo(src, &w, &h)", blit)
         self.assertIn("if (s->depth && (s->samples || t->samples)) return 0;", blit)
         vk = (RENDER / "h5r_vulkan.c").read_text(encoding="utf-8")
-        self.assertIn("sp.pResolveAttachments = resolve ? &rref : NULL;", function(vk, "static VkRenderPass render_pass("))
+        self.assertIn("sp.pResolveAttachments = resolve ? &rref : NULL;", function(vk, "static VkResult render_pass_create("))
         begin = function(vk, "static void pass_begin(")
         self.assertIn("k.cinit = t->color->ms_layout;", begin)
         self.assertIn("ms ? t->color->att[0] : VK_NULL_HANDLE", begin)
@@ -560,7 +566,8 @@ int main(void) {
         self.assertIn("if (t->samples > 1 && t->ms_image) t->ms_stale = 1;", function(vk, "static int vk_blit("))
         # the depth pass: sampled depth where blits cannot copy it, sample 0 of a multisampled one
         self.assertIn("ci.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;", function(vk, "static int tex_init("))
-        self.assertIn("vk_depth_copy,", vk)
+        self.assertIn("vks_depth_copy,", vk)
+        self.assertIn("return vk_depth_copy(d, src, sr, dst, dr);", function(vk, "static int vks_depth_copy("))
         device = (RENDER / "h5r_device.c").read_text(encoding="utf-8")
         make = function(device, "static void make_backbuffer(")
         self.assertEqual(make.count("D3DPOOL_DEFAULT, samples)"), 2)

@@ -150,14 +150,14 @@ int main(int argc,char **argv) {
     if(argc==1)for(unsigned d=0;d<sizeof spans/sizeof spans[0];d++)for(unsigned v=0;v<7;v++)
     for(unsigned p=0;p<256;p+=17)for(unsigned y=0;y<2;y++){
         ++case_number;if(compare(spans[d],versions[v],p,y,case_number))return 1;}
-    remove("native-vector");int native_mode=argc>1&&!strcmp(argv[1],"native");
-    if(argc>1){FILE *f=fopen("native-vector","wb");assert(f);fputs(native_mode?"1\n":argv[1],f);fclose(f);}
+    remove("vector-original");int original=argc>1&&!strcmp(argv[1],"original");
+    if(argc>1){FILE *f=fopen("vector-original","wb");assert(f);fputs(original?"1\n":argv[1],f);fclose(f);}
     setup(0,0,0,0,1);original_calls=logs=0;void_vector_native_dispatch();
-    assert(original_calls==(native_mode?0:1)&&logs==1);
-    FILE *f=fopen("native-vector","wb");assert(f);fputs(native_mode?"0":"1",f);fclose(f);
-    setup(0,0,0,0,1);void_vector_native_dispatch();assert(original_calls==(native_mode?0:2)&&logs==1);
-    remove("native-vector");
-    printf("PASS %u vector cases: full CPU/guest memory/callback frames, archive versions/aliases/NaN preservation; cached mode%d\n",case_number,native_mode);
+    assert(original_calls==(original?1:0)&&logs==1);
+    FILE *f=fopen("vector-original","wb");assert(f);fputs(original?"0":"1",f);fclose(f);
+    setup(0,0,0,0,1);void_vector_native_dispatch();assert(original_calls==(original?2:0)&&logs==1);
+    remove("vector-original");
+    printf("PASS %u vector cases: full CPU/guest memory/callback frames, archive versions/aliases/NaN preservation; cached original%d\n",case_number,original);
     return 0;
 }
 '''
@@ -209,7 +209,8 @@ class VectorCandidate(unittest.TestCase):
   out=OUT/('probe-'+edition+suffix);out.mkdir(parents=True,exist_ok=True)
   header=pc_header((ROOT/'android/runtime/recomp_types.h').read_text())
   text=HARNESS if trace else HARNESS.replace('#define RECOMP_TRACE','/* Production trace disabled. */')
-  files={'recomp_types.h':header,'host.h':'#include "recomp_types.h"\n','names.h':names,'oracle.h':field+'\n'+oracle,'actual.h':source,'probe.c':text,'native_mode.h':(ROOT/'android/host/native_mode.h').read_text()}
+  files={'recomp_types.h':header,'host.h':'#include "recomp_types.h"\n','names.h':names,'oracle.h':field+'\n'+oracle,'actual.h':source,'probe.c':text,'native_mode.h':(ROOT/'android/host/native_mode.h').read_text(),
+                 'null_runs.h':(ROOT/'android/host/null_runs.h').read_text()}
   for name,text in files.items():(out/name).write_text(text,encoding='utf-8')
   env,linker=environment('x64')
   flags=[CLANG,'/nologo','/W0','/O2','/std:c11','/D_CRT_SECURE_NO_WARNINGS','/clang:--target=x86_64-pc-windows-msvc','/clang:-fno-strict-aliasing','/clang:-fwrapv','/clang:-ffp-contract=off']
@@ -220,7 +221,7 @@ class VectorCandidate(unittest.TestCase):
   if mutant:
    self.assertNotEqual(tested.returncode,0,tested.stdout+tested.stderr);self.assertIn('DIFFERENTIAL FAIL',tested.stderr);return
   self.assertEqual(tested.returncode,0,tested.stdout+tested.stderr)
-  enabled=command([out/'probe.exe','native'],out,env,check=False)
+  enabled=command([out/'probe.exe','original'],out,env,check=False)
   self.assertEqual(enabled.returncode,0,enabled.stdout+enabled.stderr)
   for invalid in ('0','01','1\nextra','2','1\r\n'):
    p=command([out/'probe.exe',invalid],out,env,check=False);self.assertEqual(p.returncode,0,p.stdout+p.stderr)

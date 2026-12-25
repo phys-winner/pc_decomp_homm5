@@ -129,10 +129,14 @@ LEAF_ENTRIES = (
 # The radix sort's bucket pass (radix_native.c): its seven direct calls (0x008805C0, 0x00C6A8B0); the legacy
 # entries are the same machine code (tests/test_legacy_native_render.py, 2026-11-22).
 LATE_ROUTES = {
+    "vertex_stream": ({"toe":"00CF9BE0","vanilla":"00BE4DB0","hof":"008FEBF0"},
+                      "void_vertex_stream_dispatch","void_vertex_stream","vertex_stream_native.c"),
     "terrain_byte_crc": ({"toe":"004FAC50","vanilla":"004AED80","hof":"004E24A0"},
                          "void_terrain_byte_crc_dispatch","void_terrain_byte_crc","zlib_terrain_bulk_native.c"),
     "terrain_word_crc": ({"toe":"004FACF0","vanilla":"00411CB0","hof":"004E2540"},
                          "void_terrain_word_crc_dispatch","void_terrain_word_crc","zlib_terrain_bulk_native.c"),
+    "index_expand": ({"toe":"00C362E0","vanilla":"00B26D30","hof":"00ACC430"},
+                     "void_index_native_dispatch","void_index_native","index_native.c"),
     "resource_matrix": ({"toe": "00C67E00", "vanilla": "008C4EA0", "hof": "00A45780"},
                         "void_resource_matrix_dispatch", "void_resource_matrix", "zlib_resource_native.c"),
     "resource_wait": ({"toe": "00B73DB0", "vanilla": "009354B0", "hof": "00480D40"},
@@ -143,8 +147,23 @@ LATE_ROUTES = {
                     "void_terrain_crc_dispatch", "void_terrain_crc", "zlib_terrain_native.c"),
     "radix_pass": ({"toe": "008800B0", "vanilla": "008C7930", "hof": "008613A0"},
                    "void_radix_pass_dispatch", "void_radix_pass", "radix_native.c"),
+    # The depth order of transparent meshes (depth_sort_native.c): the keys and triangles of a mesh, and the sort alone.
+    "depth_triangles": ({"toe": "0087E480", "vanilla": "00BC3CB0", "hof": "0085F700"},
+                        "void_depth_triangles_dispatch", "void_depth_triangles", "depth_sort_native.c"),
+    "depth_order": ({"toe": "008805C0", "vanilla": "00BC5BA0", "hof": "00861860"},
+                    "void_depth_order_dispatch", "void_depth_order", "depth_sort_native.c"),
+    # The mesh test of the mouse pick (mesh_pick_native.c): points, edges and triangles of every mesh under the pointer.
+    "mesh_pick": ({"toe": "00C86660", "vanilla": "004BF9F0", "hof": "00C00960"},
+                  "void_mesh_pick_dispatch", "void_mesh_pick", "mesh_pick_native.c"),
+    # The battle's move highlight (shade_native.c): two direct calls in 0055C480; the legacy entries are the
+    # same call sequence (tests/test_shade_native.py runs all three against their own bodies).
+    "shade_move": ({"toe": "0055BA00", "vanilla": "0052F330", "hof": "00544180"},
+                   "void_shade_move_dispatch", "void_shade_move", "shade_native.c"),
     "mod_texture": ({"toe": "0047BC70", "vanilla": "004CE330", "hof": "00C01B30"},
                     "void_open_mod_texture", None, "texture_native.c"),
+    # The scene traversal (cull_native.c): octree, clipper, part masks, draw map. tools/cull_address_map.py proves the legacy entries.
+    "cull": ({"toe": "00A904D0", "vanilla": "00ADF330", "hof": "00BF9B20"},
+             "void_cull_dispatch", "void_cull", "cull_native.c"),
 }
 NATIVE_GROUPS = (*ROUTE_GROUPS, "leaves", *LATE_ROUTES)
 NATIVE_SOURCES = frozenset([row["source"] for row in ROUTE_GROUPS.values()] + ["leaves_native.c"] +
@@ -173,6 +192,11 @@ def algorithm_entries(edition):
                         manual_algorithmic_port=True,global_route=True)
                    for entries, _, algorithm, source in LATE_ROUTES.values() if algorithm and edition in entries)
     return records
+
+
+# FMOD's Vorbis decoder (android/host/vorbis_native.c). fmod.dll is one file in the three editions.
+VORBIS_ROUTES = {b"sub_1103A40A": b"vorbis_mdct_route", b"sub_1103B97F": b"vorbis_residue_route", b"sub_1103C18C": b"vorbis_floor_route",
+                 b"sub_1103AFC7": b"vorbis_mapping_route", b"sub_11038572": b"vorbis_blockin_route", b"sub_11036705": b"vorbis_read_route"}
 
 
 def native_diagnostic_flags(host_flags, generated_flags):
@@ -207,7 +231,7 @@ def apply_native_routes(text, edition, *, module, dispatch=False, groups=("scene
     if "leaves" in groups and edition == "toe":
         targets.update({("sub_"+address).encode():("void_leaf_dispatch_"+address).encode() for address in LEAF_ENTRIES})
     if "vorbis_mdct" in groups and (module == "fmod" or dispatch):
-        targets[b"sub_1103A40A"] = b"vorbis_mdct_route"
+        targets.update(VORBIS_ROUTES)
     observed={original:[] for original in targets}
     used=set()
     calls = entries = 0

@@ -40,7 +40,7 @@ class LauncherDiagnosticsTest(unittest.TestCase):
             manifest = (ROOT / 'android/app/AndroidManifest.xml').read_text(encoding='utf-8')
             manifest = manifest.replace('android:appCategory="game"', '')
             manifest = re.sub(r'\s*<meta-data android:name="android.game_mode_config"[^>]*/>', '', manifest)
-            expanded = module.expand_manifest(manifest, __import__('json').loads((ROOT / 'android/port.json').read_text()), prepared['package'])
+            expanded = module.expand_manifest(manifest, __import__('json').loads((ROOT / 'android/port.json').read_text(encoding='utf-8')), prepared['package'])
             app = ET.fromstring(expanded).find('application')
             self.assertEqual(app.get(ANDROID + 'appCategory'), 'game')
             self.assertEqual(len([m for m in app.findall('meta-data') if m.get(ANDROID + 'name') == 'android.game_mode_config']), 1)

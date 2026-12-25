@@ -6,6 +6,11 @@
 #include <stdio.h>
 #include "native_mode.h"
 
+#define NULL_CHUNKLESS 0x00E8D7BCu
+#define NULL_CRC_SAVER 0x00E93664u
+#define NULL_TRACKER 0x00E1A534u
+#include "null_runs.h"
+
 extern void sub_004FA1A0(void);
 extern void sub_00720CC0(void);
 extern void sub_00422F80(void);
@@ -134,6 +139,8 @@ void void_vector_native_visit(void)
         PUSH32(esp,edi);
         int more;
         do {
+            if(void_null_archive(esi))
+                eax+=void_null_run(esi,VECTOR(ebx)->begin+eax*4u,(int32_t)(MEM32(esp+0xC)-eax));
             ecx=VECTOR(ebx)->begin;
             edx=esp+0x14;
             PUSH32(esp,edx);
@@ -161,9 +168,10 @@ void void_vector_native_visit(void)
     RECOMP_EXIT_P(0xFFu);
 }
 
+/* <data>/vector-original = 1 runs the lifted body (A/B and rollback). */
 void void_vector_native_dispatch(void)
 {
     static void_native_mode_cache cache = VOID_NATIVE_MODE_CACHE_INIT;
-    int mode = void_native_mode_get(&cache, "native-vector", "[vector-native] mode=%d (cached for this process)");
-    if(mode)void_vector_native_visit();else sub_004FA1A0();
+    if(void_native_mode_get(&cache, "vector-original", "[vector-native] original=%d (cached for this process)"))sub_004FA1A0();
+    else void_vector_native_visit();
 }

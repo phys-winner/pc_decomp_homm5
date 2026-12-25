@@ -16,14 +16,27 @@ class VulkanVersionTests(unittest.TestCase):
             "static void device_lost(", "static void check(", "static void queue_submit(", "static void deferred_run(",
             "static void reset_bound_state(", "static void slot_submit(",
             "static void flush_wait(", "static void wait_serial("))
+        # Measurement does not change submission/fence or memory-version semantics.
+        frames = ('static void geometry_split(void) {}\n'
+                  'static uint64_t geometry_submit_begin(void) { return 0; }\n'
+                  'static void geometry_submit_end(uint64_t start) { (void)start; }\n') + frames
         buffers = vk[vk.index("static int buf_version_new("):vk.index("/* ======================================================== render passes")]
-        uploads = function(objects, "static void buffer_flush_all(") + "\n" + function(objects, "void h5r_buffer_flush(")
+        from h5r_dirty_helpers import BUILTINS
+        uploads = BUILTINS + "\n".join(function(objects, sig) for sig in (
+            "static uint32_t buffer_page_words(", "static uint64_t buffer_page_mask(",
+            "static void buffer_dirty_pages(", "static uint32_t buffer_next_page(",
+            "static uint32_t buffer_consume_run(", "static void buffer_flush_all(", "void h5r_buffer_flush("))
         readback = function(vk, "static int vk_image_read(")
         draw = function(vk, "static void vk_draw(")
         bindings = draw[draw.index("    for (uint32_t b = 0; b < 17; ++b) {"):draw.index("    /* ---- dynamic state */")]
         stamp = re.search(r"            vb->v\[vb->cur\].used = V.serial;.*?vb_offsets\[e->stream\] = st->stream_offset\[e->stream\];", draw, re.S)[0]
         index_stamp = re.search(r"            b->v\[b->cur\].used = V.serial;.*?ib_type = hb->format == 102 \? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;", draw, re.S)[0]
         harness = (ROOT / "tests/fixtures/vulkan_versions_probe.c").read_text(encoding="utf-8")
+        # Placement eligibility is exercised independently with real requirements/properties.
+        buffers = ('typedef uint32_t VkMemoryPropertyFlags;\n'
+                   'static unsigned dynamic_memory_flags(unsigned bits, int host) {\n'
+                   '    (void)bits; return VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT\n'
+                   '        | (host ? 0 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);\n}\n') + buffers
         headers = {"types.h": structs, "frames.h": frames, "buffers.h": buffers,
                    "uploads.h": uploads, "bindings.h": bindings, "stamp.h": stamp,
                    "index_stamp.h": index_stamp, "readback.h": readback}
