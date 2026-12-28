@@ -41,6 +41,7 @@ void void_touch_engine_init(void);
 void void_touch_ui_pump(void);
 void void_touch_frame_presented(void);
 int void_touch_active_mode(void);
+int void_touch_held_point(uint32_t root, float point[2]);
 
 /* Android records 0.5..2.0; the guest window thread applies native UI relayout. */
 void void_touch_set_scale(float scale);

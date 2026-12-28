@@ -31,7 +31,9 @@ static unsigned registers=123,refreshes,draws,drawing_layer;
 static unsigned preparing_layer,canvas_epoch=1,resource_layout_epoch;
 static uint32_t g_esp;
 static int scale_percent=200;
-typedef struct {uint32_t root,type;unsigned prepared_epoch;int ready;struct{uint32_t window;}modal;} scale_layer;
+typedef struct {uint32_t root,type;unsigned prepared_epoch;int ready;struct{uint32_t window,widget;float width,height;}modal;} scale_layer;
+static uint32_t scale_hook_interface(uint32_t w){return w;}
+static uint32_t scale_modal_widget(uint32_t root){(void)root;return 0;}
 static void scale_touch_tooltip(uint32_t root,float w,float h){(void)root;(void)w;(void)h;assert(0);}
 static void scale_cinematic_text(uint32_t w,unsigned depth,unsigned *remaining){(void)w;(void)depth;(void)remaining;assert(0);}
 static int scale_draw_live(const scale_layer*l,uint32_t w){(void)l;(void)w;return 1;}

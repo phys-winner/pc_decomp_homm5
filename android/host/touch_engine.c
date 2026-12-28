@@ -4776,6 +4776,15 @@ void void_touch_engine_init(void)
 
 int void_touch_active_mode(void) { return touch_mode; }
 
+/* Same logical cursor the guest hit test reads, only on the held layer. */
+int void_touch_held_point(uint32_t root, float point[2])
+{
+    if (!touch_mode || !gesture.active || !gesture.held || gesture.cancelled ||
+        gesture.root != root || !scratch || !void_vm_readable(scratch + 480, 8)) return 0;
+    memcpy(point, (const void *)ADDR(scratch + 480), 8);
+    return point[0] >= 0 && point[1] >= 0;
+}
+
 /* One finger on the battlefield is the mouse cursor of the original: it
  * previews the order where it rests and gives it where it is released. */
 static int combat_world(void)

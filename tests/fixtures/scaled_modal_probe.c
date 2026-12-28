@@ -45,6 +45,14 @@ int main(void){
     MEMF(0x40A4)=526;MEMF(0x40A8)=465;
     MEM32(0x4094)=MEM32(0x409C)=1;
     MEMF(0x3064)=168;MEMF(0x3068)=0;
+    /* A live spell popup belongs to the tooltip tracker, not the panel fit.
+       Once released the same interface can be reused by an ordinary panel. */
+    float popup_frame[4];int container=0;
+    MEM32(0x3010)=0x7100;MEM32(0x7108)=0x200;
+    MEM32(0x1100)=0x3210;
+    assert(!scale_element(0x3000,0x4000,popup_frame,&container));
+    MEM32(0x1100)=0;
+    assert(scale_element(0x3000,0x4000,popup_frame,&container)==0x1000);
     fit.screen=0x9000;viewport.screen=fit.screen;MEM32(fit.screen)=ADVENTURE_SCREEN;MEM32(0x9000+MODAL_HEAD)=0xA000;MEM32(0xA000)=0xA004;
     assert(scale_fits(0x1000,0,862,384,1724,768,200)==join_scale);
     for(int i=0;i<120;++i)

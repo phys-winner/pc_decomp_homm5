@@ -19,7 +19,8 @@ static void_regs machine,draw_input,draw_output;
 #define g_esp machine.gp[4]
 static void void_regs_save(void_regs *r){*r=machine;}
 static void void_regs_load(const void_regs *r){machine=*r;}
-typedef struct {uint32_t root,type;unsigned prepared_epoch;int ready;struct{uint32_t window,widget;}modal;}scale_layer;
+typedef struct {uint32_t root,type;unsigned prepared_epoch;int ready;struct{uint32_t window,widget;float width,height;}modal;}scale_layer;
+static uint32_t scale_hook_interface(uint32_t w){return w;}
 static unsigned drawing_layer,preparing_layer,canvas_epoch=1;
 static int scale_layer_live(const scale_layer *layer){(void)layer;return 1;}
 static int scale_prepare_layer(scale_layer *layer){(void)layer;machine.flags^=123;return 1;}

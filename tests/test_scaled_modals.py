@@ -18,7 +18,7 @@ class ScaledModalsTest(unittest.TestCase):
                     source, _ = port_patches.adapt_host_source(source, ROOT / "build/tests" / ("scaled-modal-" + edition), edition)
                 text = source.read_text(encoding="utf-8")
                 types = re.search(r"typedef struct \{\n    float view_w, view_h;.*?\} scale_pass;", text, re.S)[0]
-                signatures = ("static uint32_t scale_read32(", "static uint32_t scale_placement(",
+                signatures = ("static uint32_t scale_read32(", "static uint32_t scale_virtual_base(", "static uint32_t scale_placement(",
                     "static float scale_native_position(", "static int scale_near(", "static float scale_clamp(",
                     "static int scale_centred_on_full(", "static float scale_anchor_shift(", "static int scale_rect(", "static int scale_is_root(",
                     "static float scale_size(", "static int scale_covers(", "static int scale_named(",

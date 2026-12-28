@@ -24,6 +24,10 @@ static uint32_t viewport_scratch, safe_root;
 static float safe_active[4];
 static int touch=1, sets, gets, stale, allocated=1;
 static int32_t popup[4];
+static float held[2];
+static int void_touch_held_point(uint32_t root,float point[2]) {
+    assert(root==0x2000);memcpy(point,held,sizeof held);return held[0]>=0;
+}
 static int void_touch_active_mode(void) { return touch; }
 static int void_vm_readable(uint32_t p,uint32_t n) { return p>=0x100 && (uint64_t)p+n<=sizeof memory; }
 static int void_vm_writable(uint32_t p,uint32_t n) { return void_vm_readable(p,n); }
@@ -45,6 +49,7 @@ static uint32_t void_call_guest_this(uint32_t va,uint32_t self,int n,const uint3
 static void setup(int cx,int cy,int hx,int hy,int w,int h) {
     memset(memory,0,sizeof memory);memset(safe_active,0,sizeof safe_active);
     safe_root=viewport_scratch=0;touch=allocated=1;sets=gets=stale=0;
+    held[0]=-1;
     MEM32(0x2008)=0x4000;MEM32(0x200C)=0x3000;
     MEM32(0x4000)=0x5000;MEM32(0x504C)=0x6000;MEM32(0x5054)=0x6100;
     int32_t anchor[]={cx,cy,hx,hy};memcpy(GPTR(0x2038),anchor,sizeof anchor);
@@ -54,6 +59,15 @@ static void cached(void) {
     for(unsigned i=0;i<4;++i)assert(MEMF(0x2028+i*4)==(float)popup[i]);
 }
 int main(void) {
+    /* A spell's point anchor is rounded onto the first pixel of the popup. */
+    setup(492,114,0,0,220,220);held[0]=492.7f;held[1]=114;
+    for(int i=0;i<30;i++)scale_touch_tooltip(0x2000,1228.8f,614.4f);
+    assert(sets==1&&popup[0]==501&&popup[1]==4);cached();
+    setup(900,114,0,0,220,220);held[0]=899.5f;held[1]=114;
+    scale_touch_tooltip(0x2000,1228.8f,614.4f);assert(popup[2]==891);cached();
+    /* Wide popup clamped over the finger, only vertical space left. */
+    setup(300,300,50,20,500,200);held[0]=300;held[1]=300;
+    scale_touch_tooltip(0x2000,640,384);assert(popup[3]==292);cached();
     /* A skill near the left: short used to fit above, expanded to the right.
        Both now share the right edge and vertical centre of the icon. */
     setup(100,300,20,20,160,50);scale_touch_tooltip(0x2000,1024,768);

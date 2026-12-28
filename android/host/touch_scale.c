@@ -175,6 +175,7 @@ static uint32_t scale_modal_widget(uint32_t root)
 static void scale_resource_text(uint32_t window, unsigned depth, unsigned *remaining, int inside);
 static int scale_relayout_layer(const scale_layer *layer);
 static int scale_prepare_layer(const scale_layer *layer);
+static uint32_t scale_hook_interface(uint32_t window);
 static void scale_cinematic_text(uint32_t window, unsigned depth, unsigned *remaining);
 
 static int scale_draw_live(const scale_layer *layer, uint32_t window)
@@ -215,6 +216,18 @@ static void scale_touch_tooltip(uint32_t root, float width, float height)
                                                 : (double)anchor[0] - anchor[2] - w;
     double y = (double)anchor[1] - h * .5;
     x = fmax(left, fmin(x, right - w)); y = fmax(top, fmin(y, bottom - h));
+    /* A mesh part can supply a point anchor. Rounding its edge onto the
+       held cursor makes the popup become its own hover target every other
+       update. Clamping a wide skill description can do the same. */
+    float point[2];
+    if (void_touch_held_point(root, point) && point[0] <= width && point[1] <= height &&
+        point[0] >= x - 1 && point[0] <= x + w + 1 && point[1] >= y - 1 && point[1] <= y + h + 1) {
+        double after = ceil(point[0]) + 8, before = floor(point[0]) - 8 - w;
+        if (after + w <= right && (point[0] <= (left + right) * .5 || before < left)) x = after;
+        else if (before >= left) x = before;
+        else if (floor(point[1]) - 8 - h >= top) y = floor(point[1]) - 8 - h;
+        else if (ceil(point[1]) + 8 + h <= bottom) y = ceil(point[1]) + 8;
+    }
     int32_t moved[4] = {(int32_t)x, (int32_t)y, (int32_t)(x + w), (int32_t)(y + h)};
     if (memcmp(rect, moved, sizeof rect)) {
         memcpy(GPTR(viewport_scratch), moved, sizeof moved);
@@ -260,8 +273,14 @@ static void scale_draw_in_canvas(void_fn draw, float width, float height, uint32
         unsigned remaining = 4096;
         scale_cinematic_text(window, 0, &remaining);
     }
-    if (owner && window == owner->root - 0xF8 && scale_draw_live(owner, window))
-        scale_touch_tooltip(owner->root, width, height);
+    if (owner && window == owner->root - 0xF8 && scale_draw_live(owner, window)) {
+        /* The tracker belongs to the root, but modal hits, text and the
+           foreground draw use the fitted dialog's coordinates. */
+        if (owner->modal.window && scale_modal_widget(owner->root) == owner->modal.widget &&
+            scale_hook_interface(scale_read32(owner->root + 8)))
+            scale_touch_tooltip(owner->root, owner->modal.width, owner->modal.height);
+        else scale_touch_tooltip(owner->root, width, height);
+    }
     --preparing_layer;
     void_regs_load(&saved);
     /* Guest layout/refresh callbacks may remove the root. Never draw that object. */
@@ -311,14 +330,24 @@ static void scale_layer_draw(void)
                                  layer, &layer->modal_text_epoch);
             return;
         }
+        /* The same popup can be drawn as a child and again by the
+           foreground tracker. Both passes must agree down to the pixel. */
+        if (layer->modal.window && scale_read32(layer->root + 8) == g_ecx &&
+            scale_layer_live(layer) && scale_modal_widget(layer->root) == layer->modal.widget) {
+            float w = MEMF(0x00F74BE0u), h = MEMF(0x00F74BE4u);
+            MEMF(0x00F74BE0u) = layer->modal.width;
+            MEMF(0x00F74BE4u) = layer->modal.height;
+            draw();
+            MEMF(0x00F74BE0u) = w;
+            MEMF(0x00F74BE4u) = h;
+            return;
+        }
     }
     draw();
 }
 
-static uint32_t scale_hook_draw(uint32_t widget)
+static uint32_t scale_hook_interface(uint32_t window)
 {
-    /* IWindow is the virtual base reached through the complete CWindow's +0x10 table. */
-    uint32_t window = scale_virtual_base(widget + 0x0C, 8);
     if (!window) return 0;
     uint32_t method = scale_read32(scale_read32(window) + 0x38);
     if (!method) return 0;
@@ -334,6 +363,12 @@ static uint32_t scale_hook_draw(uint32_t widget)
         }
     }
     return 0;
+}
+
+static uint32_t scale_hook_draw(uint32_t widget)
+{
+    /* IWindow is the virtual base reached through the complete CWindow's +0x10 table. */
+    return scale_hook_interface(scale_virtual_base(widget + 0x0C, 8));
 }
 
 static scale_layer *scale_layer_current(uint32_t screen)
@@ -770,6 +805,10 @@ static int scale_element(uint32_t window, uint32_t placement, float frame[4], in
             !scale_rect(grand, frame) || !scale_covers(rect, frame)) return 0;
         root = grand;
     }
+    /* The tracker positions its live popup with SetRect. A second layout
+       as a screen panel can centre it back over the held spell icon. */
+    uint32_t popup = scale_read32(root + 0xF8 + 8);
+    if (popup && scale_virtual_base(window + 0x0C, 8) == popup) return 0;
     if (!scale_rect(root, frame)) return 0;
     float rect[4] = {0, 0, MEMF(placement + 0xA4), MEMF(placement + 0xA8)};
     rect[2] = scale_size(MEM32(placement + 0x9C), frame[2] - frame[0], rect[2],

@@ -225,6 +225,7 @@ static void_fn void_dispatch_find(uint32_t a) {
 }
 static void void_input_screen_size(int *w,int *h) {*w=backbuffer_w;*h=backbuffer_h;}
 static int void_touch_active_mode(void) { return 0; }
+static int void_touch_held_point(uint32_t root,float p[2]){(void)root;(void)p;return 0;}
 static void void_touch_engine_event(const void_touch_event *e) {
     assert(!locked&&e->kind==TOUCH_ABORT&&e->scale==1);
     assert(MEMF(0xF74BE0)==old_w&&MEMF(0xF74BE4)==old_h);
@@ -694,6 +695,13 @@ int main(void) {
     MEMF(0xF74BE0)=map_width;MEMF(0xF74BE4)=map_height;
     g_ecx=modal_interface;g_esp=0x7F000;root_draw_entry();
     near(draw_height,modal_height);near(MEMF(0xF74BE4),map_height);
+    /* Tooltip drawn from the backdrop and the foreground uses one canvas. */
+    MEM32(0x24008)=0x6C000;MEM32(0x6C000)=0xAA00;
+    g_ecx=map_window;root_draw_entry();
+    g_ecx=0x6C000;root_draw_entry();
+    near(draw_height,modal_height);near(MEMF(0xF74BE4),map_height);
+    MEM32(0x24008)=0;
+    g_ecx=0x6C000;root_draw_entry();near(draw_height,map_height);
     /* MissionObjectives: a full-screen margin container owns a fixed 887x684 page.
        Fitting just the container skips both axes and clips the journal at UI200. */
     const uint32_t page=0x6B000,page_spec=0x6B400;

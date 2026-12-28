@@ -626,7 +626,15 @@ int main(void) {
         assert(console_actions==9&&console_hides==5&&downs==1&&ups==1);
     }
     reset(1);console_enabled=1;console_actions=0;
-    event(TOUCH_BEGIN,100,200);event(TOUCH_HOLD_BEGIN,100,200);event(TOUCH_END,100,200);
+    float held_point[2];
+    event(TOUCH_BEGIN,100,200);
+    assert(!void_touch_held_point(0x6000,held_point));
+    event(TOUCH_HOLD_BEGIN,100,200);
+    assert(void_touch_held_point(0x6000,held_point));
+    assert(held_point[0]==91 && held_point[1]==173);
+    assert(!void_touch_held_point(0x7000,held_point));
+    event(TOUCH_END,100,200);
+    assert(!void_touch_held_point(0x6000,held_point));
     assert(!console_actions);console_enabled=0;
     for(int world=1;world<=2;++world) {
         reset(world);event(TOUCH_BEGIN,900,400);event(TOUCH_TAP,900,400);
